@@ -1,7 +1,7 @@
 <?php
 
 /**
- * W-min7 minors consequence tests (docs truth + remote-field boundary parsing).
+ * Remote-field boundary parsing and docs-truth consequence tests (minors batch W-min7).
  *
  * Covers M-ANILIST-01 (phantom `@since 0.14.0` era sweep), 02 (CHANGELOG.md
  * exists), 03 (floating docblock removed), 04 (dead `$type` parameter),
@@ -24,7 +24,7 @@ use Phlix\Plugins\Metadata\AniList\HttpClientInterface;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 
-final class AniListMinorsW7Test extends TestCase
+final class AniListRemoteFieldBoundaryTest extends TestCase
 {
     /**
      * @param mixed ...$args

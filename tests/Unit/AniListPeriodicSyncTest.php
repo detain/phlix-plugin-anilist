@@ -46,7 +46,7 @@ use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
-final class AniListW06L5Test extends TestCase
+final class AniListPeriodicSyncTest extends TestCase
 {
     /**
      * Build a plugin instance without touching the constructor's wiring,

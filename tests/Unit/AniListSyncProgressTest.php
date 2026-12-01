@@ -1,7 +1,7 @@
 <?php
 
 /**
- * AniList Minors W-min9 Batch Test.
+ * Sync-progress monotonicity and lookup-memo tests (minors batch W-min9).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -20,13 +20,13 @@ use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 
 /**
- * Transport recorder for the W-min9 batch: a scripted response queue with a
+ * Transport recorder for the sync-progress suite: a scripted response queue with a
  * hard post-count. An exhausted queue THROWS, so assertions like "the stale
  * progress write was skipped" have teeth — an extra request is a loud failure,
  * not a silent empty answer. Queue entries are either response arrays (which
  * are returned) or Throwable instances (which are thrown from post()).
  */
-final class RecordingHttpClientForW9 implements HttpClientInterface
+final class SyncProgressTransportRecorder implements HttpClientInterface
 {
     public int $postCount = 0;
 
@@ -59,7 +59,7 @@ final class RecordingHttpClientForW9 implements HttpClientInterface
     private function next(): array
     {
         if ($this->queue === []) {
-            throw new \RuntimeException('RecordingHttpClientForW9: unexpected extra request');
+            throw new \RuntimeException('SyncProgressTransportRecorder: unexpected extra request');
         }
 
         $item = array_shift($this->queue);
@@ -78,7 +78,7 @@ final class RecordingHttpClientForW9 implements HttpClientInterface
  * M-ANILIST-14 (hardcoded anilist_favourite), M-ANILIST-15 (monotonic
  * progress + per-drain lookup memo), M-ANILIST-17 (wall-time wait deadline).
  */
-final class AniListMinorsW9Test extends TestCase
+final class AniListSyncProgressTest extends TestCase
 {
     // ------------------------------------------------------------- 09 ----
 
@@ -160,7 +160,7 @@ final class AniListMinorsW9Test extends TestCase
 
     public function testGetMediaListProgressReadsViewerEntry(): void
     {
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             ['data' => ['Media' => ['mediaListEntry' => ['progress' => 10]]]],
         ]);
         $api = new AniListApi($http, 'tok', new NullLogger());
@@ -172,7 +172,7 @@ final class AniListMinorsW9Test extends TestCase
 
     public function testGetMediaListProgressNullWithoutEntry(): void
     {
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             ['data' => ['Media' => ['mediaListEntry' => null]]],
         ]);
         $api = new AniListApi($http, 'tok', new NullLogger());
@@ -182,7 +182,7 @@ final class AniListMinorsW9Test extends TestCase
 
     public function testGetMediaListProgressMalformedTreatedAsAbsent(): void
     {
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             ['data' => ['Media' => ['mediaListEntry' => ['progress' => 'garbage']]]],
         ]);
         $api = new AniListApi($http, 'tok', new NullLogger());
@@ -194,7 +194,7 @@ final class AniListMinorsW9Test extends TestCase
     {
         // Probe answers progress=10; episode 5 is OLDER, so the save mutation
         // must not be issued at all — an extra request throws in the recorder.
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             ['data' => ['Media' => ['mediaListEntry' => ['progress' => 10]]]],
         ]);
         $plugin = $this->makePluginWithApi($http);
@@ -206,7 +206,7 @@ final class AniListMinorsW9Test extends TestCase
 
     public function testEqualProgressIsAlsoSkipped(): void
     {
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             ['data' => ['Media' => ['mediaListEntry' => ['progress' => 7]]]],
         ]);
         $plugin = $this->makePluginWithApi($http);
@@ -218,7 +218,7 @@ final class AniListMinorsW9Test extends TestCase
 
     public function testNewerProgressStillWrites(): void
     {
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             ['data' => ['Media' => ['mediaListEntry' => ['progress' => 10]]]],
             ['data' => ['SaveMediaListEntry' => ['id' => 1, 'progress' => 12]]],
         ]);
@@ -233,7 +233,7 @@ final class AniListMinorsW9Test extends TestCase
     {
         // Fail-soft: a failed probe (transport/API error) must fall through to
         // the save, preserving the old always-write behavior on uncertainty.
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             new AniListApiException('AniList API returned HTTP 500: boom'),
             ['data' => ['SaveMediaListEntry' => ['id' => 1, 'progress' => 3]]],
         ]);
@@ -246,7 +246,7 @@ final class AniListMinorsW9Test extends TestCase
 
     public function testEntryLookupsAreMemoizedWithinTheDrainCycle(): void
     {
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             ['data' => ['Media' => ['id' => 555, 'idMal' => 1]]],
         ]);
         $plugin = $this->makePluginWithApi($http);
@@ -263,7 +263,7 @@ final class AniListMinorsW9Test extends TestCase
     {
         // getMediaByMalId maps the "Not found" envelope to null — an absence is
         // as stable as a hit within one drain cycle.
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             ['errors' => [['message' => 'Not found']]],
         ]);
         $plugin = $this->makePluginWithApi($http);
@@ -275,7 +275,7 @@ final class AniListMinorsW9Test extends TestCase
 
     public function testTransientFailuresAreNotMemoized(): void
     {
-        $http = new RecordingHttpClientForW9([
+        $http = new SyncProgressTransportRecorder([
             new AniListApiException('AniList API returned HTTP 503: temporarily down'),
             ['data' => ['Media' => ['id' => 555, 'idMal' => 1]]],
         ]);
@@ -289,7 +289,7 @@ final class AniListMinorsW9Test extends TestCase
 
     public function testMemoResetHookAndDrainCycleClearIt(): void
     {
-        $plugin = $this->makePluginWithApi(new RecordingHttpClientForW9());
+        $plugin = $this->makePluginWithApi(new SyncProgressTransportRecorder());
 
         $reset = (new \ReflectionClass(AniListPlugin::class))->getMethod('resetLookupMemo');
         $reset->invoke($plugin);
@@ -319,8 +319,8 @@ final class AniListMinorsW9Test extends TestCase
 
     // -------------------------------------------------------- helpers ----
 
-    /** @param RecordingHttpClientForW9 $http */
-    private function makePluginWithApi(RecordingHttpClientForW9 $http): AniListPlugin
+    /** @param SyncProgressTransportRecorder $http */
+    private function makePluginWithApi(SyncProgressTransportRecorder $http): AniListPlugin
     {
         $api = new AniListApi($http, 'tok', new NullLogger());
 

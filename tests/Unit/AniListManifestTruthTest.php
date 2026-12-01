@@ -1,7 +1,7 @@
 <?php
 
 /**
- * W-min8 minors consequence tests (manifest honesty + surface truth).
+ * Manifest honesty and surface-truth consequence tests (minors batch W-min8).
  *
  * Covers M-ANILIST-05 (.gitignore no longer contradicts the tracked-lock
  * audit gate), 07 (ext-mbstring declared for the live mb_substr call),
@@ -23,7 +23,7 @@ use Phlix\Plugins\Metadata\AniList\AniListApi;
 use Phlix\Plugins\Metadata\AniList\HttpClientInterface;
 use PHPUnit\Framework\TestCase;
 
-final class AniListMinorsW8Test extends TestCase
+final class AniListManifestTruthTest extends TestCase
 {
     /**
      * @return array<string, mixed>

@@ -63,7 +63,7 @@ final class AniListSyncIntervalTest extends TestCase
      * (w06L5 rotated this pin from the raw Timer::add call site to the
      * protected addRepeatingTimer seam the arming now flows through; the
      * behavioral proof of the same law — an armed spy timer carries 900s for
-     * a 15-minute setting — lives in AniListW06L5Test.)
+     * a 15-minute setting — lives in AniListPeriodicSyncTest.)
      */
     public function test_timer_uses_the_resolved_interval_not_the_constant(): void
     {

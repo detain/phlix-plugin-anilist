@@ -1,12 +1,12 @@
 <?php
 
 /**
- * Majors-space consequence tests — review campaign W94 batch.
+ * Remote error-body sanitization plus majors-space W94 paging/drain pins.
  *
  * ERA NOTE: the `M-ANILIST-NN` literals in this file are MAJORS-space queue
  * IDs (`.reviews/MAJORS_QUEUE.md`, repo anilist, batch W94). They collide on
  * purpose with the CLOSED minors-space items of the same numbers (and with
- * the minors batch tests AniListMinorsW7/8/9Test.php, whose "M-ANILIST-NN"
+ * the minors batch tests AniListRemoteFieldBoundaryTest.php, AniListManifestTruthTest.php and AniListSyncProgressTest.php, whose "M-ANILIST-NN"
  * references mean the MINORS queue). The spaces are distinct item families;
  * this file documents only the majors cures.
  *
@@ -37,7 +37,7 @@ use Phlix\Plugins\Metadata\AniList\HttpClientInterface;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 
-final class AniListMajorsW94Test extends TestCase
+final class AniListErrorBodySanitizationTest extends TestCase
 {
     /**
      * Build an HttpClient whose transport is pinned to one canned response.

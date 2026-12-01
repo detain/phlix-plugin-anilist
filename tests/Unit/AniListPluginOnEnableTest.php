@@ -259,7 +259,7 @@ final class AniListPluginOnEnableTest extends TestCase
         // method_exists() probe is load-bearing for the deploy matrix and the
         // test process cannot simulate its absence (the typed stub mirrors
         // the modern surface), so the guard is pinned by source scan —
-        // house idiom (cf. AniListMinorsW9Test accessor pin).
+        // house idiom (cf. AniListSyncProgressTest accessor pin).
         $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/AniListPlugin.php');
 
         $this->assertMatchesRegularExpression(
