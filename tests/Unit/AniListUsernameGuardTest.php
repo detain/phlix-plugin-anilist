@@ -13,7 +13,14 @@
  * 2. every sync log line that carries the username (start, completed,
  *    per-status failure, pagination cap) projects it through the scrub +
  *    cap helpers, so even a direct-construction consumer that skips the
- *    parse boundary cannot forge or flood a log line.
+ *    parse boundary cannot forge or flood a log line;
+ * 3. (phlix-anilist-038) the AniListApi public surface admits a username
+ *    ONLY through the settings boundary's own shape: a direct construction
+ *    of the client can no longer push any string into the GraphQL list
+ *    query's `userName` variable — dirty values are refused loudly before
+ *    anything is dispatched, the same fail-law posture as the bearer-token
+ *    header guard (sanitize-and-compare, never a private copy of the
+ *    pattern; "" stays the documented no-username arm).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -90,6 +97,83 @@ final class AniListUsernameGuardTest extends TestCase
         foreach ([null, 42, ['joe'], true] as $raw) {
             $this->assertSame('', AniListSettings::fromArray(['username' => $raw])->username);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Law 3 (phlix-anilist-038): the client's public list API refuses a
+    // dirty username at admission — the bearer value got a fail-loud
+    // header-site guard, the list name got none, so a direct construction
+    // of AniListApi could push any string into the GraphQL `userName`
+    // variable. The refusal mirrors the token law: loud, before dispatch,
+    // no echo of the raw value; admission consults the settings boundary
+    // itself (sanitize-and-compare), never a private copy of the pattern.
+    // ------------------------------------------------------------------
+
+    #[DataProvider('dirtyUsernames')]
+    public function test_the_public_list_api_refuses_a_dirty_username_before_dispatch(string $dirty): void
+    {
+        $http = new UsernameGuardCapturingHttp();
+        $api = new AniListApi($http, 'tok', new NullLogger());
+
+        foreach (['getUserAnimeList', 'getUserMangaList'] as $method) {
+            try {
+                $api->{$method}($dirty);
+                $this->fail("AniListApi::{$method} must refuse a dirty username");
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('printable ASCII', $e->getMessage());
+                $this->assertStringNotContainsString(
+                    $dirty,
+                    $e->getMessage(),
+                    'the refusal must not echo a control-bearing value into log lines'
+                );
+            }
+        }
+
+        $this->assertFalse($http->dispatched, 'a refused username must not reach the network');
+    }
+
+    public function test_the_public_list_api_admits_clean_usernames_verbatim(): void
+    {
+        $http = new UsernameGuardCapturingHttp();
+        $api = new AniListApi($http, 'tok', new NullLogger());
+
+        $clean = ['animefan', 'Joe_Huss-99', str_repeat('a', 64)];
+        foreach ($clean as $username) {
+            $api->getUserAnimeList($username);
+            $this->assertTrue($http->dispatched, "clean username '{$username}' must be dispatched");
+            $this->assertSame($username, $http->lastVariables['userName'] ?? null);
+
+            $http->dispatched = false;
+            $api->getUserMangaList($username);
+            $this->assertTrue($http->dispatched, "clean username '{$username}' must be dispatched");
+            $this->assertSame($username, $http->lastVariables['userName'] ?? null);
+        }
+    }
+
+    public function test_the_empty_username_stays_the_documented_no_username_arm(): void
+    {
+        // The settings law treats "" as unset (isConfigured() gates it out of
+        // every plugin path); rejecting it at the client would turn today's
+        // upstream-answered empty page into a new exception. It must still
+        // ride, unqueried.
+        $http = new UsernameGuardCapturingHttp();
+        $api = new AniListApi($http, 'tok', new NullLogger());
+
+        $api->getUserAnimeList('');
+
+        $this->assertTrue($http->dispatched);
+        $this->assertSame('', $http->lastVariables['userName'] ?? 'MISSING');
+    }
+
+    public function test_username_admission_consults_the_settings_boundary_not_a_private_copy(): void
+    {
+        // SSOT pin mirroring the token law's testHeaderSiteAndSettingsShareOnePredicate:
+        // the client decides admission through AniListSettings' own parse
+        // boundary, so the accepted shape cannot drift between storage and query.
+        $source = (string) file_get_contents(__DIR__ . '/../../src/AniListApi.php');
+
+        $this->assertStringContainsString('AniListSettings::fromArray([\'username\' => $username])', $source);
+        $this->assertDoesNotMatchRegularExpression('/\\\\x21-\\\\x7E/', $source, 'no private copy of the pattern in the client');
     }
 
     // ------------------------------------------------------------------
@@ -263,5 +347,36 @@ final class UsernameGuardRecordingLogger extends AbstractLogger
         }
 
         throw new \RuntimeException("no log record containing '{$needle}'");
+    }
+}
+
+/**
+ * Capturing transport double for the Law 3 client-admission tests: records
+ * whether ANY request was dispatched and the GraphQL variables of the last
+ * one, answering every call with an empty page.
+ */
+final class UsernameGuardCapturingHttp implements HttpClientInterface
+{
+    public bool $dispatched = false;
+
+    /** @var array<string, mixed> */
+    public array $lastVariables = [];
+
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        $this->dispatched = true;
+
+        return [];
+    }
+
+    public function post(string $url, array $data, array $headers = []): array
+    {
+        $this->dispatched = true;
+
+        /** @var array<array-key, mixed> $variables */
+        $variables = is_array($data['variables'] ?? null) === true ? $data['variables'] : [];
+        $this->lastVariables = $variables;
+
+        return [];
     }
 }

@@ -121,6 +121,47 @@ class AniListApi
     }
 
     /**
+     * Public-API admission guard for the username that addresses the
+     * GraphQL list queries (phlix-anilist-038).
+     *
+     * The settings parse boundary ({@see AniListSettings::fromArray()})
+     * already refuses a dirty username, but this client is a public class:
+     * a caller that constructs it directly could otherwise push any string
+     * into `userName`. The value is json-escaped into the GraphQL variables,
+     * so the practical risk is an unbounded/garbage list address rather than
+     * an injection — the finding's own verdict was "inconsistency, not hole"
+     * — and this guard exists to make the username obey the same fail-loud
+     * law the bearer value above obeys: refused at admission, never trimmed
+     * or sanitized in place, because a silent fix-up would mask the caller's
+     * bug. Admission is decided by the settings boundary ITSELF (sanitize-
+     * and-compare against its trim + USERNAME_PATTERN), never a private copy
+     * of the pattern — the same one-predicate law
+     * {@see AniListSettings::isWellFormedToken()} pins for the bearer value.
+     *
+     * The empty string passes untouched: it is the documented "no username"
+     * arm (the plugin gates syncing on {@see AniListSettings::isConfigured()}
+     * and never forwards one), and rejecting it would turn today's upstream-
+     * answered empty page into a new exception at call sites that already
+     * treat "" as unset.
+     *
+     * @throws \InvalidArgumentException When the username is neither "" nor
+     *                                   a value the settings boundary stores verbatim
+     */
+    private static function assertUsableUsername(string $username): void
+    {
+        if ($username === '') {
+            return;
+        }
+
+        if (AniListSettings::fromArray(['username' => $username])->username !== $username) {
+            throw new \InvalidArgumentException(
+                'AniList username must be 1-64 printable ASCII characters with no whitespace or control characters'
+                . ' (it addresses the GraphQL list query; the settings parse boundary is the admission pattern)'
+            );
+        }
+    }
+
+    /**
      * Build the standard AniList HTTP headers.
      *
      * @return array<string, string>
@@ -411,8 +452,8 @@ class AniListApi
      * dead code.
      *
      * @param string $search Search query
-     * @param int $page Page number (1-indexed)
-     * @param int $perPage Results per page (max 50)
+     * @param int $page Page number (1-indexed; values below 1 clamp to 1)
+     * @param int $perPage Results per page (clamped to 1-50; values below 1 clamp to 1)
      *
      * @return list<array<array-key, mixed>> List of anime entries
      *
@@ -433,8 +474,8 @@ class AniListApi
 
         $data = $this->query($query, [
             'search' => $search,
-            'page' => $page,
-            'perPage' => min($perPage, 50),
+            'page' => max(1, $page),
+            'perPage' => max(1, min($perPage, 50)),
         ]);
 
         return self::readPageList($data, 'media');
@@ -447,8 +488,8 @@ class AniListApi
      * dead code.
      *
      * @param string $search Search query
-     * @param int $page Page number (1-indexed)
-     * @param int $perPage Results per page (max 50)
+     * @param int $page Page number (1-indexed; values below 1 clamp to 1)
+     * @param int $perPage Results per page (clamped to 1-50; values below 1 clamp to 1)
      *
      * @return list<array<array-key, mixed>> List of manga entries
      *
@@ -469,8 +510,8 @@ class AniListApi
 
         $data = $this->query($query, [
             'search' => $search,
-            'page' => $page,
-            'perPage' => min($perPage, 50),
+            'page' => max(1, $page),
+            'perPage' => max(1, min($perPage, 50)),
         ]);
 
         return self::readPageList($data, 'media');
@@ -612,21 +653,26 @@ class AniListApi
      * in {@see AniListPlugin::syncStatusList()} stitches pages together, and
      * page boundaries are only sound under a fixed order.
      *
-     * @param string $username AniList username
+     * @param string $username AniList username; "" dispatches unqueried (the
+     *                         "no username" arm) and any value the settings
+     *                         boundary would not store verbatim is refused
      * @param string|null $status Filter by status (CURRENT, COMPLETED, PLANNING, PAUSED, DROPPED)
-     * @param int $page Page number
-     * @param int $perPage Items per page
+     * @param int $page Page number (values below 1 clamp to 1)
+     * @param int $perPage Items per page (clamped to 1-50; values below 1 clamp to 1)
      *
      * @return list<array<array-key, mixed>> User's media list entries
      *
      * @throws AniListApiException
+     * @throws \InvalidArgumentException When the username is neither "" nor settings-well-formed
      */
     public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
     {
+        self::assertUsableUsername($username);
+
         $variables = [
             'userName' => $username,
-            'page' => $page,
-            'perPage' => min($perPage, 50),
+            'page' => max(1, $page),
+            'perPage' => max(1, min($perPage, 50)),
         ];
 
         $typeFilter = 'type: ANIME';
@@ -682,21 +728,26 @@ class AniListApi
      * of this list inherits the same fixed-order requirement, and paging
      * without it silently duplicates or drops entries.
      *
-     * @param string $username AniList username
+     * @param string $username AniList username; "" dispatches unqueried (the
+     *                         "no username" arm) and any value the settings
+     *                         boundary would not store verbatim is refused
      * @param string|null $status Filter by status (CURRENT, COMPLETED, PLANNING, PAUSED, DROPPED)
-     * @param int $page Page number
-     * @param int $perPage Items per page
+     * @param int $page Page number (values below 1 clamp to 1)
+     * @param int $perPage Items per page (clamped to 1-50; values below 1 clamp to 1)
      *
      * @return list<array<array-key, mixed>> User's media list entries
      *
      * @throws AniListApiException
+     * @throws \InvalidArgumentException When the username is neither "" nor settings-well-formed
      */
     public function getUserMangaList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
     {
+        self::assertUsableUsername($username);
+
         $variables = [
             'userName' => $username,
-            'page' => $page,
-            'perPage' => min($perPage, 50),
+            'page' => max(1, $page),
+            'perPage' => max(1, min($perPage, 50)),
         ];
 
         $typeFilter = 'type: MANGA';

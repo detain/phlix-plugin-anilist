@@ -607,6 +607,72 @@ final class AniListApiTest extends TestCase
         $this->assertFalse(AniListSettings::isWellFormedToken("a\r\nb"));
         $this->assertTrue(AniListSettings::isWellFormedToken('abc.DEF-123'));
     }
+
+    /**
+     * phlix-anilist-037: the public entry points clamped perPage at the top
+     * only — `min($perPage, 50)` — so 0 or negative values rode straight
+     * into the GraphQL variables (upstream schema error at best, and the
+     * page counter was entirely unguarded). These are public API methods:
+     * the author's own parse-boundary law applies, floor included. Pins the
+     * clamp at BOTH ends for all four paginating sites, the two search
+     * twins and the two user-list twins.
+     */
+    public function testPaginationInputsAreClampedAtBothEndsOnEveryPaginatingSite(): void
+    {
+        $http = new MockHttpClient([['data' => ['Page' => ['media' => [], 'mediaList' => []]]]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        /** @var array<string, \Closure(int, int): void> $sites */
+        $sites = [
+            'searchAnime' => static fn (int $page, int $perPage) => $api->searchAnime('Test', $page, $perPage),
+            'searchManga' => static fn (int $page, int $perPage) => $api->searchManga('Test', $page, $perPage),
+            'getUserAnimeList' => static fn (int $page, int $perPage) => $api->getUserAnimeList('testuser', null, $page, $perPage),
+            'getUserMangaList' => static fn (int $page, int $perPage) => $api->getUserMangaList('testuser', null, $page, $perPage),
+        ];
+
+        // [in-page, in-perPage, expected page, expected perPage]
+        $cases = [
+            'zero both' => [0, 0, 1, 1],
+            'negative page' => [-5, 25, 1, 25],
+            'negative perPage' => [3, -10, 3, 1],
+            'flood perPage capped' => [2, 1000, 2, 50],
+            'in-range untouched' => [4, 25, 4, 25],
+            'large page passes (sound paging is unbounded above)' => [PHP_INT_MAX, 50, PHP_INT_MAX, 50],
+        ];
+
+        foreach ($sites as $name => $call) {
+            foreach ($cases as [$page, $perPage, $wantPage, $wantPerPage]) {
+                $call($page, $perPage);
+
+                /** @var array<string, mixed> $variables */
+                $variables = $http->lastData['variables'];
+                $this->assertSame(
+                    $wantPage,
+                    $variables['page'],
+                    "{$name}: page {$page} must ride as {$wantPage}"
+                );
+                $this->assertSame(
+                    $wantPerPage,
+                    $variables['perPage'],
+                    "{$name}: perPage {$perPage} must ride as {$wantPerPage}"
+                );
+            }
+        }
+    }
+
+    public function testPaginationDefaultsStillRideUnchanged(): void
+    {
+        $http = new MockHttpClient([['data' => ['Page' => ['media' => [], 'mediaList' => []]]]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $api->searchAnime('Test');
+        $this->assertSame(1, $http->lastData['variables']['page']);
+        $this->assertSame(25, $http->lastData['variables']['perPage']);
+
+        $api->getUserAnimeList('testuser');
+        $this->assertSame(1, $http->lastData['variables']['page']);
+        $this->assertSame(50, $http->lastData['variables']['perPage']);
+    }
 }
 
 /**
