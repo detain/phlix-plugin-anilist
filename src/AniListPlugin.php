@@ -71,11 +71,6 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     public const PLUGIN_TYPE = 'metadata-provider';
 
     /**
-     * Interval for periodic watchlist sync (60 minutes).
-     */
-    private const SYNC_INTERVAL_SEC = 3600;
-
-    /**
      * Throttle between enrichment lookups, in seconds. One item per second is
      * 60 req/min, comfortably below AniList's ~90 req/min limit.
      */
@@ -1129,18 +1124,30 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * The `sync_interval_minutes` setting was parsed into
      * {@see AniListSettings::$syncIntervalMinutes} and then IGNORED — the timer
-     * used the hardcoded {@see self::SYNC_INTERVAL_SEC} constant, so changing the
-     * setting in the admin UI did nothing. This makes it real.
+     * used a hardcoded constant, so changing the setting in the admin UI did
+     * nothing. This makes it real.
      *
-     * Clamped to a one-minute floor: the value reaches us from admin input, and a
-     * zero or negative interval would arm a runaway timer inside a resident
-     * Workerman worker.
+     * Boot law: this runs inside EVERY forked worker's onEnable(), so it must
+     * never throw and never overflow. The configured minutes pass through
+     * {@see AniListSettings::clampSyncIntervalMinutes()} — the same 1..525600
+     * clamp the parse boundary in {@see AniListSettings::fromArray()} applies
+     * — so a direct-constructed settings object cannot smuggle a zero,
+     * negative, or PHP_INT_MAX interval into the timer any more (the huge int
+     * used to overflow * 60 to float and die on this method's int return
+     * type, phlix-anilist-003). The ceiling's seconds product is 31,536,000,
+     * comfortably inside int range.
+     *
+     * Floor law: a sub-one-minute value clamps UP to the one-minute floor —
+     * the fastest legal sync — rather than reverting to a default hour. The
+     * old code did the latter while its docblock promised the former; the
+     * prose was wrong (phlix-anilist-029). Now prose, code, and tests agree
+     * on the clamp.
      */
     private function syncIntervalSeconds(): int
     {
-        $minutes = $this->settings->syncIntervalMinutes;
+        $minutes = AniListSettings::clampSyncIntervalMinutes($this->settings->syncIntervalMinutes);
 
-        return $minutes >= 1 ? $minutes * 60 : self::SYNC_INTERVAL_SEC;
+        return $minutes * 60;
     }
 
     /**

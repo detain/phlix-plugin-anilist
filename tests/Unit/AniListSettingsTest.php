@@ -66,6 +66,59 @@ final class AniListSettingsTest extends TestCase
         $this->assertTrue($settings->autoMatch);
     }
 
+    public function testFromArrayClampsSyncIntervalMinutes(): void
+    {
+        // phlix-anilist-003: the parse boundary must never hand the timer
+        // arithmetic an unclamped int. Below the floor clamps UP to 1 minute;
+        // above the ceiling clamps DOWN to 525600 (one year). Both arms fail
+        // CEILED inside the boot-safe path — fromArray must not throw on a
+        // persisted blob, or every forked worker crash-loops at enable.
+        $this->assertSame(1, AniListSettings::fromArray(['sync_interval_minutes' => 0])->syncIntervalMinutes);
+        $this->assertSame(1, AniListSettings::fromArray(['sync_interval_minutes' => -1])->syncIntervalMinutes);
+        $this->assertSame(
+            1,
+            AniListSettings::fromArray(['sync_interval_minutes' => \PHP_INT_MIN])->syncIntervalMinutes
+        );
+        $this->assertSame(
+            AniListSettings::MAX_SYNC_INTERVAL_MINUTES,
+            AniListSettings::fromArray(['sync_interval_minutes' => \PHP_INT_MAX])->syncIntervalMinutes
+        );
+        $this->assertSame(525600, AniListSettings::MAX_SYNC_INTERVAL_MINUTES);
+
+        // In-range values and the type-fallback default are untouched.
+        $this->assertSame(120, AniListSettings::fromArray(['sync_interval_minutes' => 120])->syncIntervalMinutes);
+        $this->assertSame(60, AniListSettings::fromArray([])->syncIntervalMinutes);
+        $this->assertSame(60, AniListSettings::fromArray(['sync_interval_minutes' => null])->syncIntervalMinutes);
+        $this->assertSame(60, AniListSettings::fromArray(['sync_interval_minutes' => '60'])->syncIntervalMinutes);
+        $this->assertSame(60, AniListSettings::DEFAULT_SYNC_INTERVAL_MINUTES);
+    }
+
+    public function testSyncIntervalClampIsTotal(): void
+    {
+        $this->assertSame(1, AniListSettings::clampSyncIntervalMinutes(\PHP_INT_MIN));
+        $this->assertSame(1, AniListSettings::clampSyncIntervalMinutes(0));
+        $this->assertSame(60, AniListSettings::clampSyncIntervalMinutes(60));
+        $this->assertSame(525600, AniListSettings::clampSyncIntervalMinutes(525600));
+        $this->assertSame(525600, AniListSettings::clampSyncIntervalMinutes(\PHP_INT_MAX));
+
+        // The seconds product the timer arms with must fit in an int on every
+        // supported arch — this is the arithmetic that used to overflow.
+        $this->assertSame(31536000, AniListSettings::clampSyncIntervalMinutes(\PHP_INT_MAX) * 60);
+    }
+
+    public function testSyncIntervalRoundTripThroughArrayStaysStable(): void
+    {
+        // A clamped value re-parsed from the export shape must stay put:
+        // toArray emits the clamped minute count, so fromArray is idempotent
+        // on its own output.
+        $clamped = AniListSettings::fromArray(['sync_interval_minutes' => \PHP_INT_MAX]);
+
+        $this->assertSame(
+            $clamped->syncIntervalMinutes,
+            AniListSettings::fromArray($clamped->toArray())->syncIntervalMinutes
+        );
+    }
+
     public function testToArray(): void
     {
         $settings = new AniListSettings(

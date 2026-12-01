@@ -58,10 +58,43 @@ final class AniListSettings
     private const USERNAME_PATTERN = '/^[\x21-\x7E]{1,64}\z/';
 
     /**
+     * Fastest sync interval the plugin admits, in minutes (phlix-anilist-003).
+     *
+     * The value reaches us from admin input and arms a repeating Workerman
+     * timer inside a resident worker; a zero or negative interval would arm a
+     * runaway timer there, so the parse boundary fails any such value UP to
+     * this floor rather than reverting to the default hour.
+     */
+    public const MIN_SYNC_INTERVAL_MINUTES = 1;
+
+    /**
+     * Slowest sync interval the plugin admits: 525600 minutes, one year.
+     *
+     * Before the clamp the boundary admitted ANY int, and PHP_INT_MAX * 60
+     * overflowed to float, so the timer resolver's int return type threw a
+     * TypeError from onEnable in every forked worker — the repo's own boot
+     * law ("WIRE step must not throw at boot") broken by a pasted number.
+     * The ceiling keeps the seconds product at 31,536,000, far inside int
+     * range on every arch, so the timer arithmetic is total by construction.
+     */
+    public const MAX_SYNC_INTERVAL_MINUTES = 525600;
+
+    /**
+     * Interval used when the setting is absent or not an int (README law:
+     * default 60 minutes).
+     */
+    public const DEFAULT_SYNC_INTERVAL_MINUTES = 60;
+
+    /**
      * @param string|null $accessToken AniList API access token (null when not authenticated)
      * @param string $username AniList username for watchlist sync
      * @param bool $syncEnabled Whether watchlist sync is enabled
-     * @param int $syncIntervalMinutes How often to run sync (in minutes)
+     * @param int $syncIntervalMinutes How often to run sync, in minutes;
+     *                                 bounds 1..525600 are enforced by
+     *                                 {@see self::fromArray()} at the parse
+     *                                 boundary (clamped, never rejected), so
+     *                                 values arriving from persisted blobs can
+     *                                 never arm a runaway or overflowing timer
      * @param bool $autoMatch Whether to auto-match local media to AniList entries
      * @param bool $enabled Master on/off toggle — the same `enabled` key
      *                      {@see AniListPlugin::configure()} reads from the
@@ -76,7 +109,7 @@ final class AniListSettings
         private readonly ?string $accessToken = null,
         public readonly string $username = '',
         public readonly bool $syncEnabled = true,
-        public readonly int $syncIntervalMinutes = 60,
+        public readonly int $syncIntervalMinutes = self::DEFAULT_SYNC_INTERVAL_MINUTES,
         public readonly bool $autoMatch = true,
         public readonly bool $enabled = false,
     ) {
@@ -117,7 +150,11 @@ final class AniListSettings
      * Create settings from an array (as loaded from DB settings JSON).
      *
      * The token and the username pass the parse-boundary guards below;
-     * every other field keeps its type-fallback law.
+     * `sync_interval_minutes` passes {@see self::parseSyncIntervalMinutes()}
+     * and every other field keeps its type-fallback law. No arm of this
+     * method ever throws: it runs on persisted blobs at enable time inside
+     * every forked worker, and its output is what the sync timer is armed
+     * from — so the interval bounds are enforced here, in the boot-safe path.
      *
      * @param array<string, mixed> $data Key-value array from settings_json
      *
@@ -129,14 +166,66 @@ final class AniListSettings
             accessToken: self::parseToken($data['access_token'] ?? null),
             username: self::parseUsername($data['username'] ?? null),
             syncEnabled: is_bool($data['sync_enabled'] ?? null) === true ? $data['sync_enabled'] : true,
-            syncIntervalMinutes: is_int($data['sync_interval_minutes'] ?? null) === true
-                ? $data['sync_interval_minutes']
-                : 60,
+            syncIntervalMinutes: self::parseSyncIntervalMinutes($data['sync_interval_minutes'] ?? null),
             autoMatch: is_bool($data['auto_match'] ?? null) === true ? $data['auto_match'] : true,
             // Master toggle keeps the configure() fail-closed law: anything
             // that is not literal true (missing key, non-bool) is disabled.
             enabled: is_bool($data['enabled'] ?? null) === true ? $data['enabled'] : false,
         );
+    }
+
+    /**
+     * Parse-boundary guard for the admin-supplied sync interval.
+     *
+     * A non-int is the documented type-fallback to the 60-minute default
+     * (same law as the other boolean fields). An int — even PHP_INT_MAX or
+     * PHP_INT_MIN — is CLAMPED into
+     * [{@see self::MIN_SYNC_INTERVAL_MINUTES}, {@see self::MAX_SYNC_INTERVAL_MINUTES}]
+     * rather than rejected: throwing here would crash-loop worker boot on a
+     * persisted blob (the reason {@see self::parseToken()} also fails closed
+     * instead of throwing), and silently reverting out-of-range values to the
+     * default would let an admin's deliberate extreme input change meaning.
+     * Clamping keeps every admitted value a legal timer interval: never a
+     * zero/negative arm, never an int-overflowing one.
+     *
+     * @param mixed $raw Raw `sync_interval_minutes` candidate
+     *
+     * @return int A minute count inside {@see self::clampSyncIntervalMinutes()}
+     */
+    private static function parseSyncIntervalMinutes(mixed $raw): int
+    {
+        if (is_int($raw) === false) {
+            return self::DEFAULT_SYNC_INTERVAL_MINUTES;
+        }
+
+        return self::clampSyncIntervalMinutes($raw);
+    }
+
+    /**
+     * The one clamp every sync-interval consumer consults.
+     *
+     * {@see self::fromArray()} runs it at the parse boundary and
+     * AniListPlugin::syncIntervalSeconds() runs it again at the timer site, so
+     * even a settings object built by direct construction (skipping the parse
+     * boundary) arms a finite, positive, non-overflowing interval. Total by
+     * construction: pure arithmetic, never throws.
+     *
+     * @param int $minutes Candidate interval in minutes
+     *
+     * @return int $minutes held inside
+     *             [{@see self::MIN_SYNC_INTERVAL_MINUTES}, {@see self::MAX_SYNC_INTERVAL_MINUTES}]
+     */
+    public static function clampSyncIntervalMinutes(int $minutes): int
+    {
+        if ($minutes < self::MIN_SYNC_INTERVAL_MINUTES) {
+            return self::MIN_SYNC_INTERVAL_MINUTES;
+        }
+
+        if ($minutes > self::MAX_SYNC_INTERVAL_MINUTES) {
+            return self::MAX_SYNC_INTERVAL_MINUTES;
+        }
+
+        return $minutes;
     }
 
     /**

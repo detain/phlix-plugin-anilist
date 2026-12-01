@@ -51,10 +51,28 @@ final class AniListSyncIntervalTest extends TestCase
         $this->assertSame(240 * 60, $this->resolve(240));
     }
 
-    public function test_non_positive_interval_falls_back_to_the_default(): void
+    public function test_non_positive_interval_clamps_to_the_one_minute_floor(): void
     {
-        $this->assertSame(3600, $this->resolve(0));
-        $this->assertSame(3600, $this->resolve(-1));
+        // phlix-anilist-003/-029: a sub-one-minute value used to silently fall
+        // back to a default hour while the prose promised a "one-minute floor".
+        // The clamp IS the prose now: 1 minute or below syncs at the fastest
+        // legal interval, and no representable value ever arms a zero-second
+        // runaway timer.
+        $this->assertSame(60, $this->resolve(0));
+        $this->assertSame(60, $this->resolve(-1));
+        $this->assertSame(60, $this->resolve(\PHP_INT_MIN));
+    }
+
+    public function test_huge_interval_clamps_to_the_year_ceiling(): void
+    {
+        // phlix-anilist-003 regression pin: PHP_INT_MAX * 60 overflowed to
+        // float and the int return type threw a TypeError from onEnable inside
+        // every forked worker — a persisted number could crash-loop host boot.
+        // The boundary clamp admits at most 525600 minutes (one year); the
+        // timer site re-clamps, so even this direct-constructed outlier
+        // resolves to a finite int seconds value instead of throwing.
+        $this->assertSame(525600 * 60, $this->resolve(\PHP_INT_MAX));
+        $this->assertSame(31536000, $this->resolve(\PHP_INT_MAX));
     }
 
     /**
