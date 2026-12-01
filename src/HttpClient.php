@@ -36,7 +36,10 @@ use Psr\Log\NullLogger;
  * the backoff does not block the loop either. A server-supplied delay above
  * {@see self::MAX_BACKOFF_SEC} is not obeyed — AniList's own limit windows are
  * short, so anything longer is a misconfiguration or a hostile header, and
- * waiting it out would stall the resident sync worker (M-ANILIST-09).
+ * waiting it out would stall the resident sync worker (M-ANILIST-09). A delay
+ * below {@see self::MIN_RETRY_AFTER_SEC} is raised to that floor instead of
+ * obeyed: a 429 that asks for a zero-delay retry must never produce one
+ * (phlix-anilist-008).
  *
  * @package Phlix\Plugins\Metadata\AniList
  */
@@ -66,6 +69,20 @@ class HttpClient implements HttpClientInterface
 
     /** Base backoff (seconds) when the server sends no usable Retry-After. */
     private const DEFAULT_BACKOFF_SEC = 2.0;
+
+    /**
+     * Floor (seconds) for an obeyed Retry-After delay.
+     *
+     * A 429 carrying `Retry-After: 0` (or a sub-second fraction) contradicts
+     * itself: the endpoint declares itself rate-limited and asks for an
+     * immediate re-ask in one header. Obeying it turns the retry loop into a
+     * zero-delay hammer — MAX_RETRIES burns through within microseconds while
+     * the limit window drains not at all, and a broken proxy or a hostile
+     * server can steer the resident worker into exactly that pattern. Every
+     * obeyed delay is therefore clamped up to this floor; malformed values
+     * (negative, non-finite, above the ceiling) take the ladder as before.
+     */
+    private const MIN_RETRY_AFTER_SEC = 1.0;
 
     /**
      * Ceiling (seconds) for a server-supplied Retry-After delay.
@@ -510,6 +527,11 @@ class HttpClient implements HttpClientInterface
      * and falls back to a plain sleep outside a Workerman runtime. Protected so
      * tests can assert the backoff was invoked without actually waiting.
      *
+     * The zero/negative early return is defense in depth, not the 429 law:
+     * since phlix-anilist-008 {@see retryAfterSeconds()} never yields a
+     * non-positive interval (obeyed delays start at the floor, the ladder
+     * above it), so this arm only guards hypothetical other callers.
+     *
      * @param float $seconds Seconds to back off
      *
      * @return void
@@ -531,12 +553,16 @@ class HttpClient implements HttpClientInterface
     /**
      * Resolve the backoff interval for a 429, honouring Retry-After when present.
      *
-     * A numeric Retry-After within {@see self::MAX_BACKOFF_SEC} is obeyed as the
-     * server asked. Above the ceiling it is NOT — AniList's own limit windows are
-     * short, so a multi-minute delay means a broken proxy or a hostile header,
-     * and a cooperative worker must not park on it; such attempts fall back to
-     * the exponential ladder (M-ANILIST-09). A negative or non-finite value is
-     * malformed and takes the ladder too; a literal 0 is obeyed (retry now).
+     * A numeric Retry-After inside the
+     * {@see self::MIN_RETRY_AFTER_SEC}..{@see self::MAX_BACKOFF_SEC} window is
+     * obeyed as the server asked, raised to the floor when smaller than it.
+     * Above the ceiling it is NOT — AniList's own limit windows are short, so a
+     * multi-minute delay means a broken proxy or a hostile header, and a
+     * cooperative worker must not park on it; such attempts fall back to the
+     * exponential ladder (M-ANILIST-09). A negative or non-finite value is
+     * malformed and takes the ladder too. Zero is obeyed as the floor, never as
+     * an instant re-ask: a 429 demanding zero backoff would turn every retry
+     * into a hammer of the already rate-limited endpoint (phlix-anilist-008).
      *
      * @param string|null $retryAfter Raw Retry-After header value (delta-seconds)
      * @param int $attempt Zero-indexed retry attempt
@@ -547,10 +573,11 @@ class HttpClient implements HttpClientInterface
     {
         if ($retryAfter !== null && is_numeric($retryAfter) === true) {
             $seconds = (float) $retryAfter;
-            // A literal 0 is a legitimate "retry now"; a negative or non-finite
-            // value is a malformed header and falls through to the ladder.
+            // A negative or non-finite value is a malformed header and falls
+            // through to the ladder; anything else inside the window is obeyed,
+            // clamped up to the floor so "wait zero" still means a real wait.
             if ($seconds >= 0.0 && is_finite($seconds) && $seconds <= self::MAX_BACKOFF_SEC) {
-                return $seconds;
+                return max($seconds, self::MIN_RETRY_AFTER_SEC);
             }
         }
 

@@ -66,7 +66,13 @@ final class AniListHttpClientBackoffTest extends TestCase
         }
     }
 
-    public function test_zero_retry_after_is_legit_and_negative_falls_to_ladder(): void
+    /**
+     * phlix-anilist-008: a literal 0 used to be obeyed as "retry now", and the
+     * old pin quietly filtered the zero out of the recorded sleeps to keep that
+     * law true. Now 0 is raised to the 1s floor, so the whole sleep list is
+     * asserted EXACTLY — no filter, and no zero-delay retry can hide in it.
+     */
+    public function test_zero_retry_after_takes_the_one_second_floor_and_negative_falls_to_ladder(): void
     {
         $client = new BackoffProbeHttpClient([
             ['status' => 429, 'body' => '', 'retry_after' => '0'],
@@ -77,8 +83,27 @@ final class AniListHttpClientBackoffTest extends TestCase
 
         $client->post('https://graphql.anilist.co', ['query' => 'x']);
 
-        // 0 obeyed (no sleep recorded or 0.0), then ladder 4 (attempt 1), 8 (attempt 2)
-        $this->assertSame([4.0, 8.0], array_values(array_filter($client->sleeps, static fn ($s) => $s > 0.0)));
+        // 0 raised to the 1s floor, then ladder 4 (attempt 1), 8 (attempt 2).
+        $this->assertSame([1.0, 4.0, 8.0], $client->sleeps);
+    }
+
+    /**
+     * The floor covers sub-second fractions, not only zero: is_numeric()
+     * admits '0.5', so an uncapped obey-path could still hammer at 2 Hz.
+     * Fractions inside the window ride the same clamp — as their own value
+     * once raised, never as the ladder (the header is well-formed).
+     */
+    public function test_sub_second_retry_after_is_raised_to_the_floor(): void
+    {
+        $client = new BackoffProbeHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => '0.5'],
+            ['status' => 429, 'body' => '', 'retry_after' => '0.25'],
+            ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+        ]);
+
+        $client->post('https://graphql.anilist.co', ['query' => 'x']);
+
+        $this->assertSame([1.0, 1.0], $client->sleeps);
     }
 
     public function test_persistent_429_throws_after_retries_are_exhausted(): void

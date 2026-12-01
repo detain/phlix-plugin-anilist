@@ -79,8 +79,11 @@ final class AniListHttpClientAdditionalTest extends TestCase
         $result = $method->invoke($client, '10', 0);
         $this->assertSame(10.0, $result);
 
-        // Literal 0 is a legitimate immediate retry
-        $this->assertSame(0.0, $method->invoke($client, '0', 0));
+        // phlix-anilist-008: zero and sub-second values are raised to the 1s
+        // floor — a 429 must never resolve to a zero-delay instant re-ask.
+        $this->assertSame(1.0, $method->invoke($client, '0', 0));
+        $this->assertSame(1.0, $method->invoke($client, '0.5', 0));
+        $this->assertSame(1.0, $method->invoke($client, '1', 0), 'exactly the floor is obeyed verbatim');
 
         // Negative Retry-After is malformed: falls through to the exponential ladder
         $result = $method->invoke($client, '-5', 0);
