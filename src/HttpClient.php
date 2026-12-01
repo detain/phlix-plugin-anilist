@@ -42,6 +42,19 @@ use Psr\Log\NullLogger;
  */
 class HttpClient implements HttpClientInterface
 {
+    /**
+     * Identifying User-Agent carried by EVERY outbound AniList request.
+     *
+     * AniList's API guidance asks clients to identify themselves, and the
+     * plugin family convention is the trakt sibling's shape (phlix-plugin-trakt
+     * src/HttpClient.php: 'phlix/<service> (+https://github.com/detain/<repo>)').
+     * It is injected by {@see self::request()} — the single choke point every
+     * get()/post() passes through — so no call path can dispatch without it;
+     * an explicit caller-supplied header still wins, mirroring the sibling's
+     * merge order (phlix-anilist-025).
+     */
+    private const USER_AGENT = 'phlix/anilist (+https://github.com/detain/phlix-plugin-anilist)';
+
     /** Maximum cooperative wait for a single request, in seconds. */
     private const MAX_WAIT_SEC = 30.0;
 
@@ -160,6 +173,11 @@ class HttpClient implements HttpClientInterface
      */
     private function request(string $method, string $url, array $data, array $headers): array
     {
+        // The family User-Agent rides EVERY request (phlix-anilist-025);
+        // ??= keeps an explicit caller header authoritative, and 429 retries
+        // reuse this same array, so the backoff loop dispatches identified too.
+        $headers['User-Agent'] ??= self::USER_AGENT;
+
         $attempt = 0;
 
         while (true) {

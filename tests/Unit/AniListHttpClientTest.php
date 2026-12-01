@@ -147,4 +147,131 @@ final class AniListHttpClientTest extends TestCase
 
         $client->post('https://graphql.anilist.co', ['query' => 'test']);
     }
+
+    /**
+     * The family convention (phlix-plugin-trakt src/HttpClient.php): every
+     * request identifies itself with 'phlix/<service> (+https://github.com/
+     * detain/<repo>)' so AniList's API guidance is honored (phlix-anilist-025).
+     */
+    public function testPostCarriesTheFamilyUserAgent(): void
+    {
+        $client = new class (new NullLogger()) extends HttpClient {
+            /** @var list<array<string, string>> */
+            public array $capturedHeaders = [];
+
+            protected function sendOnce(string $method, string $url, array $data, array $headers): array
+            {
+                $this->capturedHeaders[] = $headers;
+
+                return [
+                    'status' => 200,
+                    'body' => '{"data":{"ok":true}}',
+                    'retry_after' => null,
+                ];
+            }
+        };
+
+        $client->post('https://graphql.anilist.co', ['query' => 'test'], [
+            'Content-Type' => 'application/json',
+            'Authorization' => 'Bearer token',
+        ]);
+
+        $this->assertSame(
+            'phlix/anilist (+https://github.com/detain/phlix-plugin-anilist)',
+            $client->capturedHeaders[0]['User-Agent'],
+        );
+        // The caller's own headers survive the injection untouched.
+        $this->assertSame('application/json', $client->capturedHeaders[0]['Content-Type']);
+        $this->assertSame('Bearer token', $client->capturedHeaders[0]['Authorization']);
+    }
+
+    public function testGetCarriesTheFamilyUserAgentWithoutAnyCallerHeaders(): void
+    {
+        $client = new class (new NullLogger()) extends HttpClient {
+            /** @var list<array<string, string>> */
+            public array $capturedHeaders = [];
+
+            protected function sendOnce(string $method, string $url, array $data, array $headers): array
+            {
+                $this->capturedHeaders[] = $headers;
+
+                return [
+                    'status' => 200,
+                    'body' => '{"data":{"ok":true}}',
+                    'retry_after' => null,
+                ];
+            }
+        };
+
+        $client->get('https://example.com/api');
+
+        $this->assertSame(
+            'phlix/anilist (+https://github.com/detain/phlix-plugin-anilist)',
+            $client->capturedHeaders[0]['User-Agent'],
+        );
+    }
+
+    public function testCallerSuppliedUserAgentIsNotOverwritten(): void
+    {
+        $client = new class (new NullLogger()) extends HttpClient {
+            /** @var list<array<string, string>> */
+            public array $capturedHeaders = [];
+
+            protected function sendOnce(string $method, string $url, array $data, array $headers): array
+            {
+                $this->capturedHeaders[] = $headers;
+
+                return [
+                    'status' => 200,
+                    'body' => '{"data":{"ok":true}}',
+                    'retry_after' => null,
+                ];
+            }
+        };
+
+        $client->post('https://graphql.anilist.co', ['query' => 'test'], [
+            'User-Agent' => 'custom-agent/1.0',
+        ]);
+
+        $this->assertSame('custom-agent/1.0', $client->capturedHeaders[0]['User-Agent']);
+    }
+
+    public function testUserAgentIsCarriedOnEveryRetryOfARateLimitedRequest(): void
+    {
+        $client = new class (new NullLogger()) extends HttpClient {
+            /** @var list<array<string, string>> */
+            public array $capturedHeaders = [];
+
+            protected function sendOnce(string $method, string $url, array $data, array $headers): array
+            {
+                $this->capturedHeaders[] = $headers;
+
+                return [
+                    'status' => 429,
+                    'body' => '',
+                    'retry_after' => '0',
+                ];
+            }
+
+            protected function backoffSleep(float $seconds): void
+            {
+                // No real waiting in the suite.
+            }
+        };
+
+        try {
+            $client->post('https://graphql.anilist.co', ['query' => 'test']);
+        } catch (\Phlix\Plugins\Metadata\AniList\AniListApiException) {
+            // Expected: retries exhausted, every attempt identified.
+        }
+
+        // 1 initial attempt + MAX_RETRIES retries, all carrying the UA.
+        $this->assertCount(4, $client->capturedHeaders);
+        foreach ($client->capturedHeaders as $headers) {
+            $this->assertSame(
+                'phlix/anilist (+https://github.com/detain/phlix-plugin-anilist)',
+                $headers['User-Agent'],
+            );
+        }
+    }
 }
