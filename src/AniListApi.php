@@ -156,11 +156,29 @@ class AniListApi
             'variables' => $variables,
         ], $this->headers());
 
-        if (isset($response['errors']) && is_array($response['errors']) === true) {
-            throw new AniListApiException(
-                self::formatGraphQLErrors($response['errors']),
-                notFound: self::graphQLErrorsReportNotFound($response['errors']),
-            );
+        // ANL-009: isset alone = fault. A present `errors` key is an API
+        // failure whatever its shape. The old `isset() && is_array()` gate
+        // let a scalar envelope ("errors": "db down") fall through as a
+        // quiet success: with no `data` the call answered the empty list,
+        // the lookup wrappers mapped that to null, and the drain memo
+        // cached the null as DEFINITIVE absence — a transport fault
+        // laundered into "no such entry", the exact fault-as-absence this
+        // class's own law forbids. Not-found is therefore classified ONLY
+        // from the structured array arm (which itself still demands the
+        // documented "Not found" message equality); a malformed envelope
+        // throws and can never be an answer.
+        if (isset($response['errors']) === true) {
+            /** @var mixed $errors */
+            $errors = $response['errors'];
+
+            if (is_array($errors) === true) {
+                throw new AniListApiException(
+                    self::formatGraphQLErrors($errors),
+                    notFound: self::graphQLErrorsReportNotFound($errors),
+                );
+            }
+
+            throw new AniListApiException(self::formatMalformedGraphQLErrors($errors));
         }
 
         return is_array($response['data'] ?? null) === true ? $response['data'] : [];
@@ -259,6 +277,38 @@ class AniListApi
         }
 
         return implode('; ', $messages);
+    }
+
+    /**
+     * Format a present-but-not-array `errors` fragment into exception text.
+     *
+     * A scalar where the schema promises a list is still remote-controlled
+     * prose (a "db down" string, a CDN page serialized oddly), so it enters
+     * the message through the same scrub-and-cap as the structured arm —
+     * every plugin catch site logs `$e->getMessage()`. The not-found flag
+     * is never consulted from here: absence is only ever the documented
+     * structured shape, so a malformed envelope fails closed as a fault
+     * and the callers' memo cannot cache it (ANL-009). Non-strings render
+     * in their encoded form and an unserializable one is named instead of
+     * vanishing, mirroring {@see self::formatGraphQLErrors()}'s discipline.
+     *
+     * @param mixed $errors Raw decoded `errors` fragment (non-array)
+     *
+     * @return string
+     */
+    private static function formatMalformedGraphQLErrors(mixed $errors): string
+    {
+        $prefix = 'AniList GraphQL error (malformed errors envelope): ';
+
+        if (is_string($errors) === true) {
+            return $prefix . HttpClient::safeErrorBodySnippet($errors);
+        }
+
+        $encoded = json_encode($errors);
+
+        return $prefix . HttpClient::safeErrorBodySnippet(
+            is_string($encoded) === true ? $encoded : '(unserializable)'
+        );
     }
 
     /**

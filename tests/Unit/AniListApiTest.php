@@ -432,6 +432,97 @@ final class AniListApiTest extends TestCase
         $api->getMediaById(1);
     }
 
+    /**
+     * ANL-009: a PRESENT `errors` key is a fault whatever its shape. The old
+     * `isset() && is_array()` gate let every fragment below fall through as a
+     * quiet success: empty data, null from the lookup wrappers, and the drain
+     * memo caching that null as DEFINITIVE absence — a transport fault
+     * laundered into "no such entry". Mutation law: restore the `&& is_array`
+     * arm and each case here answers null/[] again.
+     *
+     * @return array<string, array{mixed}>
+     */
+    public static function malformedErrorsEnvelopeProvider(): array
+    {
+        return [
+            'scalar string' => ['db down'],
+            'scalar integer' => [503],
+            'scalar float' => [1.5],
+            'scalar boolean' => [true],
+            'INF float (unserializable)' => [json_decode('1e999')],
+            'documented word as scalar' => ['Not found'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('malformedErrorsEnvelopeProvider')]
+    public function testMalformedErrorsEnvelopeFailsClosed(mixed $errors): void
+    {
+        $http = new MockHttpClient([['errors' => $errors]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        try {
+            $api->query('query { Media { id } }');
+            $this->fail('a present errors key is a fault, never a silent success');
+        } catch (AniListApiException $e) {
+            $this->assertStringContainsString('malformed errors envelope', $e->getMessage());
+            $this->assertFalse($e->isNotFound(), 'absence is classified only from the structured arm');
+        }
+    }
+
+    public function testScalarNotFoundLookingEnvelopeNeverAnswersAsAbsence(): void
+    {
+        // The crown-jewel shape of the fail-open. The documented absence is
+        // the LIST arm ([['message' => 'Not found']], pinned in
+        // AniListW14L8Test); the bare scalar is not. Treated as success the
+        // wrapper returned null, the plugin memoized it for the whole drain
+        // cycle, and enrichment went silently quiet over a live fault.
+        $http = new MockHttpClient([['errors' => 'Not found']]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        try {
+            $api->getMediaByMalId(4242);
+            $this->fail('a malformed envelope must throw, not answer null for the memo to cache');
+        } catch (AniListApiException $e) {
+            $this->assertFalse($e->isNotFound());
+        }
+    }
+
+    public function testMalformedErrorsProseEntersTheMessageScrubbed(): void
+    {
+        // Remote-controlled even when scalar: the class law that scrubs and
+        // caps structured messages covers this arm too, or a forged
+        // newline/ANSI payload would reach every plugin log through
+        // $e->getMessage() unsanitized.
+        $http = new MockHttpClient([['errors' => "db down\n\x1b[31mforged"]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        try {
+            $api->query('query { Media { id } }');
+            $this->fail('expected the malformed envelope to throw');
+        } catch (AniListApiException $e) {
+            $message = $e->getMessage();
+        }
+
+        $this->assertStringNotContainsString("\n", $message);
+        $this->assertStringNotContainsString("\x1b", $message);
+        $this->assertStringContainsString('db down', $message, 'clean prose must survive the treatment');
+        $this->assertStringContainsString('malformed errors envelope', $message);
+    }
+
+    public function testErrorsNullIsAbsenceOfErrorsNotAFault(): void
+    {
+        // isset() semantics kept honest: GraphQL envelopes commonly ride
+        // "errors": null beside valid data — that is the conventional
+        // no-errors shape, not a malformed one. Only a SET errors key faults.
+        $http = new MockHttpClient([['errors' => null, 'data' => ['Media' => ['id' => 7]]]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $entry = $api->getMediaById(7);
+
+        $this->assertNotNull($entry);
+        $this->assertSame(7, $entry['id']);
+    }
+
     public function testUserMangaListQueryCarriesAStableSortForPaging(): void
     {
         // M-ANILIST-05 added sort: [MEDIA_ID] to the anime twin because
