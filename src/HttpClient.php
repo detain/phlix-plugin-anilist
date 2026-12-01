@@ -338,7 +338,7 @@ class HttpClient implements HttpClientInterface
      *
      * @return array{status: int, body: string, retry_after: string|null}
      *
-     * @throws AniListApiException On transport failure or timeout
+     * @throws AniListApiException On request-encode failure, transport failure or timeout
      */
     protected function sendOnce(string $method, string $url, array $data, array $headers): array
     {
@@ -370,6 +370,27 @@ class HttpClient implements HttpClientInterface
             'retry_after' => null,
             'error' => null,
         ];
+
+        // Encode the POST body at this boundary, before any transport state
+        // is touched: json_encode() returns false when $data carries invalid
+        // UTF-8 anywhere, and the old `(string)` cast turned that false into
+        // an empty body dispatched anyway — upstream answered with an opaque
+        // GraphQL parse error while the real fault (our own dirty payload)
+        // stayed hidden. Fail loud here instead, naming the encode error as
+        // the cause (phlix-anilist-026). An array always encodes to non-empty
+        // JSON ([] becomes '[]'), so a null body means "not a POST".
+        $requestBody = null;
+        if ($method === 'POST') {
+            $encoded = json_encode($data);
+            if (is_string($encoded) === false) {
+                throw new AniListApiException(
+                    'AniList POST body could not be JSON-encoded ('
+                    . json_last_error_msg()
+                    . '); refusing to dispatch an empty request'
+                );
+            }
+            $requestBody = $encoded;
+        }
 
         $parsedHost = parse_url($url, PHP_URL_HOST);
         $hostKey = is_string($parsedHost) && $parsedHost !== '' ? $parsedHost : $url;
@@ -406,8 +427,8 @@ class HttpClient implements HttpClientInterface
             },
         ];
 
-        if ($method === 'POST') {
-            $options['data'] = (string) json_encode($data);
+        if ($requestBody !== null) {
+            $options['data'] = $requestBody;
         }
 
         $client->request($url, $options);

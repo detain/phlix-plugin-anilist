@@ -525,7 +525,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         if ($externalId === null) {
             $this->logger->debug('AniList: no external ID found for media item', [
                 'media_item_id' => $mediaItemId,
-                'name' => $mediaItem->name,
+                // Filesystem-derived like the remote fields: it gets the
+                // same single-line scrub before reaching the log stream
+                // (phlix-anilist-039).
+                'name' => self::printableForLog($mediaItem->name),
             ]);
             return;
         }
@@ -766,14 +769,26 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * {@see AniListSettings::fromArray()} already refuses a dirty username
      * at the parse boundary; this is the log-site half for consumers that
-     * construct settings directly. Control/bidi families go through
-     * {@see self::scrubRemoteText()}, the tab/LF/CR that helper keeps for
-     * stored prose are dropped too (a line break in a log value forges a
-     * line), and the result is capped by {@see self::boundedForLog()}.
+     * construct settings directly. The scrub, line-break strip and cap all
+     * live in {@see self::printableForLog()}.
      */
     private static function usernameForLog(string $username): string
     {
-        $scrubbed = str_replace(["\r", "\n", "\t"], '', self::scrubRemoteText($username) ?? '');
+        return self::printableForLog($username);
+    }
+
+    /**
+     * Project an arbitrary string as a single-line, log-safe value.
+     *
+     * The shared log scrub: control/bidi families (including the raw DEL
+     * byte) go through {@see self::scrubRemoteText()}; the tab/LF/CR that
+     * helper keeps for stored prose are dropped here — a line break in a
+     * log value forges a line — and the result is capped by
+     * {@see self::boundedForLog()}.
+     */
+    private static function printableForLog(string $value): string
+    {
+        $scrubbed = str_replace(["\r", "\n", "\t"], '', self::scrubRemoteText($value) ?? '');
 
         return self::boundedForLog($scrubbed);
     }
@@ -782,8 +797,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Render a remote answer (mutation result, decoded payload fragment) for
      * a log line as a bounded string.
      *
-     * json_encode escapes C0 control characters, so the encoded form is
-     * log-safe on the control-char axis; the cap bounds the flood axis. An
+     * json_encode escapes most C0 control characters, but DEL (0x7F) passes
+     * through the encoder raw — some log consumers treat it as a delete
+     * command — so the encoded form still runs through the shared
+     * {@see self::printableForLog()} scrub, which also drops any stray line
+     * breaks and applies the cap that bounds the flood axis. An
      * unserializable value is named, never imploded into empty prose.
      *
      * @param array<array-key, mixed> $value Remote-derived array
@@ -792,7 +810,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     {
         $encoded = json_encode($value);
 
-        return self::boundedForLog(is_string($encoded) === true ? $encoded : '(unserializable)');
+        return self::printableForLog(is_string($encoded) === true ? $encoded : '(unserializable)');
     }
 
     /**
@@ -1065,8 +1083,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
             // The SaveMediaListEntry answer is remote-controlled content:
             // log a bounded JSON projection, never the decoded array whole
-            // (json_encode escapes control characters, and the cap keeps a
-            // pathological payload from flooding the log stream).
+            // (json_encode escapes most control characters, the shared
+            // scrub removes the raw DEL byte it lets through, and the cap
+            // keeps a pathological payload from flooding the log stream).
             $this->logger->info('AniList: synced episode progress', [
                 'anilist_id' => $anilistId,
                 'episode' => $episodeNumber,
