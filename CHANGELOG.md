@@ -17,8 +17,46 @@ ever resolvable through the dev channel (default-branch HEAD pin, version
 ## [Unreleased] — 0.4.x development line
 
 ### Changed
-- Dependencies: dev toolchain upgraded to PHPUnit ^12.5 (was ^10.0; 343 tests pass unchanged) and PHPStan 2.3.5; `detain/phlix-shared` pin left at ^0.54.0 by design. GitHub Actions were already on current majors (checkout v6, SHA-pinned setup-php).
+- Dependencies: dev toolchain upgraded to PHPUnit ^12.5 (was ^10.0; 343 tests pass unchanged) and PHPStan 2.3.5; `detain/phlix-shared` pin left at ^0.54.0 by design. GitHub Actions were already on current majors (checkout v6, SHA-pinned setup-php). Lock-only refresh (`d7ef02e`, `composer.lock` the sole file moved): PHPStan 2.3.5 → 2.3.7 and PHPUnit 12.5.44 → 12.5.45, both inside the stated constraints.
 - Audit gate (MAL-17): `scripts/security-audit-check.php` messages no longer print the slash-stem plurals "advisory/ies" / "repository/ies"; they pluralise correctly (1 advisory, 2 advisories). Estate family wave; test mirrors updated in lockstep.
+- Dependencies pin-history: `detain/phlix-shared` re-pinned `^0.52.0` →
+  `^0.54.0` (`878fda0`, PG-210 estate re-pin wave LW-101) — the record step
+  between the W94 manifest truth below and the `^0.54.0` posture in the
+  Dependencies bullet above. Targeted `composer update detain/phlix-shared`
+  rotated exactly one lock node (v0.52.0 → v0.54.0, the tagged peel
+  `55f3e68`); the era-pin test `testTheSharedConstraintLeftTheCaret021Trap`
+  rotated its literal in the same commit (the `^0.21.0` anti-trap arm
+  untouched); the resolved set held at 33 packages; the lock's
+  plugin-api-version writer stamp moved 2.11.0 → 2.9.0 as this host's
+  composer 2.10.1 rewrote its own tool-stamp (matching every sibling lock
+  in the family).
+- Review-campaign majors batch W94 — analysis posture: PHPStan level 9 now
+  analyses the host-supplied classes against reality instead of around them
+  — `tests/Stub/` carries four analysis-only signature mirrors (the server
+  `MediaItem`/`ItemRepository`, Workerman `Timer` v5.2.3 and
+  `Http\Client` v3.1.3, wired via `phpstan.neon` `bootstrapFiles`, never
+  composer-autoloaded), and `phpstan.baseline.neon` is re-derived: the whole
+  12-family `class.notFound` block is cleared (23 entries / 33 errors to
+  13 entries / 16), each residual now a justified mixed-JSON or
+  deliberate-defense site with per-entry attribution (M-ANILIST-07);
+- The composer manifest tells the truth (M-ANILIST-05/07):
+  `detain/phlix-shared` is pinned to the consumed API surface at `^0.52.0`
+  as of this batch (since re-pinned `^0.54.0` by `878fda0` — see the
+  pin-history entry above; the stale `^0.21.0` let every fresh install drift
+  the vendored contract layer), `ext-mbstring` is declared for the `mb_*`
+  calls the plugin actually makes, and `workerman/http-client` moved to
+  `suggest` — the transport is host-supplied at runtime and the plugin must
+  not claim it as its own dependency. `/composer.lock` is no longer
+  git-ignored: the lock is committed so CI installs exactly the audited
+  graph.
+- `AniListApi::setFavorite()` (bool argument the API never echoed back) is
+  replaced by `toggleFavorite(int $mediaId)`, issuing the single AniList
+  `ToggleFavourite` mutation whose result is the toggled entry (M-ANILIST-18).
+- `AniListSettings::$accessToken` is private and read through the explicit
+  `accessToken()` accessor; `toArray()` omits the bearer token unless the
+  caller passes `$includeSecret`, and only `toSpaArray()` (which never
+  carries it) may reach a wire — the host contract is now documented at the
+  holder (M-ANILIST-11).
 
 ### Fixed
 - ANL-2 — single-syncer flock election per tick + 0.7s page-walk pacing (d4dcc45).
@@ -184,6 +222,15 @@ ever resolvable through the dev channel (default-branch HEAD pin, version
   site this batch scrubbed (the surviving one is the narrowed
   `buildMetadataFromEntry` boundary).
 
+- S-anilist-41 (phlix-anilist-056) — canonical tagline: `composer.json`
+  description narrowed from "anime/manga metadata and watchlist sync" to
+  "anime metadata and watchlist sync, over the AniList GraphQL API", now
+  byte-identical in sense to the README lead ANL-12 set (the AniList manga
+  API twins have zero production callers; the plugin's live paths are anime
+  enrichment, watchlist sync and episode progress). The historical PG-055
+  entry above quoted the old "anime/manga" wording — left verbatim as
+  history; this row is the forward-only correction.
+
 - Review-campaign copy batch W05-L5 (estate lane `w05L5`, register
   `plugin-anilist__copywriter.md`; items PG-049…PG-054) — README/`plugin.json`
   copy truth, code untouched:
@@ -344,33 +391,6 @@ ever resolvable through the dev channel (default-branch HEAD pin, version
     (`hrtime(true)`) instead of counting nominal 1ms ticks, which understated
     elapsed time on a loaded worker and stretched the real wait by the tick
     overrun factor (M-ANILIST-17).
-
-### Changed
-- Review-campaign majors batch W94 — analysis posture: PHPStan level 9 now
-  analyses the host-supplied classes against reality instead of around them
-  — `tests/Stub/` carries four analysis-only signature mirrors (the server
-  `MediaItem`/`ItemRepository`, Workerman `Timer` v5.2.3 and
-  `Http\Client` v3.1.3, wired via `phpstan.neon` `bootstrapFiles`, never
-  composer-autoloaded), and `phpstan.baseline.neon` is re-derived: the whole
-  12-family `class.notFound` block is cleared (23 entries / 33 errors to
-  13 entries / 16), each residual now a justified mixed-JSON or
-  deliberate-defense site with per-entry attribution (M-ANILIST-07);
-- The composer manifest tells the truth (M-ANILIST-05/07):
-  `detain/phlix-shared` is pinned to the consumed API surface at `^0.52.0`
-  (the stale `^0.21.0` let every fresh install drift the vendored contract
-  layer), `ext-mbstring` is declared for the `mb_*` calls the plugin
-  actually makes, and `workerman/http-client` moved to `suggest` — the
-  transport is host-supplied at runtime and the plugin must not claim it as
-  its own dependency. `/composer.lock` is no longer git-ignored: the lock is
-  committed so CI installs exactly the audited graph.
-- `AniListApi::setFavorite()` (bool argument the API never echoed back) is
-  replaced by `toggleFavorite(int $mediaId)`, issuing the single AniList
-  `ToggleFavourite` mutation whose result is the toggled entry (M-ANILIST-18).
-- `AniListSettings::$accessToken` is private and read through the explicit
-  `accessToken()` accessor; `toArray()` omits the bearer token unless the
-  caller passes `$includeSecret`, and only `toSpaArray()` (which never
-  carries it) may reach a wire — the host contract is now documented at the
-  holder (M-ANILIST-11).
 
 ### Added
 - This CHANGELOG (`anilist minors` docs-truth batch).
