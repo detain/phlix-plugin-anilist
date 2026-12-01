@@ -96,27 +96,46 @@ final class HttpClientSeamTest extends TestCase
         $this->assertSame(1.5, $client->receivedSeconds);
     }
 
-    public function testTickDoesActualUsleep(): void
+    /**
+     * phlix-anilist-044: this test previously wrapped a tick() call in
+     * microtime() and asserted elapsed > 0.0001s. That measures the OS
+     * scheduler, not the plugin, and it load-flakes on shared runners.
+     * Assert the deterministic contract instead, in the call-site-plus-value
+     * pin idiom AniListSyncIntervalTest uses for timer arming: the seam is
+     * callable and returns void, its body sleeps through a usleep derived
+     * from TICK_SEC, and that derived sleep is a positive number of
+     * microseconds - so the cooperative wait in sendOnce() can never
+     * silently regress to a busy spin (what the elapsed check tried to
+     * catch, flakily).
+     */
+    public function testTickSleepsViaUsleepContractNotWallClock(): void
     {
         $client = new class extends HttpClient {
-            protected function sendOnce(string $method, string $url, array $data, array $headers): array
-            {
-                return ['status' => 200, 'body' => '{"data":{"ok":true}}', 'retry_after' => null];
-            }
         };
 
-        // Using reflection to access protected tick method
-        $ref = new \ReflectionClass($client);
-        $tickMethod = $ref->getMethod('tick');
+        $tickMethod = new \ReflectionMethod(HttpClient::class, 'tick');
         $tickMethod->setAccessible(true);
+        $this->assertNull(
+            $tickMethod->invoke($client),
+            'the default tick() must run to completion and return void'
+        );
 
-        $start = microtime(true);
-        $tickMethod->invoke($client);
-        $elapsed = microtime(true) - $start;
+        $src = file_get_contents(__DIR__ . '/../../src/HttpClient.php');
+        $this->assertIsString($src);
+        $this->assertMatchesRegularExpression(
+            '/protected function tick\(\): void\s*\{\s*usleep\(\(int\) \(self::TICK_SEC \* 1_000_000\)\);\s*\}/',
+            $src,
+            'tick() must sleep through usleep(TICK_SEC), not an empty body or a constant'
+        );
 
-        // tick() should sleep for ~0.001 seconds (1ms)
-        // Allow some tolerance for test environment variability
-        $this->assertGreaterThan(0.0001, $elapsed, 'tick() should perform actual usleep');
+        $tickSec = (new \ReflectionClass(HttpClient::class))->getConstant('TICK_SEC');
+        $this->assertIsFloat($tickSec);
+        $this->assertGreaterThan(0.0, $tickSec, 'TICK_SEC must be a positive duration');
+        $this->assertGreaterThanOrEqual(
+            1,
+            (int) ($tickSec * 1_000_000),
+            'the derived sleep must request at least one microsecond, never usleep(0)'
+        );
     }
 
     public function testBackoffSleepProcessesPositiveSeconds(): void
