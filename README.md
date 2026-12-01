@@ -58,6 +58,17 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | `sync_interval_minutes` | integer | No | No | `advanced` | `60` | How often to sync with AniList — **per worker process**. The host runs a pool of resident workers (~14) and each arms its own sync timer; each tick elects a single syncer per host via a non-blocking `flock()` on a per-user lockfile in the system temp dir (workers that lose the election skip the tick), and the winner paces its watchlist page-walk at 0.7 s per page. |
 | `auto_match` | boolean | No | No | `advanced` | `true` | Auto-match anime to AniList entries using the item's MyAnimeList id (mal_id). |
 
+> **`access_token` is stored in plaintext at rest.** The token you paste above
+> is persisted verbatim, unencrypted, in the host's plugin-settings storage
+> (`plugins.settings_json`) and therefore in every raw database backup and
+> dump — this plugin does not encrypt it. It is never returned to the admin
+> UI (the SPA projection carries only a `has_token` boolean) and never
+> appears in logs, but anyone with read access to the database or its
+> backups holds a working bearer credential, so protect those accordingly.
+> Encrypting it at rest — precedent: the sibling trakt plugin's
+> `SodiumTokenCipher`, keyed by its `token_encryption_key` setting — is an
+> open owner decision for this plugin.
+
 ## Development
 
 ```bash
