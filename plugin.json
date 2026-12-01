@@ -42,7 +42,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Enable list sync",
-            "description": "Sync your watched status and episode progress with your AniList list. Optional; default on."
+            "description": "Sync your watched status and episode progress with your AniList list. Optional; default on. Host requirement (local status write-back only): mapping AniList entries back to library items needs a phlix-server build carrying the metadata reverse-lookup hook (commit bfd4af98; no release tag through v1.2.3 includes it). On hosts without it the write-back is skipped with one warning logged per worker (not per entry), while episode progress, enrichment and matching keep working."
         },
         "sync_interval_minutes": {
             "type": "integer",

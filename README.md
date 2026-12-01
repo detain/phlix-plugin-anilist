@@ -16,9 +16,13 @@ library with anime metadata:
   (CURRENT/COMPLETED/PLANNING/PAUSED/DROPPED; the rarely-used REPEATING status
   is deliberately not synced) back to Phlix: entries are mapped to local items
   through the host repository's metadata lookup (`mal_id`), and the synced
-  AniList fields are written authoritatively for their own namespace. Release
-  hosts without the metadata lookup hook (pre-`phlix-server bfd4af98`) skip the
-  write-back with a logged notice; enrichment and progress sync are unaffected.
+  AniList fields are written authoritatively for their own namespace. Host
+  requirement (this leg only): the lookup ships in `phlix-server` commit
+  `bfd4af98`, and no server release tag through v1.2.3 carries it. Release
+  hosts without the hook skip the write-back entirely: the plugin logs a
+  single warning per worker when the skip first fires (once per host, not
+  once per entry) and stays in that mode until the host ships `bfd4af98`.
+  Enrichment and progress sync are unaffected.
 - **Episode progress** — tracks which episodes you've completed for each series.
 - **Average score & favourites** — surfaces AniList average scores and the community favourites count (how many AniList users favourited a title).
 

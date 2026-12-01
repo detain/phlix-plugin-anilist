@@ -116,6 +116,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private ?ItemRepository $itemRepository = null;
 
     /**
+     * Latch for the pre-hook host degrade report: set the first time an
+     * old-host skip fires in this worker, so a full watchlist walk reports
+     * the missing metadata lookup hook ONCE (at warning level — the whole
+     * write-back feature is off) instead of one line per list entry.
+     * Cleared by {@see onDisable()} so a later enable cycle reports afresh.
+     */
+    private bool $metadataHookDegradeLogged = false;
+
+    /**
      * Never null after construction: the constructor falls back to a
      * NullLogger, so call sites take a plain arrow rather than nullsafe
      * noise. Reassignable (not readonly) — onEnable() may adopt the host
@@ -269,7 +278,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * memo are dropped, the drain-armed flag is cleared honestly (any
      * outstanding one-shot tick is now stale), and the drain generation is
      * bumped so that stale tick no-ops instead of rebuilding the client or
-     * running beside a later cycle's chain.
+     * running beside a later cycle's chain. The old-host degrade latch is
+     * cleared too: a later enable cycle re-reports the missing metadata
+     * lookup hook once if the host still predates it.
      *
      * @return void
      */
@@ -287,6 +298,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         $this->api = null;
         $this->itemRepository = null;
+        $this->metadataHookDegradeLogged = false;
     }
 
     /**
@@ -1472,15 +1484,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // never be corrected by a later enrichment pass) — M-ANILIST-14.
         ];
 
-        // Map the entry back to a local row through the host metadata lookup
-        // (release-matrix notes in resolveMediaItemIdByMalId()).
+        // Map the entry back to a local row through the host metadata lookup.
+        // Every skip reason (old-host degrade once-per-worker, genuine miss
+        // per-entry) is logged inside resolveMediaItemIdByMalId() itself —
+        // release-matrix notes there (phlix-anilist-020).
         $mediaItemId = $this->resolveMediaItemIdByMalId($malId);
         if ($mediaItemId === null) {
-            $this->logger->debug(
-                'AniList: no local item carries this MAL id (or the host lacks the '
-                . 'metadata lookup hook); watchlist status skipped',
-                ['mal_id' => $malId]
-            );
             return;
         }
 
@@ -1498,8 +1507,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * on host master (phlix-server bfd4af98) but NOT in the released v1.2.x
      * tags — hence the runtime probe: calling it blind would fatal every
      * watchlist tick on a current release host. An old host degrades to the
-     * documented skip (logged, never silent); a modern host resolves exactly
-     * one row whose `metadata_json.mal_id` matches, or null for a genuine miss.
+     * documented skip, reported once per worker at warning level (never
+     * silent, never per-entry); a modern host resolves exactly one row whose
+     * `metadata_json.mal_id` matches, or null for a genuine per-entry miss
+     * (a debug line — the feature works, this item simply has no local row).
      *
      * @param int $malId MyAnimeList ID
      *
@@ -1511,23 +1522,51 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return null;
         }
 
-        if (method_exists($this->itemRepository, 'findByMetadataField') === false) {
-            $this->logger->debug(
-                'AniList: host predates the metadata lookup hook; watchlist status skipped',
-                ['mal_id' => $malId]
-            );
+        if ($this->hostHasMetadataLookup() === false) {
+            // Whole-feature degrade, not this entry's problem: one warning
+            // per worker covers the entire walk (phlix-anilist-020).
+            if ($this->metadataHookDegradeLogged === false) {
+                $this->metadataHookDegradeLogged = true;
+                $this->logger->warning(
+                    'AniList: host predates the metadata lookup hook (watchlist write-back needs '
+                    . 'a phlix-server release containing bfd4af98); status write-back skipped for '
+                    . 'every entry until the host is updated - enrichment and progress sync unaffected',
+                    ['mal_id' => $malId]
+                );
+            }
 
             return null;
         }
 
         $row = $this->itemRepository->findByMetadataField('mal_id', $malId);
         if ($row === null) {
+            $this->logger->debug(
+                'AniList: no local item carries this MAL id; watchlist status skipped',
+                ['mal_id' => $malId]
+            );
+
             return null;
         }
 
         $id = $row['id'] ?? null;
 
         return is_string($id) === true && $id !== '' ? $id : null;
+    }
+
+    /**
+     * Whether the wired host repository exposes the metadata reverse-lookup
+     * hook ({@see ItemRepository::findByMetadataField()}).
+     *
+     * Split out of {@see resolveMediaItemIdByMalId()} as a protected seam so
+     * the offline suites can simulate a release host that lacks the hook:
+     * the runtime stub mirrors the modern host surface, so method_exists()
+     * cannot be driven false through the object alone. The source pin in
+     * AniListPluginOnEnableTest still asserts the real probe lives here.
+     */
+    protected function hostHasMetadataLookup(): bool
+    {
+        return $this->itemRepository !== null
+            && method_exists($this->itemRepository, 'findByMetadataField');
     }
 
     /**
