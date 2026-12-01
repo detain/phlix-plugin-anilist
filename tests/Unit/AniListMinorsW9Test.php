@@ -118,6 +118,10 @@ final class AniListMinorsW9Test extends TestCase
         $this->assertArrayNotHasKey('access_token', $settings->toArray());
         $this->assertSame('s3cret', $settings->toArray(true)['access_token'], 'explicit includeSecret still round-trips');
         $this->assertSame('s3cret', $settings->accessToken());
+        // phlix-anilist-028: the export shape is complete — the 'enabled'
+        // master toggle configure() reads rides in both arms.
+        $this->assertArrayHasKey('enabled', $settings->toArray());
+        $this->assertArrayHasKey('enabled', $settings->toArray(true));
     }
 
     public function testTokenNeverLeaksViaObjectSerialization(): void

@@ -25,11 +25,15 @@ final class AniListSettingsTest extends TestCase
         $this->assertTrue($settings->syncEnabled);
         $this->assertSame(60, $settings->syncIntervalMinutes);
         $this->assertTrue($settings->autoMatch);
+        // phlix-anilist-028: master toggle keeps the configure() fail-closed
+        // law — an absent 'enabled' means disabled.
+        $this->assertFalse($settings->enabled);
     }
 
     public function testFromArray(): void
     {
         $data = [
+            'enabled' => true,
             'access_token' => 'test-token-123',
             'username' => 'testuser',
             'sync_enabled' => false,
@@ -44,6 +48,7 @@ final class AniListSettingsTest extends TestCase
         $this->assertFalse($settings->syncEnabled);
         $this->assertSame(120, $settings->syncIntervalMinutes);
         $this->assertFalse($settings->autoMatch);
+        $this->assertTrue($settings->enabled);
     }
 
     public function testFromArrayWithMissingKeys(): void
@@ -69,6 +74,7 @@ final class AniListSettingsTest extends TestCase
             syncEnabled: false,
             syncIntervalMinutes: 30,
             autoMatch: false,
+            enabled: true,
         );
 
         // M-ANILIST-11 custody law: the general shape omits the bearer token
@@ -81,6 +87,28 @@ final class AniListSettingsTest extends TestCase
         $this->assertFalse($array['sync_enabled']);
         $this->assertSame(30, $array['sync_interval_minutes']);
         $this->assertFalse($array['auto_match']);
+        // phlix-anilist-028: the master toggle is part of the complete shape
+        // in BOTH arms — it is not a secret, so even the default export carries it.
+        $this->assertTrue($array['enabled']);
+        $this->assertTrue($settings->toArray()['enabled']);
+    }
+
+    public function testEnabledMasterToggleRoundTrips(): void
+    {
+        // phlix-anilist-028: configure() reads $settings['enabled']; a
+        // round-trip through the export shape used to drop the key and
+        // silently reset the master toggle. It must now survive intact.
+        $enabled = AniListSettings::fromArray(['enabled' => true, 'username' => 'animefan']);
+
+        $this->assertTrue(AniListSettings::fromArray($enabled->toArray(true))->enabled);
+        $this->assertTrue(AniListSettings::fromArray($enabled->toArray())->enabled);
+        $this->assertSame($enabled->toArray(true), AniListSettings::fromArray($enabled->toArray(true))->toArray(true));
+
+        // Fail-closed both directions: literal false stays false through the
+        // round-trip, and a missing/garbage 'enabled' never becomes enabled.
+        $disabled = AniListSettings::fromArray(['enabled' => false, 'username' => 'animefan']);
+        $this->assertFalse(AniListSettings::fromArray($disabled->toArray(true))->enabled);
+        $this->assertFalse(AniListSettings::fromArray(['enabled' => 'yes'])->enabled);
     }
 
     public function testToSpaArrayRedactsToken(): void

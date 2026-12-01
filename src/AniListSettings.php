@@ -63,6 +63,12 @@ final class AniListSettings
      * @param bool $syncEnabled Whether watchlist sync is enabled
      * @param int $syncIntervalMinutes How often to run sync (in minutes)
      * @param bool $autoMatch Whether to auto-match local media to AniList entries
+     * @param bool $enabled Master on/off toggle — the same `enabled` key
+     *                      {@see AniListPlugin::configure()} reads from the
+     *                      settings map; carried here so the export shape
+     *                      round-trips it (phlix-anilist-028). Off by default,
+     *                      matching the configure() law: a missing or non-bool
+     *                      value means disabled.
      *
      * @throws \InvalidArgumentException When a non-empty token violates {@see self::TOKEN_PATTERN}
      */
@@ -72,6 +78,7 @@ final class AniListSettings
         public readonly bool $syncEnabled = true,
         public readonly int $syncIntervalMinutes = 60,
         public readonly bool $autoMatch = true,
+        public readonly bool $enabled = false,
     ) {
         // Class invariant, loud at construction: a dirty bearer value must
         // be unrepresentable. {@see fromArray()} sanitizes first — the
@@ -126,6 +133,9 @@ final class AniListSettings
                 ? $data['sync_interval_minutes']
                 : 60,
             autoMatch: is_bool($data['auto_match'] ?? null) === true ? $data['auto_match'] : true,
+            // Master toggle keeps the configure() fail-closed law: anything
+            // that is not literal true (missing key, non-bool) is disabled.
+            enabled: is_bool($data['enabled'] ?? null) === true ? $data['enabled'] : false,
         );
     }
 
@@ -217,21 +227,31 @@ final class AniListSettings
     /**
      * Convert settings to an array representation.
      *
+     * INTERNAL EXPORT/TEST SHAPE, not a host contract: the host stores the
+     * admin settings map directly (zero host callers of {@see toArray()} or
+     * of the `$includeSecret` arm were found by grep), so this shape exists
+     * for round-tripping the settings within the plugin and its tests.
+     * Completeness therefore means "every key {@see AniListPlugin::configure()}
+     * reads" — which includes the `enabled` master toggle. It used to be
+     * omitted, so a round-trip through the documented host-persistence shape
+     * silently reset the toggle (phlix-anilist-028); the key is emitted here
+     * and no host wiring is invented.
+     *
      * The bearer token is OMITTED by default (M-ANILIST-11): this general
      * shape is what callers log, diff and hand to generic serializers, and a
-     * secret must not ride along unasked. The `$includeSecret: true` shape
-     * exists solely for the HOST settings persistence round-trip (writing
-     * `plugins.settings_json` back): no caller inside this plugin passes it,
-     * and the tests exercise the branch directly to pin the wire shape the
-     * host contract requires. Wire/UI projection remains {@see toSpaArray()}.
+     * secret must not ride along unasked. The `$includeSecret: true` arm is
+     * exercised by this plugin's own tests to pin the persisted shape.
+     * Wire/UI projection remains {@see toSpaArray()}.
      *
-     * @param bool $includeSecret Include the raw access_token (host persistence contract only)
+     * @param bool $includeSecret Include the raw access_token (internal
+     *                            export/test shape only)
      *
      * @return array<string, mixed>
      */
     public function toArray(bool $includeSecret = false): array
     {
         $data = [
+            'enabled' => $this->enabled,
             'username' => $this->username,
             'sync_enabled' => $this->syncEnabled,
             'sync_interval_minutes' => $this->syncIntervalMinutes,

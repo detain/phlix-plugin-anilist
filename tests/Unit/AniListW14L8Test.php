@@ -396,6 +396,11 @@ final class AniListW14L8Test extends TestCase
             $settings->toArray(true)['access_token'],
             'the guard must not alter valid tokens'
         );
+
+        // phlix-anilist-028: the full persisted shape round-trips, master
+        // toggle included (it used to be omitted, resetting 'enabled').
+        $this->assertArrayHasKey('enabled', $settings->toArray(true));
+        $this->assertFalse($settings->toArray(true)['enabled'], 'absent-or-non-bool enabled stays fail-closed false');
     }
 
     // ------------------------------------------------------------------
