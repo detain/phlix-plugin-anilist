@@ -306,11 +306,26 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Release resources on disable.
      *
-     * Removes the repeating periodic-sync timer (an armed Workerman timer
+     * Disarms the repeating periodic-sync timer (an armed Workerman timer
      * fires until explicitly removed — leaving it would keep walking the
      * watchlist behind a disabled plugin) and drops the lazily built API
      * client, which holds the bearer token and the vendor TLS connection
      * pools. A later enable() re-arms and reconnects lazily.
+     *
+     * Confirmed-disarm law (phlix-anilist-002): the timer id is nulled
+     * ONLY when the {@see removeRepeatingTimer()} seam returns without
+     * throwing — i.e. when the runtime really executed the disarm. When
+     * the seam throws, the id is deliberately KEPT: the stacking guard in
+     * schedulePeriodicSync() reads that id, so a later enable cannot arm a
+     * twin timer on top of one that may still be alive (the old code
+     * swallowed the failed disarm and nulled the id anyway, which is how
+     * N enable/disable cycles produced N concurrent sync schedules). A
+     * failed disarm additionally clears the master enable flag, so the
+     * surviving tick fails the isConfigured() gate instead of rebuilding
+     * the token-holding client and churning the election lock behind a
+     * disabled plugin. A cleanly disarmed plugin has no live timer to
+     * gate; its enable flag moves with the host's next configure() — the
+     * settings round-trip the loader performs on every enable.
      *
      * The enrichment drain chain is ended explicitly rather than by the
      * accident of a null repository: the backlog and the per-cycle lookup
@@ -326,8 +341,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     public function onDisable(): void
     {
         if ($this->periodicTimerId !== null) {
-            $this->removeRepeatingTimer($this->periodicTimerId);
-            $this->periodicTimerId = null;
+            try {
+                $this->removeRepeatingTimer($this->periodicTimerId);
+                $this->periodicTimerId = null;
+            } catch (\Throwable $e) {
+                $this->enabled = false;
+                $this->logger->warning(
+                    'AniList: periodic sync timer could not be disarmed; '
+                    . 'keeping its id so a re-enable cannot stack a twin',
+                    ['error' => $e->getMessage()]
+                );
+            }
         }
 
         $this->enrichQueue = [];
@@ -1301,6 +1325,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * plugin must never leave a live timer that dials AniList. Arming is
      * idempotent while a timer is outstanding (same discipline as the
      * drainArmed bool), so repeated enable() calls cannot stack timers.
+     * The outstanding id is cleared only by a CONFIRMED disarm in
+     * onDisable() (phlix-anilist-002), so the stacking guard cannot be
+     * fooled by a disable whose disarm actually failed.
      *
      * HONEST SCOPE: one repeating timer per worker process. The host forks a
      * pool of resident Workerman workers and onEnable() executes in every
@@ -1373,17 +1400,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Disarm a timer armed through {@see addRepeatingTimer()}.
      *
-     * The paired seam for onDisable(); failing to remove (no Workerman
-     * runtime, or an id the loop never knew) cannot break disable, so the
-     * error is swallowed the same way the arm swallows it.
+     * The paired seam for onDisable(), calling the real vendor API: the
+     * host Workerman surface (workerman/workerman src/Timer.php) exposes
+     * del(), never remove() — the fabricated call, wrapped in a blanket
+     * catch, made EVERY disarm a silent no-op and turned disable into
+     * timer stacking (phlix-anilist-002). Nothing is swallowed here: when
+     * the runtime cannot execute the disarm the Error propagates and
+     * onDisable() decides — it keeps the id (stacking guard) and clears
+     * the enable flag (tick gate). Disable itself still cannot break,
+     * because the caller owns the catch.
      */
     protected function removeRepeatingTimer(int $timerId): void
     {
-        try {
-            \Workerman\Timer::remove($timerId);
-        } catch (\Throwable) {
-            // Nothing to disarm outside a Workerman process
-        }
+        \Workerman\Timer::del($timerId);
     }
 
     /**

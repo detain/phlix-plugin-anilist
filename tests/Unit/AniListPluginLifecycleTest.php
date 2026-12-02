@@ -983,4 +983,159 @@ final class AniListPluginLifecycleTest extends TestCase
         $this->assertCount($maxQueue, $queue);
         $this->assertNotContains('overflow_item', $queue);
     }
+
+    // ------------------------------------------------------------------
+    // phlix-anilist-002: onDisable must ACTUALLY disarm.
+    // Confirmed-disarm law: the timer id is nulled only when the
+    // removeRepeatingTimer() seam returns without throwing; when the seam
+    // throws (no Workerman runtime that can execute the call) the id is
+    // KEPT — the stacking guard in schedulePeriodicSync() reads it, so a
+    // later enable can never arm a twin on top of a possibly-alive timer —
+    // and the master enable flag is cleared so a surviving tick fails the
+    // isConfigured() gate. Spied through the protected seams (same posture
+    // as AniListPeriodicSyncTest::makeTimerSpyPlugin): the real Workerman
+    // class does not exist in a test process.
+    // ------------------------------------------------------------------
+
+    private function makeDisarmSpyPlugin(bool $disarmFails): object
+    {
+        $plugin = new class extends AniListPlugin {
+            /** @var list<int> */
+            public array $arms = [];
+
+            /** @var list<int> */
+            public array $removals = [];
+
+            public bool $disarmFails = false;
+
+            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+            {
+                $this->arms[] = $intervalSeconds;
+
+                return 777;
+            }
+
+            protected function removeRepeatingTimer(int $timerId): void
+            {
+                if ($this->disarmFails) {
+                    throw new \Error('simulated: no Workerman runtime');
+                }
+
+                $this->removals[] = $timerId;
+            }
+        };
+
+        $plugin->disarmFails = $disarmFails;
+
+        $this->setSpyProp($plugin, 'settings', new AniListSettings(
+            accessToken: 'test-token',
+            username: 'testuser',
+            syncEnabled: true,
+            syncIntervalMinutes: 15,
+        ));
+        $this->setSpyProp($plugin, 'enabled', true);
+        $this->setSpyProp($plugin, 'logger', new RecordingAniListLogger());
+        $this->setSpyProp($plugin, 'itemRepository', new ItemRepository());
+
+        return $plugin;
+    }
+
+    /**
+     * Reflection walker for the spy subclasses above: the timer/enable
+     * state properties are private to AniListPlugin, and the plain
+     * ReflectionProperty-on-object constructor does not resolve parent
+     * privates on a subclass instance — anchor on the declaring class and
+     * walk up (same idiom as AniListPeriodicSyncTest's spy helpers).
+     */
+    private function spyReflectionProperty(object $obj, string $name): \ReflectionProperty
+    {
+        for ($class = new \ReflectionClass($obj); $class !== false; $class = $class->getParentClass()) {
+            if (!$class->hasProperty($name)) {
+                continue;
+            }
+
+            $prop = $class->getProperty($name);
+            $prop->setAccessible(true);
+
+            return $prop;
+        }
+
+        throw new \RuntimeException("Property {$name} not found on " . $obj::class);
+    }
+
+    private function setSpyProp(object $obj, string $name, mixed $value): void
+    {
+        $this->spyReflectionProperty($obj, $name)->setValue($obj, $value);
+    }
+
+    private function getSpyProp(object $obj, string $name): mixed
+    {
+        return $this->spyReflectionProperty($obj, $name)->getValue($obj);
+    }
+
+    public function testOnDisableNullsTimerIdOnlyAfterConfirmedDisarm(): void
+    {
+        $plugin = $this->makeDisarmSpyPlugin(disarmFails: false);
+
+        $this->invoke($plugin, 'schedulePeriodicSync');
+        $this->assertSame(777, $this->getSpyProp($plugin, 'periodicTimerId'));
+
+        $plugin->onDisable();
+
+        $this->assertSame([777], $plugin->removals, 'the disarm seam must run on disable');
+        $this->assertNull($this->getSpyProp($plugin, 'periodicTimerId'), 'a confirmed disarm clears the id');
+        $this->assertTrue(
+            $this->getSpyProp($plugin, 'enabled'),
+            'a cleanly disarmed plugin has no live timer to gate; the enable flag moves with the host configure() cycle'
+        );
+    }
+
+    public function testOnDisableKeepsTimerIdWhenDisarmThrowsSoRearmIsRefused(): void
+    {
+        $plugin = $this->makeDisarmSpyPlugin(disarmFails: true);
+
+        $this->invoke($plugin, 'schedulePeriodicSync');
+        $plugin->onDisable();
+
+        $this->assertSame([], $plugin->removals);
+        $this->assertSame(
+            777,
+            $this->getSpyProp($plugin, 'periodicTimerId'),
+            'an unconfirmed disarm must not null the id — the stacking guard reads it'
+        );
+        $this->assertFalse(
+            $this->getSpyProp($plugin, 'enabled'),
+            'a possibly-surviving tick must fail the enable gate (phlix-anilist-002 zombie cure)'
+        );
+        $this->assertFalse($this->invoke($plugin, 'isConfigured'));
+
+        $logger = $this->getSpyProp($plugin, 'logger');
+        $warnings = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r['level'] === 'warning'
+                && str_contains($r['message'], 'could not be disarmed'),
+        ));
+        $this->assertCount(1, $warnings, 'the failed disarm must be loud, never swallowed');
+
+        // The twin guard: simulate the host's next configure()+onEnable()
+        // (enable flag back on) — the KEPT id must still refuse a second arm.
+        $this->setSpyProp($plugin, 'enabled', true);
+        $armsBefore = count($plugin->arms);
+        $this->invoke($plugin, 'schedulePeriodicSync');
+        $this->assertCount(
+            $armsBefore,
+            $plugin->arms,
+            'a failed disarm must not permit a twin arm after a later enable'
+        );
+
+        // And the surviving tick is a gated no-op: with the enable flag
+        // cleared, runScheduledSync refuses before it could ever rebuild
+        // the token-holding client.
+        $this->setSpyProp($plugin, 'enabled', false);
+        $this->invoke($plugin, 'runScheduledSync');
+        $this->assertNull(
+            $this->getSpyProp($plugin, 'api'),
+            'the gated tick must not rebuild the bearer-token client behind a disabled plugin'
+        );
+    }
 }

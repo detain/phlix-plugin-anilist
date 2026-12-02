@@ -524,4 +524,43 @@ final class AniListPluginOnEnableTest extends TestCase
 
         $this->assertTrue(true);
     }
+
+    // ------------------------------------------------------------------
+    // phlix-anilist-002 (offline source pins): the disarm must call the
+    // REAL vendor API. The fabricated Timer::remove() plus its blanket
+    // catch is the regression class — these pins fail loudly if either
+    // src/ or the PHPStan analysis stub ever mentions it again.
+    // ------------------------------------------------------------------
+
+    public function testDisarmCallsTheRealVendorApiAndNeverTheFabricatedOne(): void
+    {
+        $src = file_get_contents(dirname(__DIR__, 2) . '/src/AniListPlugin.php');
+        $this->assertIsString($src);
+        $this->assertMatchesRegularExpression(
+            '/\\\\Workerman\\\\Timer::del\(\s*\$timerId\s*\)/',
+            $src,
+            'removeRepeatingTimer() must call the real vendor del() API'
+        );
+        $this->assertDoesNotMatchRegularExpression(
+            '/Timer::remove\(/',
+            $src,
+            'Workerman\\Timer exposes no remove() — calling it (and swallowing the Error) was the silent-disarm bug'
+        );
+    }
+
+    public function testWorkermanTimerStubMirrorsTheRealVendorSurface(): void
+    {
+        $stub = file_get_contents(dirname(__DIR__, 1) . '/Stub/WorkermanTimer.php');
+        $this->assertIsString($stub);
+        $this->assertMatchesRegularExpression(
+            '/public static function del\(int \$timerId\): bool/',
+            $stub,
+            'the analysis stub must declare the vendor del() the src actually calls'
+        );
+        $this->assertDoesNotMatchRegularExpression(
+            '/function remove\(/',
+            $stub,
+            'the stub must not invent API the vendor does not ship — that is what let the fake call type-check'
+        );
+    }
 }
