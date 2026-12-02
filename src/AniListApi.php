@@ -448,8 +448,11 @@ class AniListApi
     /**
      * Search for anime by title.
      *
-     * Retained as public client API (host/plugin consumers); not internal
-     * dead code.
+     * Retained as public client API (no current consumers). Re-audited
+     * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
+     * inside the plugin's own internals, and none were found in the host's
+     * PHP or any sibling plugin. It is kept as public API surface on
+     * purpose — documented contract, not unnoticed internal dead code.
      *
      * @param string $search Search query
      * @param int $page Page number (1-indexed; values below 1 clamp to 1)
@@ -484,8 +487,11 @@ class AniListApi
     /**
      * Search for manga by title.
      *
-     * Retained as public client API (host/plugin consumers); not internal
-     * dead code.
+     * Retained as public client API (no current consumers). Re-audited
+     * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
+     * inside the plugin's own internals, and none were found in the host's
+     * PHP or any sibling plugin. It is kept as public API surface on
+     * purpose — documented contract, not unnoticed internal dead code.
      *
      * @param string $search Search query
      * @param int $page Page number (1-indexed; values below 1 clamp to 1)
@@ -520,8 +526,11 @@ class AniListApi
     /**
      * Look up a media entry by AniList ID.
      *
-     * Retained as public client API (host/plugin consumers); not internal
-     * dead code.
+     * Retained as public client API (no current consumers). Re-audited
+     * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
+     * inside the plugin's own internals, and none were found in the host's
+     * PHP or any sibling plugin. It is kept as public API surface on
+     * purpose — documented contract, not unnoticed internal dead code.
      *
      * A not-found answer — the GraphQL "Not found" error or an HTTP 404 from
      * the transport — is the documented `null` outcome, not an exception;
@@ -713,8 +722,11 @@ class AniListApi
     /**
      * Get a user's manga list with status filtering.
      *
-     * Retained as public client API (host/plugin consumers); not internal
-     * dead code.
+     * Retained as public client API (no current consumers). Re-audited
+     * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
+     * inside the plugin's own internals, and none were found in the host's
+     * PHP or any sibling plugin. It is kept as public API surface on
+     * purpose — documented contract, not unnoticed internal dead code.
      *
      * The one page fetched per call is sorted by MEDIA_ID, mirroring
      * {@see self::getUserAnimeList()}: a host consumer that stitches pages
@@ -839,8 +851,11 @@ class AniListApi
      * mutation, so the bool was inert and "remove" could actually ADD; the
      * honest surface drops the lie.
      *
-     * Retained as public client API (host/plugin consumers); not internal
-     * dead code.
+     * Retained as public client API (no current consumers). Re-audited
+     * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
+     * inside the plugin's own internals, and none were found in the host's
+     * PHP or any sibling plugin. It is kept as public API surface on
+     * purpose — documented contract, not unnoticed internal dead code.
      *
      * @param int    $mediaId   AniList media ID
      * @param string $mediaType 'ANIME' or 'MANGA' (the upstream Media.type values)
@@ -894,8 +909,11 @@ class AniListApi
     /**
      * Update the overall status for a media entry.
      *
-     * Retained as public client API (host/plugin consumers); not internal
-     * dead code.
+     * Retained as public client API (no current consumers). Re-audited
+     * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
+     * inside the plugin's own internals, and none were found in the host's
+     * PHP or any sibling plugin. It is kept as public API surface on
+     * purpose — documented contract, not unnoticed internal dead code.
      *
      * @param int $mediaId AniList media ID
      * @param string $status New status (CURRENT, COMPLETED, PLANNING, PAUSED, DROPPED)
