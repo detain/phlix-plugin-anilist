@@ -16,6 +16,10 @@
  * https://graphql.anilist.co, so this suite pins that the strict context is
  * actually in effect on the dispatch path — not just defined somewhere.
  *
+ * The file also carries the request-deadline law (phlix-anilist-042): the
+ * elapsed-budget refusal and the resolve-inside-budget return are driven
+ * through the REAL sendOnce() cooperative wait with an injected clock.
+ *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
  */
@@ -24,6 +28,7 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugins\Metadata\AniList;
 
+use Phlix\Plugins\Metadata\AniList\AniListApiException;
 use Phlix\Plugins\Metadata\AniList\HttpClient;
 use PHPUnit\Framework\TestCase;
 
@@ -31,6 +36,10 @@ use PHPUnit\Framework\TestCase;
  * Test-double for \Workerman\Http\Client: records constructor options and
  * resolves requests synchronously so parent::sendOnce() runs its full
  * construction → request → cooperative-wait path in-process.
+ *
+ * When {@see self::$holdRequestsPending} is set, request() only records the
+ * options and leaves the promise unresolved: the deadline arm then plays out
+ * against the caller's injected clock (phlix-anilist-042).
  */
 final class FakeWorkermanHttpClientForTls
 {
@@ -40,6 +49,16 @@ final class FakeWorkermanHttpClientForTls
     public static bool $constructed = false;
 
     public static int $constructCount = 0;
+
+    /**
+     * When true, request() records its options WITHOUT resolving: the real
+     * sendOnceAsync wait loop then runs against an unfulfilled promise,
+     * which is the situation the elapsed-deadline arm must refuse (phlix-anilist-042).
+     */
+    public static bool $holdRequestsPending = false;
+
+    /** @var array<string, mixed>|null */
+    public static ?array $heldOptions = null;
 
     /** @param array<string, mixed> $options */
     public function __construct(array $options = [])
@@ -52,6 +71,12 @@ final class FakeWorkermanHttpClientForTls
     /** @param array<string, mixed> $options */
     public function request(string $url, array $options = []): void
     {
+        if (self::$holdRequestsPending === true) {
+            self::$heldOptions = $options;
+
+            return;
+        }
+
         $options['success'](new FakeWorkermanHttpResponseForTls());
     }
 }
@@ -115,6 +140,13 @@ final class AniListHttpClientTlsTest extends TestCase
 
     protected function tearDown(): void
     {
+        // The alias to the real Workerman\\Http\\Client name is process-wide:
+        // a fake left in hold mode would strand the cooperative wait of any
+        // later test that rides this file's double. Clear the hold arms here,
+        // not only in setUp, so the mode never escapes a single test.
+        FakeWorkermanHttpClientForTls::$holdRequestsPending = false;
+        FakeWorkermanHttpClientForTls::$heldOptions = null;
+
         if (class_exists('Workerman\\Worker')) {
             $worker = 'Workerman\\Worker';
             $worker::$eventLoopClass = null;
@@ -130,6 +162,8 @@ final class AniListHttpClientTlsTest extends TestCase
         FakeWorkermanHttpClientForTls::$constructed = false;
         FakeWorkermanHttpClientForTls::$constructCount = 0;
         FakeWorkermanHttpClientForTls::$lastOptions = [];
+        FakeWorkermanHttpClientForTls::$holdRequestsPending = false;
+        FakeWorkermanHttpClientForTls::$heldOptions = null;
     }
 
     /**
@@ -360,6 +394,118 @@ final class AniListHttpClientTlsTest extends TestCase
         foreach ($pins as $pattern) {
             self::assertSame(1, preg_match($pattern, $source), 'the cURL transport must pin ' . $pattern);
         }
+    }
+
+    /**
+     * phlix-anilist-042: the request-timeout refusal is a deadline on
+     * ELAPSED monotonic time, not a count of nominal ticks. A vendor request
+     * that never resolves is driven through the real sendOnce() cooperative
+     * wait with a virtual clock that advances a full second per tick: the
+     * refusal arrives after exactly the MAX_WAIT_SEC budget of ticks. A wait
+     * that counted ticks, or read the real hrtime on either side of the
+     * comparison, cannot satisfy both the message and the tick budget under
+     * an injected clock (the runaway guard below converts such a mis-wiring
+     * into a fast, legible failure instead of a hung suite).
+     */
+    public function testAnUnresolvedRequestIsRefusedOnceTheElapsedBudgetIsSpent(): void
+    {
+        FakeWorkermanHttpClientForTls::$holdRequestsPending = true;
+
+        $client = new class extends HttpClient {
+            public int $ticks = 0;
+
+            private int $elapsedNs = 0;
+
+            protected function tick(): void
+            {
+                if (++$this->ticks > 1_000) {
+                    // Runaway guard (see docblock): resolve so the wait ends.
+                    $success = FakeWorkermanHttpClientForTls::$heldOptions['success'];
+                    if (is_callable($success)) {
+                        $success(new FakeWorkermanHttpResponseForTls());
+                    }
+
+                    return;
+                }
+
+                $this->elapsedNs += 1_000_000_000;
+            }
+
+            protected function monotonicNs(): int
+            {
+                return $this->elapsedNs;
+            }
+
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return true;
+            }
+        };
+
+        try {
+            $this->invokeSendOnce($client, 'https://graphql.anilist.co');
+            self::fail('an unresolved request must be refused when the elapsed budget is spent');
+        } catch (AniListApiException $exception) {
+            self::assertSame('AniList HTTP request timed out', $exception->getMessage());
+            self::assertNull(
+                $exception->httpStatus(),
+                'the refusal is transport-level: it carries no HTTP status'
+            );
+            self::assertFalse(
+                $exception->isNotFound(),
+                'a timeout must never classify as not-found'
+            );
+        }
+
+        self::assertTrue(
+            FakeWorkermanHttpClientForTls::$constructed,
+            'the request must have been dispatched for real before the wait began'
+        );
+
+        $budget = (new \ReflectionClass(HttpClient::class))->getConstant('MAX_WAIT_SEC');
+        self::assertIsFloat($budget);
+        self::assertSame(
+            (int) ceil($budget),
+            $client->ticks,
+            'a 1s-per-tick virtual clock must spend exactly the second-scale budget before refusing'
+        );
+    }
+
+    /**
+     * The other side of the same arm: a request that resolves inside the
+     * budget is returned, not refused. The clock is frozen at zero, so the
+     * ONLY exit from the wait is the resolve landing through the success
+     * closure — pinning that the deadline is a ceiling, never the routine
+     * return path.
+     */
+    public function testARequestResolvingInsideTheBudgetIsReturnedNotRefused(): void
+    {
+        FakeWorkermanHttpClientForTls::$holdRequestsPending = true;
+
+        $client = new class extends HttpClient {
+            protected function tick(): void
+            {
+                $success = FakeWorkermanHttpClientForTls::$heldOptions['success'];
+                if (is_callable($success)) {
+                    $success(new FakeWorkermanHttpResponseForTls());
+                }
+            }
+
+            protected function monotonicNs(): int
+            {
+                return 0;
+            }
+
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return true;
+            }
+        };
+
+        $result = $this->invokeSendOnce($client, 'https://graphql.anilist.co');
+
+        self::assertSame(200, $result['status']);
+        self::assertSame('{"data":{}}', $result['body']);
     }
 
     /**

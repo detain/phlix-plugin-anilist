@@ -479,9 +479,11 @@ class HttpClient implements HttpClientInterface
         // The budget is measured against monotonic wall time, not a count of
         // nominal ticks: on a loaded worker each tick can take far longer than
         // TICK_SEC, and counting ticks would silently stretch the real wait by
-        // the overrun factor (M-ANILIST-17).
-        $deadlineNs = hrtime(true) + (int) (self::MAX_WAIT_SEC * 1_000_000_000);
-        while ($state['done'] === false && hrtime(true) < $deadlineNs) {
+        // the overrun factor (M-ANILIST-17). The clock reads through
+        // monotonicNs() so the elapsed-deadline arm is behaviour-testable
+        // offline with an injected clock (phlix-anilist-042).
+        $deadlineNs = $this->monotonicNs() + (int) (self::MAX_WAIT_SEC * 1_000_000_000);
+        while ($state['done'] === false && $this->monotonicNs() < $deadlineNs) {
             $this->tick();
         }
 
@@ -847,6 +849,20 @@ class HttpClient implements HttpClientInterface
     protected function tick(): void
     {
         usleep((int) (self::TICK_SEC * 1_000_000));
+    }
+
+    /**
+     * Monotonic nanosecond clock — the meter behind the request deadline.
+     *
+     * hrtime() is the right source (M-ANILIST-17: monotonic, immune to wall
+     * -clock steps), but reading it inline would make the elapsed-deadline
+     * refusal in sendOnceAsync() untestable without a real 30s wait. Routing
+     * the reads through this seam lets tests inject a virtual clock and pin
+     * the arm behaviourally (phlix-anilist-042).
+     */
+    protected function monotonicNs(): int
+    {
+        return hrtime(true);
     }
 
     /**
