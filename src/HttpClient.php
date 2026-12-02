@@ -70,7 +70,7 @@ class HttpClient implements HttpClientInterface
     /** Maximum cooperative wait for a single request, in seconds. */
     private const MAX_WAIT_SEC = 30.0;
 
-    /** Cooperative tick interval, in seconds (1ms). */
+    /** Cooperative tick interval, in seconds (0.001 = 1 ms). */
     private const TICK_SEC = 0.001;
 
     /** Maximum automatic retries on an HTTP 429 response. */
@@ -110,12 +110,12 @@ class HttpClient implements HttpClientInterface
      * bounds its excerpt (safeErrorBodySnippet); the success path buffered
      * and json_decode()d whatever arrived with no ceiling at all. A hostile
      * or compromised upstream answering 200 with a gigabyte JSON inflates
-     * the resident worker through the decoder (decode multiplies memory
-     * several-fold) and the retained copy. Strict TLS to a fixed endpoint
-     * keeps this defense-in-depth, and the vendor buffers the message
-     * before this seam sees it — what the ceiling guarantees is that no
-     * response above it is ever decoded, duplicated into handler state,
-     * or kept alive in a resident worker.
+     * the resident worker through both the decoder (decode multiplies
+     * memory several-fold) and the retained copy. Strict TLS to a fixed
+     * endpoint keeps this defense-in-depth, and the vendor buffers the
+     * message before this seam sees it — what the ceiling guarantees is
+     * that no response above it is ever decoded, duplicated into handler
+     * state, or kept alive in a resident worker.
      */
     private const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
@@ -264,19 +264,19 @@ class HttpClient implements HttpClientInterface
     /**
      * Bound a remote error body for carriage inside an exception message.
      *
-     * Any 4xx/5xx body — and the vendor transport error text the Workerman
-     * client hands the error callback, which reaches us through the same
-     * exception channel — is fully remote-controlled: unbounded size floods
-     * the log stream, embedded newlines forge log entries, and ANSI/bidi
-     * control characters poison terminal log viewers — and call sites log
-     * this message verbatim (`'error' => $e->getMessage()`). Only a
+     * Any 4xx/5xx body is fully remote-controlled — as is the vendor
+     * transport error text the Workerman client hands the error callback,
+     * which reaches us through the same exception channel. Unbounded size
+     * floods the log stream, embedded newlines forge log entries, and
+     * ANSI/bidi control characters poison terminal log viewers. Call sites
+     * log this message verbatim (`'error' => $e->getMessage()`), so only a
      * control-char stripped, whitespace-collapsed, length-capped printable
      * excerpt is allowed to travel; the full body never leaves this method
-     * (and is not even logged at debug here — a flood-capable payload should
-     * not get a second ride into the log stream). The `HTTP <status>` prefix
-     * kept by the caller stays for human readers of the log line; the
-     * not-found classification AniListApi performs is TYPED (the answering
-     * status rides on the exception itself, see
+     * (and is not even logged at debug here — a flood-capable payload
+     * should not get a second ride into the log stream). The caller keeps
+     * its `HTTP <status>` prefix on the exception message for human readers
+     * of the log line; the not-found classification AniListApi performs is
+     * TYPED (the answering status rides on the exception itself, see
      * {@see AniListApiException::httpStatus()}).
      *
      * Shared with {@see AniListApi::formatGraphQLErrors()}: the HTTP-200
@@ -454,8 +454,8 @@ class HttpClient implements HttpClientInterface
                 $state['status'] = (int) $response->getStatusCode();
                 $state['body'] = (string) $response->getBody();
                 $retryAfter = $response->getHeaderLine('Retry-After');
-                // The vendor surface is untyped here (mixed); the declared
-                // shape demands the string actually be narrowed.
+                // The vendor surface is untyped here (mixed); narrow the
+                // header value to a string or null before storing.
                 $state['retry_after'] = is_string($retryAfter) === true && $retryAfter !== ''
                     ? $retryAfter
                     : null;

@@ -37,10 +37,10 @@ class AniListApi
     private const MAX_GRAPHQL_ERROR_MESSAGES = 5;
 
     /**
-     * The shared Media field selection requested by every media-shaped
-     * query (search, search, by-id, by-MAL-id).
+     * The shared Media field selection requested by the four media lookups
+     * (anime search, manga search, by-id, by-MAL-id).
      *
-     * Four near-verbatim copies of this ~26-line block had already drifted
+     * Four near-verbatim copies of this field block had already drifted
      * — the manga search silently lacked season/seasonYear/
      * nextAiringEpisode that the id lookups carried — and every future
      * field addition was a four-site edit where one missed copy becomes a
@@ -53,7 +53,7 @@ class AniListApi
      * `tags { name rank }` and `externalLinks { url site }` were the first
      * pruning; `type`, `meanScore` and the five-level nested
      * `relations { edges { … } }` selection followed for the same reason
-     * (phlix-anilist-013) — requested by every media-shaped query yet read
+     * (phlix-anilist-013) — requested by the media selections yet read
      * by nothing in {@see AniListPlugin::buildMetadataFromEntry()} or
      * anywhere else, paying dead response weight and query complexity
      * against the rate budget on every call. A field joins this list in

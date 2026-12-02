@@ -115,7 +115,7 @@ final class AniListSettings
     public const DEFAULT_SYNC_INTERVAL_MINUTES = 60;
 
     /**
-     * @param string|null $accessToken AniList API access token (null when not authenticated)
+     * @param string|null $accessToken AniList API access token (null when not connected)
      * @param string $username AniList username for watchlist sync
      * @param bool $syncEnabled Whether watchlist sync is enabled
      * @param int $syncIntervalMinutes How often to run sync, in minutes;

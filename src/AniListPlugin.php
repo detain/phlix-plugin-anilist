@@ -741,7 +741,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         // Within one drain cycle an ID resolves once (M-ANILIST-15):
-        // array_key_exists (not ??) so a memoized definitive-null hit counts.
+        // array_key_exists (not ??) so a memoized definitive not-found
+        // (null) hit still counts.
         if (array_key_exists($externalId, $this->lookupMemo) === true) {
             return $this->lookupMemo[$externalId];
         }
@@ -2102,10 +2103,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // with its scale (POINT_100 85 vs POINT_10_DECIMAL 8.5) — ANL-19.
             'anilist_score_format' => self::readScoreFormat($entry),
             'anilist_progress' => is_int($entry['progress'] ?? null) ? $entry['progress'] : null,
-            // The AniList favourite flag is deliberately absent: this path never
-            // fetches it, and hardcoding it false wrote a lie into metadata_json
-            // (it is also excluded from the gap-fill merge, so the false could
-            // never be corrected by a later enrichment pass) — M-ANILIST-14.
+            // The AniList favourite flag is deliberately absent: this path
+            // never fetches it, and hardcoding it false wrote a lie into
+            // metadata_json — false is NON-empty to the gap-fill merge, so a
+            // later enrichment pass preserves it and could never correct it;
+            // an absent key is a gap a real value can still fill — M-ANILIST-14.
         ];
 
         // Map the entry back to a local row through the host metadata lookup.
