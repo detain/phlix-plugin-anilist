@@ -103,9 +103,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Throttle between progress-write drains, in seconds. One queued series
      * per tick costs at most two dials (progress probe + save mutation), so a
-     * saturated progress chain stays under 30 req/min — room for the
-     * enrichment chain beside it inside AniList's ~90 req/min budget, with the
-     * transport's 429 ladder as the hard backstop (phlix-anilist-006).
+     * saturated progress chain stays at or under 40 req/min (two dials per
+     * 3 s drain). With the enrichment chain beside it, both saturated can
+     * reach ~100 req/min — past AniList's ~90 req/min budget; it is the
+     * transport's 429 ladder that keeps that inside the limit, not the
+     * interval alone (phlix-anilist-006).
      */
     private const PROGRESS_INTERVAL_SEC = 3;
 
@@ -2234,11 +2236,6 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         fclose($handle);
     }
 
-    /**
-     * Pause between page fetches of the watchlist walk.
-     *
-     * Protected seam so tests can observe pacing without waiting.
-     */
     /**
      * Pace between watchlist page fetches (phlix-anilist-040).
      *
