@@ -26,6 +26,14 @@ library with anime metadata:
   not once per entry) and stays in that mode until the host ships `bfd4af98`.
   Enrichment and progress sync are unaffected.
 - **Episode progress** — tracks which episodes you've completed for each series.
+  A progress write fires on a stop event only when every link in the chain holds:
+  playback reached the end, the item is episode-typed with an integer
+  `episode_number`, and its AniList media id is resolvable locally — either the
+  item's own `anilist_id` metadata (stamped by enrichment) or, for items not yet
+  enriched, a `mal_id` already resolved in the current drain cycle's lookup memo
+  (the stop path never dials AniList itself). A stop that cannot be mapped is
+  skipped and logged at warning level, so lost progress is visible rather than
+  silent.
 - **Average score & favourites** — surfaces AniList average scores and the
   community favourites count (how many AniList users favourited a title).
 

@@ -832,7 +832,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Handle playback stop — queue an AniList progress write if completed.
      *
-     * Every guard below is LOCAL (config flags + one repository read). The
+     * Every guard below is LOCAL (config flags, one repository read, and at
+     * most one read of the drain cycle's mal_id lookup memo). The
      * outbound probe+mutation ladder is never dialed from this handler — it
      * runs inside the request-serving worker, where even one bounded blocking
      * transport call would stall request serving for seconds and the full
@@ -871,10 +872,30 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        // Resolve the AniList media id locally: the item's own stamped
+        // anilist_id wins; an un-enriched item falls back to the per-cycle
+        // mal_id lookup memo (a pure array read — reading it never dials
+        // AniList, phlix-anilist-006). Both outcomes of an unresolved id are
+        // loud: the skip used to be a silent debug line, so progress lost to
+        // an unmappable stop was invisible (phlix-anilist-051).
         $anilistId = $mediaItem->metadata['anilist_id'] ?? null;
+        $malId = $mediaItem->metadata['mal_id'] ?? null;
+
+        if (is_int($anilistId) === false && is_int($malId)) {
+            $anilistId = $this->anilistIdFromMemo($malId);
+            if (is_int($anilistId)) {
+                $this->logger->warning('AniList: progress write resolved from mal_id lookup memo', [
+                    'media_item_id' => $event->mediaItemId,
+                    'mal_id' => $malId,
+                    'anilist_id' => $anilistId,
+                ]);
+            }
+        }
+
         if (is_int($anilistId) === false) {
-            $this->logger->debug('AniList: no anilist_id on media item, skipping progress sync', [
+            $this->logger->warning('AniList: no anilist_id on media item, skipping progress sync', [
                 'media_item_id' => $event->mediaItemId,
+                'mal_id' => is_int($malId) ? $malId : null,
             ]);
             return;
         }
@@ -989,6 +1010,33 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         return null;
+    }
+
+    /**
+     * Read a previously memoized AniList media id for a MAL id — local only.
+     *
+     * Coexists with the phlix-anilist-006 event-path law: this consults the
+     * per-drain-cycle lookup memo as a pure array read and NEVER dials the
+     * API, so a stop event can reuse an id the enrichment path already
+     * resolved without introducing a blocking transport call. Every miss
+     * (no entry, definitive not-found, or an entry without an integer id)
+     * answers null and the caller decides how loudly to report the loss
+     * (phlix-anilist-051).
+     *
+     * @param int $malId MyAnimeList ID from the item's metadata
+     *
+     * @return int|null The memoized AniList media id, or null
+     */
+    private function anilistIdFromMemo(int $malId): ?int
+    {
+        $entry = $this->lookupMemo[$malId] ?? null;
+        if (is_array($entry) === false) {
+            return null;
+        }
+
+        $id = $entry['id'] ?? null;
+
+        return is_int($id) ? $id : null;
     }
 
     /**
