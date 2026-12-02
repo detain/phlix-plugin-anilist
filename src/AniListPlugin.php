@@ -1427,13 +1427,30 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * onDisable() (phlix-anilist-002), so the stacking guard cannot be
      * fooled by a disable whose disarm actually failed.
      *
-     * HONEST SCOPE: one repeating timer per worker process. The host forks a
-     * pool of resident Workerman workers and onEnable() executes in every
-     * one of them, so the aggregate sync RATE is the worker count times the
-     * configured interval's rate, and each tick performs its own full page
-     * walk. No seam available to this plugin elects a single designated
-     * syncer (a host-side lock or scheduler would be required); the
-     * multiplication stands as documented behavior.
+     * HONEST SCOPE (phlix-anilist-021): one repeating timer per worker, one
+     * elected walk per tick. The host forks a pool of resident Workerman
+     * workers and onEnable() executes in every one of them, so each worker
+     * arms its own timer and the configured interval is a PER-WORKER
+     * cadence, not a server-global one. But the full watchlist walk is no
+     * longer performed by every tick: {@see runScheduledSync()} elects a
+     * single syncer through a non-blocking exclusive flock() on the
+     * per-username lockfile inside the 0700 per-UID election directory
+     * ({@see acquireSyncLock()}, phlix-anilist-027) — this docblock's
+     * earlier denial of any election seam described the pre-ANL-2 codebase
+     * and was stale. A worker whose tick finds the lock held skips it
+     * quietly: that is the design working, not a fault.
+     *
+     * What genuinely still multiplies across the pool: the enrichment drain
+     * chain is process-local (each worker queues its own items and drains
+     * them on its own throttled one-shot timer, {@see armDrainTimer()},
+     * never elected), and event handlers run in whichever worker receives
+     * the event — {@see onPlaybackStopped()} writes episode progress inline
+     * through {@see syncProgressToAniList()} outside any lock. And an
+     * election that cannot run AT ALL (the lock path refused or unopenable)
+     * admits every worker by default — fail OPEN, announced once per enable
+     * cycle at warning level — or skips all ticks under
+     * {@see self::LOCK_FAIL_CLOSED_ENV} (fail CLOSED); the branch policy
+     * lives in {@see runScheduledSync()}.
      */
     private function schedulePeriodicSync(): void
     {
