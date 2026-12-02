@@ -33,8 +33,13 @@ use Psr\Log\NullLogger;
  * Enrichment is never performed inline in the event handler — each new item is
  * pushed onto a bounded in-worker queue drained by a throttled one-shot timer
  * (one item per {@see self::ENRICH_INTERVAL_SEC}) so a large scan cannot flood
- * AniList's ~90 req/min budget. All network I/O flows through the non-blocking
- * {@see HttpClient}.
+ * AniList's ~90 req/min budget. Progress write-back follows the same law
+ * (phlix-anilist-006): a stop event resolves the write locally (repository
+ * read only) and enqueues it; the probe+mutation ladder runs on its own
+ * throttled drain timer ({@see self::PROGRESS_INTERVAL_SEC}), never inside the
+ * request-serving worker. All network I/O flows through the {@see HttpClient}
+ * — whose default transport is deadline-bounded blocking cURL since
+ * phlix-anilist-001, which is exactly why nothing may dial from an event path.
  *
  * Timers are process-local, and that is load-bearing for sizing: the host
  * forks a pool of resident Workerman workers (~14) and {@see onEnable()}
@@ -64,9 +69,10 @@ use Psr\Log\NullLogger;
  * enable cycle stands (the id is kept and repeat arming is refused), and
  * {@see onDisable()} removes it — an untracked repeating timer would
  * survive disable and stack a new
- * full-walk timer on every enable/disable cycle. The enrichment drain
- * chain is ended by onDisable() too (backlog dropped, drain generation
- * bumped so an outstanding one-shot tick no-ops). The Workerman calls sit
+ * full-walk timer on every enable/disable cycle. Both drain chains
+ * (enrichment and progress) are ended by onDisable() too (backlogs dropped,
+ * the shared drain generation bumped so any outstanding one-shot tick
+ * no-ops). The Workerman calls sit
  * behind the protected {@see addRepeatingTimer()} /
  * {@see removeRepeatingTimer()} / {@see addOneShotTimer()} seams (same
  * posture as HttpClient's sendOnce/tick seams) because the Workerman
@@ -95,6 +101,22 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const MAX_ENRICH_QUEUE = 5000;
 
     /**
+     * Throttle between progress-write drains, in seconds. One queued series
+     * per tick costs at most two dials (progress probe + save mutation), so a
+     * saturated progress chain stays under 30 req/min — room for the
+     * enrichment chain beside it inside AniList's ~90 req/min budget, with the
+     * transport's 429 ladder as the hard backstop (phlix-anilist-006).
+     */
+    private const PROGRESS_INTERVAL_SEC = 3;
+
+    /**
+     * Hard cap on the pending progress backlog. Entries COALESCE per series
+     * (one slot per AniList media ID), so this bounds distinct series stopped
+     * inside one drain window, not raw stop events.
+     */
+    private const MAX_PROGRESS_QUEUE = 100;
+
+    /**
      * Page size for one watchlist fetch (AniList's own perPage maximum).
      */
     private const SYNC_PAGE_SIZE = 50;
@@ -112,6 +134,22 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * seconds (~85 req/min worst case, inside AniList's ~90 req/min budget).
      */
     private const SYNC_PAGE_PACING_SEC = 0.7;
+
+    /**
+     * Ceiling for ONE blocking page-pacing sleep, in seconds
+     * (phlix-anilist-040).
+     *
+     * Outside a coroutine runtime {@see \Workerman\Timer::sleep()} cannot
+     * yield, and the old fallback usleep()ed the FULL pacing interval per
+     * page — a 100-page walk blocked the resident worker ~70s per status
+     * (~350s per tick, holding the election lock). The fallback is now
+     * bounded to this cap: worst case ~5s of sleep-induced block per status
+     * walk. Cooperative hosts (live coroutine, sleep hook) still pace the
+     * full interval, and on non-yielding hosts the blocking-cURL fetch
+     * latency itself dominates the 50ms floor; strict rate discipline there
+     * stays with the transport's 429 ladder.
+     */
+    private const PAGE_SLEEP_BLOCK_CAP_SEC = 0.05;
 
     /**
      * Ceiling (characters) for one remote-derived value entering a log
@@ -216,6 +254,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private bool $viewerVerified = false;
 
     /**
+     * Latch for the degraded page-pacing notice (phlix-anilist-040): set the
+     * first time a watchlist page sleep falls back to the bounded micro-sleep
+     * in this enable cycle, so a non-yielding host announces the degradation
+     * once instead of one line per page. Cleared by {@see onDisable()} so a
+     * later enable cycle re-reports if the runtime still cannot yield.
+     */
+    private bool $pacingDegradeLogged = false;
+
+    /**
      * Never null after construction: the constructor falls back to a
      * NullLogger, so call sites take a plain arrow rather than nullsafe
      * noise. Reassignable (not readonly) — onEnable() may adopt the host
@@ -248,6 +295,22 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * doubling the enrichment rate.
      */
     private int $drainGeneration = 0;
+
+    /**
+     * Bounded backlog of pending progress writes, coalesced per series:
+     * AniList media ID => newest completed episode, in FIFO insertion order.
+     *
+     * The stop-event path (phlix-anilist-006) only ever enqueues here;
+     * {@see onProgressDrainTick()} performs the actual dial. Newest-wins is
+     * the user-visible law (later stop = further along); the remote monotonic
+     * guard in {@see syncProgressToAniList()} is the belt either way.
+     *
+     * @var array<int, int>
+     */
+    private array $progressQueue = [];
+
+    /** Whether the progress drain timer is armed (prevents double-arming). */
+    private bool $progressDrainArmed = false;
 
     /**
      * mal_id => AniList entry (null = definitive not-found), scoped to one
@@ -442,11 +505,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->enrichQueue = [];
         $this->resetLookupMemo();
         $this->drainArmed = false;
+        // Both drain chains end here (phlix-anilist-006): the progress
+        // backlog is dropped alongside the enrichment one, and the shared
+        // generation bump below makes any outstanding progress tick stale.
+        $this->progressQueue = [];
+        $this->progressDrainArmed = false;
         $this->drainGeneration++;
 
         $this->api = null;
         $this->itemRepository = null;
         $this->metadataHookDegradeLogged = false;
+        $this->pacingDegradeLogged = false;
         // Latch lifecycle (phlix-anilist-022): the client carrying the
         // token-account confirmation is dropped, so the confirmation goes
         // with it — a later enable cycle re-proves the pairing.
@@ -632,7 +701,141 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Handle playback stop — sync episode progress to AniList if completed.
+     * Push a resolved progress write onto the bounded backlog and ensure the
+     * throttled drain timer is running (phlix-anilist-006).
+     *
+     * Coalescing law: one slot per AniList media ID, newest episode wins.
+     * Successive stops of the same series describe one forward walk, so
+     * draining each separately would re-probe and re-save progress the remote
+     * monotonic guard in {@see syncProgressToAniList()} would (correctly)
+     * refuse anyway — the coalesce keeps the backlog honest about how many
+     * DISTINCT series are pending.
+     */
+    private function enqueueProgressSync(int $anilistId, int $episodeNumber): void
+    {
+        if (array_key_exists($anilistId, $this->progressQueue)) {
+            $this->progressQueue[$anilistId] = max(
+                $this->progressQueue[$anilistId],
+                $episodeNumber
+            );
+            $this->armProgressDrainTimer();
+
+            return;
+        }
+
+        if (count($this->progressQueue) >= self::MAX_PROGRESS_QUEUE) {
+            $this->logger->warning('AniList: progress queue full, dropping write', [
+                'anilist_id' => $anilistId,
+                'episode' => $episodeNumber,
+                'queue_size' => count($this->progressQueue),
+            ]);
+
+            return;
+        }
+
+        $this->progressQueue[$anilistId] = $episodeNumber;
+        $this->armProgressDrainTimer();
+    }
+
+    /**
+     * Arm the throttled one-shot progress drain (armDrainTimer() shape).
+     *
+     * One chain at a time: while {@see self::$progressDrainArmed} is set the
+     * tick owns pacing. The closure captures the shared
+     * {@see self::$drainGeneration}; onDisable() bumps it once and BOTH
+     * outstanding chains go stale together, so a stale tick never dials AniList
+     * after a disable or steals the armed flag from a live sibling chain.
+     * A failed arm leaves the backlog queued: the next enqueue re-arms.
+     */
+    private function armProgressDrainTimer(): void
+    {
+        if ($this->progressDrainArmed) {
+            return;
+        }
+
+        $generation = $this->drainGeneration;
+        $armed = $this->addOneShotTimer(self::PROGRESS_INTERVAL_SEC, function () use ($generation): void {
+            if ($generation !== $this->drainGeneration) {
+                return;
+            }
+
+            $this->onProgressDrainTick();
+        });
+
+        if ($armed === true) {
+            $this->progressDrainArmed = true;
+
+            return;
+        }
+
+        $this->logger->debug('AniList: progress timer unavailable, deferring drain');
+    }
+
+    /**
+     * Run one progress-drain tick: dial a single queued series, then re-arm
+     * while the backlog remains (onDrainTick() shape; the one-shot re-arm law
+     * and the throwing-item guard both carry over).
+     *
+     * The SYNC gate — not merely isConfigured() — is re-read at every tick:
+     * progress write-back belongs to the sync path, so a settings change that
+     * closes sync (or the master enable) ends this chain and drops its backlog
+     * instead of holding writes hostage to a closed gate.
+     */
+    private function onProgressDrainTick(): void
+    {
+        $this->progressDrainArmed = false;
+
+        if ($this->syncGateOpen() === false) {
+            $this->progressQueue = [];
+
+            return;
+        }
+
+        try {
+            $this->drainOneProgress();
+        } catch (\Throwable $e) {
+            $this->logger->warning('AniList: progress queue drain failed', [
+                'error' => $e->getMessage(),
+                'queue_size' => count($this->progressQueue),
+            ]);
+        }
+
+        if ($this->progressQueue === []) {
+            return;
+        }
+
+        $this->armProgressDrainTimer();
+    }
+
+    /**
+     * Drain and dial the oldest queued series.
+     *
+     * syncProgressToAniList() owns its own error reporting (probe fallback,
+     * monotonic skip, mutation failure), so the tick-level catch stays the
+     * chain's last defense rather than duplicating the log.
+     */
+    private function drainOneProgress(): void
+    {
+        $anilistId = array_key_first($this->progressQueue);
+        if ($anilistId === null) {
+            return;
+        }
+
+        $episodeNumber = $this->progressQueue[$anilistId];
+        unset($this->progressQueue[$anilistId]);
+
+        $this->syncProgressToAniList($anilistId, $episodeNumber);
+    }
+
+    /**
+     * Handle playback stop — queue an AniList progress write if completed.
+     *
+     * Every guard below is LOCAL (config flags + one repository read). The
+     * outbound probe+mutation ladder is never dialed from this handler — it
+     * runs inside the request-serving worker, where even one bounded blocking
+     * transport call would stall request serving for seconds and the full
+     * retry ladder for minutes (phlix-anilist-006). The resolved write goes
+     * onto the coalesced progress backlog instead.
      *
      * @param PlaybackStopped $event The playback stopped event
      *
@@ -674,7 +877,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $this->syncProgressToAniList($anilistId, $episodeNumber);
+        // phlix-anilist-006: nothing dials AniList from an event path. The
+        // resolved write goes on the bounded coalesced backlog and the
+        // throttled drain timer performs the probe+mutation ladder.
+        $this->enqueueProgressSync($anilistId, $episodeNumber);
     }
 
     /**
@@ -1293,6 +1499,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * BACKWARDS. The viewer's current progress is probed first and the write is
      * skipped unless it is strictly newer. A failed probe must never block the
      * write: on uncertainty the previous always-write behavior stands.
+     *
+     * Off the event path (phlix-anilist-006): this ladder runs ONLY from the
+     * progress drain timer ({@see onProgressDrainTick()}) or a direct test
+     * call — onPlaybackStopped() enqueues the resolved pair and returns
+     * without dialing, so the probe+mutation+retry cost never lands on a
+     * request-serving worker.
      *
      * @param int $anilistId AniList media ID
      * @param int $episodeNumber Episode number completed
@@ -2027,17 +2239,89 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * Protected seam so tests can observe pacing without waiting.
      */
+    /**
+     * Pace between watchlist page fetches (phlix-anilist-040).
+     *
+     * Prefers the cooperative {@see \Workerman\Timer::sleep()}: inside a live
+     * coroutine it yields the worker to the event loop for the full interval.
+     * When no coroutine can yield here the wait is REFUSED at full length —
+     * the old fallback usleep()ed the whole pacing interval per page, so a
+     * 100-page walk blocked the resident worker ~70s per status (~350s per
+     * tick, election lock held). Now the block is bounded to
+     * {@see self::PAGE_SLEEP_BLOCK_CAP_SEC} per page and the degradation is
+     * announced once per enable cycle. The walk still completes: on such
+     * hosts the blocking-cURL fetch latency itself dominates the 50ms floor,
+     * and strict rate discipline belongs to the transport's 429 ladder,
+     * which already bounds the dials beside it.
+     *
+     * The cooperativeSleepAvailable()/microSleep() seam pair mirrors the
+     * addOneShotTimer() posture: the raw runtime questions sit where a test
+     * can pin each branch without a real Workerman runtime.
+     */
     protected function pageSleep(float $seconds): void
     {
+        if ($seconds <= 0.0) {
+            return;
+        }
+
+        if ($this->cooperativeSleepAvailable($seconds) === true) {
+            return;
+        }
+
+        $this->notePacingDegraded();
+        $this->microSleep(min($seconds, self::PAGE_SLEEP_BLOCK_CAP_SEC));
+    }
+
+    /**
+     * Whether Timer::sleep() would actually yield this runtime.
+     *
+     * Workerman may be absent entirely (suggested-only dependency) or present
+     * outside any coroutine (no event loop to hand back to); either way the
+     * call throws and cannot pace cooperatively.
+     */
+    protected function cooperativeSleepAvailable(float $seconds): bool
+    {
+        if (class_exists(\Workerman\Timer::class) === false) {
+            return false;
+        }
+
         try {
             \Workerman\Timer::sleep($seconds);
 
-            return;
+            return true;
         } catch (\Throwable) {
-            // no Workerman runtime (or no coroutine context): plain sleep
+            // No Workerman runtime, or no coroutine context to yield in.
+            // A workerman build without sleep() lands here too (thrown
+            // Error is a Throwable), so no method_exists() probe is needed.
+            return false;
+        }
+    }
+
+    /**
+     * Bounded blocking floor for page pacing on non-yielding hosts.
+     * Protected so tests pin the cap without burning real wall time.
+     */
+    protected function microSleep(float $seconds): void
+    {
+        usleep((int) ($seconds * 1_000_000));
+    }
+
+    /**
+     * Announce degraded page pacing once per enable cycle (latch law shared
+     * with the metadata-hook and election latches).
+     */
+    private function notePacingDegraded(): void
+    {
+        if ($this->pacingDegradeLogged === true) {
+            return;
         }
 
-        usleep((int) ($seconds * 1_000_000));
+        $this->pacingDegradeLogged = true;
+
+        $this->logger->warning(
+            'AniList: cooperative pacing unavailable on this host; page sleeps bounded to the block cap',
+            ['block_cap_sec' => self::PAGE_SLEEP_BLOCK_CAP_SEC]
+        );
     }
 
     /**
@@ -2099,7 +2383,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * Checkpoint law (phlix-anilist-015): the {@see syncGateOpen()} gate is
      * re-read at the top of every page, before the pacing sleep and before
-     * the fetch. A walk yields inside {@see pageSleep()} and inside every
+     * the fetch. On a cooperative host the walk yields inside {@see pageSleep()}
+     * (on a non-yielding host that sleep is bounded to the block cap —
+     * phlix-anilist-040) and inside every
      * HTTP fetch on a resident worker, and a configure()/disable can run in
      * that gap; without the re-read the client captured at entry (old token,
      * or one behind a now-closed master gate) keeps dialing for minutes. A

@@ -388,7 +388,23 @@ final class AniListPluginLifecycleTest extends TestCase
         $event = new PlaybackStopped('session-1', 'user-1', 'm1', 'device-1', 0, true);
         $plugin->onPlaybackStopped($event);
 
-        $this->assertTrue($api->wasCalled, 'API should have been called to sync progress');
+        // phlix-anilist-006: the stop EVENT never dials — it resolved the
+        // write locally and enqueued it. Nothing may reach the API until the
+        // throttled drain tick runs.
+        $this->assertFalse($api->wasCalled, 'event path must not dial AniList (offloaded law)');
+        $queueProp = new \ReflectionProperty($plugin, 'progressQueue');
+        $queueProp->setAccessible(true);
+        $this->assertSame([123 => 5], $queueProp->getValue($plugin), 'resolved write sits on the backlog');
+
+        // Fire the drain tick directly (real addOneShotTimer seam cannot arm
+        // without a Workerman runtime; the arm/stale/re-arm chain is pinned
+        // with spies in AniListProgressPacingTest).
+        $tick = new \ReflectionMethod($plugin, 'onProgressDrainTick');
+        $tick->setAccessible(true);
+        $tick->invoke($plugin);
+
+        $this->assertTrue($api->wasCalled, 'drain tick should have performed the progress sync');
+        $this->assertSame([], $queueProp->getValue($plugin), 'dained backlog is empty');
     }
 
     public function testEnrichMediaItemSkipsWhenItemNotFound(): void
