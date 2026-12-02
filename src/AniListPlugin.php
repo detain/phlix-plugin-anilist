@@ -204,6 +204,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private bool $electionFailOpenWarned = false;
 
     /**
+     * Latch for the token-account check (phlix-anilist-022): set once the
+     * configured username has been CONFIRMED to address the same account
+     * the bearer token owns ({@see usernameMatchesTokenAccount()}). A
+     * refusal is deliberately NOT latched — the check re-runs on every sync
+     * path so a corrected setting self-heals without a client rebuild, and
+     * the disagreement stays loud. Cleared with the client it certifies
+     * (configure()/onDisable() null the api and this flag together, so a
+     * new token/username pair is never trusted on the old confirmation).
+     */
+    private bool $viewerVerified = false;
+
+    /**
      * Never null after construction: the constructor falls back to a
      * NullLogger, so call sites take a plain arrow rather than nullsafe
      * noise. Reassignable (not readonly) — onEnable() may adopt the host
@@ -331,6 +343,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->settings = AniListSettings::fromArray($settings, $this->logger);
         $this->enabled = ($settings['enabled'] ?? false) === true;
         $this->api = null;
+        // The client is gone, so is the confirmation it carried: a new
+        // token/username generation must re-prove the pairing before either
+        // sync path trusts it (phlix-anilist-022). configure() itself stays
+        // network-free — the proof happens on the first sync path.
+        $this->viewerVerified = false;
         $this->reconcilePeriodicTimer();
     }
 
@@ -430,6 +447,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->api = null;
         $this->itemRepository = null;
         $this->metadataHookDegradeLogged = false;
+        // Latch lifecycle (phlix-anilist-022): the client carrying the
+        // token-account confirmation is dropped, so the confirmation goes
+        // with it — a later enable cycle re-proves the pairing.
+        $this->viewerVerified = false;
 
         // Election-lock lifecycle (phlix-anilist-053): the per-tick release
         // normally unlinks the lock name itself, but a disable that lands
@@ -1285,6 +1306,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        // Split-brain law (phlix-anilist-022): this write lands on the TOKEN
+        // OWNER. Confirm before writing that the owner is the account the
+        // admin configured; a refused check was already logged loudly here.
+        if (!$this->usernameMatchesTokenAccount()) {
+            return;
+        }
+
         try {
             $savedProgress = $this->api->getMediaListProgress($anilistId);
         } catch (AniListApiException $e) {
@@ -1379,6 +1407,95 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             $accessToken,
             $this->logger
         );
+    }
+
+    /**
+     * Confirm — once per client — that the configured username addresses the
+     * account the bearer token owns, refusing the sync when it does not.
+     *
+     * Split-brain law (phlix-anilist-022): the watchlist walk reads by the
+     * admin-typed `userName` argument, which ANY token can query for ANY
+     * public account, while SaveMediaListEntry writes land on the token
+     * OWNER. A typo'd or foreign username therefore pulled a stranger's
+     * list into the local library (authoritative anilist_* writes) while
+     * the real account silently absorbed progress events under a name its
+     * owner never configured. The Viewer root field is upstream's answer
+     * to "whose token is this" ({@see AniListApi::viewer()}, pinned against
+     * tests/Fixtures/anilist-viewer-schema.json), and it is asked exactly
+     * once per client generation before either sync path touches a list.
+     *
+     * Comparison is case-insensitive: the userName list resolution the guard
+     * mirrors is itself case-insensitive, so an account registered
+     * "AnimeFan" legitimately answers a configured "animefan" — refusing
+     * that would block a working setup on pure casing drift. Names that
+     * differ beyond casing refuse.
+     *
+     * Postures that refuse without latching (re-checked on the next path):
+     * a transport/API throw on the check (a hiccup must not be laundered
+     * into a pass), and an answered-but-nameless Viewer fragment — the
+     * unauthenticated `Viewer: null` arm and any malformed shape both mean
+     * "no identity was proven", which is not the same as "the identity
+     * matches". configure()-time validation is impossible by this class's
+     * own WIRE law (onEnable/configure never touch the network at boot on
+     * ~14 workers), which is why the check lands here instead.
+     *
+     * @return bool True when the sync paths may proceed — either confirmed
+     *              matching (latched), or nothing to confirm because a
+     *              stricter gate on the caller refuses the sync anyway
+     *              (null client, empty username: the settings boundary
+     *              fails a dirty configured name closed to "", and an
+     *              unconfigured plugin never reaches a sync path)
+     */
+    private function usernameMatchesTokenAccount(): bool
+    {
+        if ($this->viewerVerified === true) {
+            return true; // confirmed once for this client; never re-dialed
+        }
+
+        $api = $this->api;
+        $username = $this->settings->username;
+        if ($api === null || $username === '') {
+            return true;
+        }
+
+        try {
+            $viewer = $api->viewer();
+        } catch (AniListApiException $e) {
+            $this->logger->warning('AniList: token-account check could not run; refusing sync until it can', [
+                'error' => $e->getMessage(),
+            ]);
+
+            return false;
+        }
+
+        /** @var mixed $viewerName */
+        $viewerName = is_array($viewer) === true ? ($viewer['name'] ?? null) : null;
+        if (is_string($viewerName) === false) {
+            $this->logger->warning(
+                'AniList: token answered no viewer account (unauthenticated or refused); refusing sync',
+                ['username' => self::usernameForLog($username)]
+            );
+
+            return false;
+        }
+
+        if (strcasecmp($viewerName, $username) !== 0) {
+            // Both names are remote- or admin-controlled content: log the
+            // scrubbed projections only (Law 2 of this file's logging law).
+            /** @var mixed $viewerId */
+            $viewerId = $viewer['id'] ?? null;
+            $this->logger->error('AniList: configured username does not address the token account; refusing sync', [
+                'configured_username' => self::usernameForLog($username),
+                'token_account_username' => self::usernameForLog($viewerName),
+                'token_account_id' => is_int($viewerId) === true ? $viewerId : null,
+            ]);
+
+            return false;
+        }
+
+        $this->viewerVerified = true;
+
+        return true;
     }
 
     /**
@@ -1942,6 +2059,14 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         $username = $this->settings->username;
         if ($username === '') {
+            return;
+        }
+
+        // Split-brain law (phlix-anilist-022): never walk a list that the
+        // token's own account does not answer to — the reads below are
+        // userName-addressed while every write-back follows the token. A
+        // refusal was already logged loudly by the check.
+        if (!$this->usernameMatchesTokenAccount()) {
             return;
         }
 

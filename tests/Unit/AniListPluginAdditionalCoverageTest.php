@@ -216,6 +216,11 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
 
             public function post(string $url, array $data, array $headers = []): array
             {
+                // phlix-anilist-022 pairing: the token owns 'testuser'
+                if (is_string($data['query'] ?? null) === true && str_contains($data['query'], 'query Viewer')) {
+                    return ['data' => ['Viewer' => ['id' => 7, 'name' => 'testuser']]];
+                }
+
                 return [];
             }
 
@@ -266,6 +271,11 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
         $http = new class implements HttpClientInterface {
             public function post(string $url, array $data, array $headers = []): array
             {
+                // phlix-anilist-022 pairing: the token owns 'testuser'
+                if (is_string($data['query'] ?? null) === true && str_contains($data['query'], 'query Viewer')) {
+                    return ['data' => ['Viewer' => ['id' => 7, 'name' => 'testuser']]];
+                }
+
                 // Return proper paginated structure that getUserAnimeList expects
                 return [
                     'data' => [
@@ -318,6 +328,11 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
             new class implements HttpClientInterface {
                 public function post(string $url, array $data, array $headers = []): array
                 {
+                    // phlix-anilist-022 pairing: the token owns 'user'
+                    if (is_string($data['query'] ?? null) === true && str_contains($data['query'], 'query Viewer')) {
+                        return ['data' => ['Viewer' => ['id' => 7, 'name' => 'user']]];
+                    }
+
                     return [
                         'data' => [
                             'SaveMediaListEntry' => [

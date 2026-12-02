@@ -608,6 +608,56 @@ class AniListApi
     }
 
     /**
+     * The account the bearer token actually owns, or null when the upstream
+     * answers no viewer at all.
+     *
+     * This is the only trustworthy answer to "who does this token belong
+     * to?". Every list read follows the admin-typed `userName` argument
+     * (any token can read any public list) while every SaveMediaListEntry
+     * write follows the token owner — a typo'd or foreign username used to
+     * pull a stranger's list into the local library while progress landed
+     * on the real account unnoticed (phlix-anilist-022).
+     * {@see AniListPlugin::usernameMatchesTokenAccount()} asks this method
+     * once per client generation and refuses the sync when the answers
+     * disagree.
+     *
+     * The selection is pinned against a recorded live introspection —
+     * tests/Fixtures/anilist-viewer-schema.json — which shows the root
+     * field `Viewer` returns the (nullable) User OBJECT and that User.id
+     * is Int! and User.name String!. The projection still narrows with
+     * is_array like every other reader in this class: `Viewer: null` is
+     * upstream's honest answer for an unauthenticated token, and a
+     * non-array answer under any other shape is treated as no answer
+     * rather than laundered into a match.
+     *
+     * @return array<array-key, mixed>|null Viewer fragment with at least the
+     *                                       selected `id`/`name` members as
+     *                                       upstream typed them, or null
+     *                                       when unauthenticated/absent
+     *
+     * @throws AniListApiException Transport/API failure (the guard refuses
+     *                             on this rather than proceeding unchecked)
+     */
+    public function viewer(): ?array
+    {
+        $query = <<<'GRAPHQL'
+        query Viewer {
+            Viewer {
+                id
+                name
+            }
+        }
+        GRAPHQL;
+
+        $data = $this->query($query);
+
+        /** @var mixed $viewer */
+        $viewer = $data['Viewer'] ?? null;
+
+        return is_array($viewer) === true ? $viewer : null;
+    }
+
+    /**
      * The authorized viewer's saved progress for a media entry, if any.
      *
      * AniList scopes `Media.mediaListEntry` to the token's owner (verified

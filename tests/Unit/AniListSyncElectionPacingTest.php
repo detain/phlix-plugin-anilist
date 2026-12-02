@@ -99,6 +99,18 @@ final class AniListSyncElectionPacingTest extends TestCase
                 }, 'test-token', new NullLogger());
             }
 
+            /**
+             * phlix-anilist-022 pairing: the token owns the account these
+             * walk-law tests configure ('elect-user'), so the pacing law is
+             * exercised past the guard, not by refusing at it.
+             *
+             * @return array<array-key, mixed>
+             */
+            public function viewer(): ?array
+            {
+                return ['id' => 7, 'name' => 'elect-user'];
+            }
+
             public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
             {
                 $this->listCalls++;

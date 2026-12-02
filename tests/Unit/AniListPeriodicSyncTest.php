@@ -106,6 +106,17 @@ final class AniListPeriodicSyncTest extends TestCase
             }
 
             /**
+             * phlix-anilist-022 pairing check: the token owns the account
+             * these tests configure, so the walk is not refused by the guard.
+             *
+             * @return array<array-key, mixed>
+             */
+            public function viewer(): ?array
+            {
+                return ['id' => 7, 'name' => 'testuser'];
+            }
+
+            /**
              * @param string|null $status
              *
              * @return list<array<string, mixed>>
@@ -443,6 +454,16 @@ final class AniListPeriodicSyncTest extends TestCase
                     }
                 };
                 parent::__construct($http, 'test-token', new NullLogger());
+            }
+
+            /**
+             * phlix-anilist-022 pairing: token owns the configured account.
+             *
+             * @return array<array-key, mixed>
+             */
+            public function viewer(): ?array
+            {
+                return ['id' => 7, 'name' => 'testuser'];
             }
 
             public function getMediaListProgress(int $mediaId): ?int

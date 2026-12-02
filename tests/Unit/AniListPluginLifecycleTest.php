@@ -349,6 +349,14 @@ final class AniListPluginLifecycleTest extends TestCase
                 $http = new class implements HttpClientInterface {
                     public function post(string $url, array $data, array $headers = []): array
                     {
+                        // phlix-anilist-022 pairing: the token owns 'user', so
+                        // onPlaybackStopped's progress path is exercised past
+                        // the guard rather than refused at it.
+                        $query = is_string($data['query'] ?? null) ? $data['query'] : '';
+                        if (str_contains($query, 'query Viewer')) {
+                            return ['data' => ['Viewer' => ['id' => 7, 'name' => 'user']]];
+                        }
+
                         return ['data' => ['SaveMediaListEntry' => []]];
                     }
 

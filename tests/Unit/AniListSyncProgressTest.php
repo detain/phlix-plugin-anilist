@@ -49,6 +49,15 @@ final class SyncProgressTransportRecorder implements HttpClientInterface
 
     public function post(string $url, array $data, array $headers = []): array
     {
+        // phlix-anilist-022 pairing check: "whose token is this" is answered
+        // from the identity the test configures, WITHOUT consuming the queue
+        // or counting toward postCount — the assertions pin the number of
+        // SYNC requests (probe + save), and an unexpected extra sync request
+        // stays the loud failure this recorder exists for.
+        if (is_string($data['query'] ?? null) === true && str_contains($data['query'], 'query Viewer')) {
+            return ['data' => ['Viewer' => ['id' => 7, 'name' => 'joe']]];
+        }
+
         $this->postCount++;
         $this->lastData = $data;
 

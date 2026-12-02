@@ -1,0 +1,13 @@
+{
+    "_meta": {
+        "file": "anilist-viewer-schema.json",
+        "kind": "recorded GraphQL introspection fragment (external anchor)",
+        "source": "POST https://graphql.anilist.co (public introspection, no auth)",
+        "recorded_at": "2026-12-02",
+        "recorded_by": "S-anilist-23 implementer lane",
+        "fixings": "phlix-anilist-022 (medium)",
+        "purpose": "AniListApi::viewer() emits 'query Viewer { Viewer { id name } }' and AniListPlugin::usernameMatchesTokenAccount() compares the answered User.name against the configured username to refuse split-brain sync (reads by the userName argument follow admin input while writes follow the token owner). This anchor pins the upstream shape the selection must descend: Query.Viewer is a (nullable) User OBJECT, and User.id is Int! and User.name is String!. If upstream ever renames or retypes those members, the anchor test reddens before the guard silently degrades.",
+        "re_record": "curl -s -X POST https://graphql.anilist.co -H 'Content-Type: application/json' --data '{\"query\":\"{ Query: __type(name: \\\"Query\\\") { name fields { name type { kind name ofType { kind name } } } } User: __type(name: \\\"User\\\") { name kind fields { name type { kind name ofType { kind name } } } } }\"}'",
+        "fidelity": "The schema JSON is the verbatim response body of that query (key-sorted for diff stability); upstream drift shows as fixture churn, never as silent test rot."
+    }
+}
