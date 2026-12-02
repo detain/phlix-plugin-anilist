@@ -45,8 +45,12 @@ use Psr\Log\NullLogger;
  * status each), multiplying the request pressure on AniList's ~90 req/min
  * budget by the worker count. This plugin has no cross-process coordination
  * seam beyond the filesystem: each tick elects a single syncer per host by
- * taking a non-blocking exclusive flock() on a per-user lockfile in the
- * system temp dir; workers that lose the election skip the tick. The walk
+ * taking a non-blocking exclusive flock() on a per-username lockfile inside
+ * a 0700 per-UID election directory under the temp dir (path optionally
+ * salted via {@see self::LOCK_SALT_ENV}); workers that
+ * lose the election skip the tick, and an election that cannot run at all
+ * is announced and settled by the fail-open/fail-closed policy in
+ * {@see runScheduledSync()} (phlix-anilist-027). The walk
  * itself is paced ({@see self::SYNC_PAGE_PACING_SEC}) between page fetches,
  * and it re-reads the {@see self::syncGateOpen()} gate at every page
  * boundary: a disable or reconfigure that lands mid-walk stops the walk
@@ -150,6 +154,31 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private const MAX_STORED_URL_BYTES = 2048;
 
+    /**
+     * Environment variable adding an unpredictable salt segment to the
+     * election-lock PATH (phlix-anilist-027).
+     *
+     * It must be set once for the whole host process tree — e.g. a systemd
+     * `Environment=PHLIX_ANILIST_LOCK_SALT=…` line or an EnvironmentFile —
+     * so every forked worker reads the SAME value. A per-worker random salt
+     * would give each worker a different lock path, dissolve the election,
+     * and re-create exactly the N-fold request amplification the election
+     * exists to prevent; that is why the salt is inherited environment, not
+     * process-random bytes. Unset means no salt segment: the 0700 per-UID
+     * lock directory alone then carries the pre-creation defense.
+     */
+    private const LOCK_SALT_ENV = 'PHLIX_ANILIST_LOCK_SALT';
+
+    /**
+     * Environment variable opting the election into FAIL-CLOSED behavior:
+     * when the lock path is unavailable (directory or file refused, temp dir
+     * read-only), a set value makes every worker skip the tick instead of
+     * all of them syncing unsynchronized. Truthy form: any value other than
+     * unset, empty, or '0'. Default (unset) stays fail OPEN — sync is the
+     * feature — but the open is now logged, not silent (phlix-anilist-027).
+     */
+    private const LOCK_FAIL_CLOSED_ENV = 'PHLIX_ANILIST_ELECTION_FAIL_CLOSED';
+
     private ?ItemRepository $itemRepository = null;
 
     /**
@@ -160,6 +189,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Cleared by {@see onDisable()} so a later enable cycle reports afresh.
      */
     private bool $metadataHookDegradeLogged = false;
+
+    /**
+     * Latch for the fail-open election warning: set the first time a tick
+     * proceeds without a lock in this enable cycle, so the multiplication is
+     * announced loudly exactly once per cycle instead of one line per tick
+     * (phlix-anilist-027). Cleared by {@see onDisable()} so a later enable
+     * cycle re-announces if the lock path is still broken.
+     */
+    private bool $electionFailOpenWarned = false;
 
     /**
      * Never null after construction: the constructor falls back to a
@@ -338,7 +376,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * bumped so that stale tick no-ops instead of rebuilding the client or
      * running beside a later cycle's chain. The old-host degrade latch is
      * cleared too: a later enable cycle re-reports the missing metadata
-     * lookup hook once if the host still predates it.
+     * lookup hook once if the host still predates it. Disable also sweeps
+     * the election-lock residue and re-arms the fail-open election latch
+     * (phlix-anilist-053) — see the body.
      *
      * @return void
      */
@@ -366,6 +406,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->api = null;
         $this->itemRepository = null;
         $this->metadataHookDegradeLogged = false;
+
+        // Election-lock lifecycle (phlix-anilist-053): the per-tick release
+        // normally unlinks the lock name itself, but a disable that lands
+        // between an acquire and its release — or a crashed walk whose
+        // finally never completed — can leave the name behind. Best-effort
+        // sweep so a disabled plugin holds nothing in the temp dir, and
+        // clearing the fail-open latch lets a later enable cycle re-announce
+        // an election that still cannot run. Unlinking a name a sibling
+        // still flocks only detaches the name from that sibling's live lock
+        // (POSIX inode semantics); the sibling's own release unlink then
+        // no-ops — idempotent, no sync-correctness loss either way.
+        @unlink($this->syncLockPath());
+        $this->electionFailOpenWarned = false;
     }
 
     /**
@@ -1445,6 +1498,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * re-reads the same gate at every page checkpoint, so a gate that closes
      * mid-walk stops the dialing there (phlix-anilist-015).
      *
+     * Election policy (phlix-anilist-027): losing the election (another
+     * worker holds the lock) skips the tick quietly — that is the design
+     * working, and a log line per loser per tick would be pure noise. An
+     * election that cannot run AT ALL (the lock path was refused or could
+     * not be opened) used to proceed silently in every worker, multiplying
+     * AniList traffic by the worker count invisibly. That branch now owns a
+     * policy: by default the tick still proceeds (fail OPEN — a broken temp
+     * dir must not disable the feature) but the multiplication is announced
+     * once per enable cycle at warning level; an operator who would rather
+     * burn the sync than the request budget sets
+     * {@see self::LOCK_FAIL_CLOSED_ENV}, and the same refusal then skips the
+     * tick with its own distinguishing warning. The two log lines name their
+     * branch, so grepping the server log tells you which mode you are in.
+     *
      * @return void
      */
     private function runScheduledSync(): void
@@ -1462,6 +1529,28 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        if ($lock === false) {
+            if ($this->electionFailClosed()) {
+                $this->logger->warning(
+                    'AniList: sync election lock unavailable; '
+                    . self::LOCK_FAIL_CLOSED_ENV . ' is set, so this tick is skipped '
+                    . '(fail-CLOSED: no worker syncs until the lock path works)'
+                );
+
+                return;
+            }
+
+            if (!$this->electionFailOpenWarned) {
+                $this->electionFailOpenWarned = true;
+                $this->logger->warning(
+                    'AniList: sync election lock unavailable; election fails OPEN — every worker '
+                    . 'will sync unsynchronized (request multiplication ~x worker-count). '
+                    . 'Check the lock directory ' . $this->syncLockDir() . ' and set '
+                    . self::LOCK_FAIL_CLOSED_ENV . '=1 to skip ticks instead.'
+                );
+            }
+        }
+
         try {
             $this->syncWatchlistFromAniList();
         } catch (\Throwable $e) {
@@ -1474,21 +1563,140 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * The election-lock DIRECTORY: a private, 0700, per-UID subdirectory of
+     * the system temp dir, optionally carrying a salt segment.
+     *
+     * The directory permission is the primary defense against the
+     * suppression attack (phlix-anilist-027): the lock name derived from the
+     * PUBLIC AniList username used to sit directly in world-visible /tmp,
+     * where any local user could pre-create it, own the flock, and silence
+     * this install's syncing forever — or just watch which names appear.
+     * Inside a directory owned by our UID with mode 0700, no other local
+     * user can create, replace, or open anything, whatever the name is.
+     *
+     * The optional salt ({@see self::LOCK_SALT_ENV}, mixed in as a 16-hex
+     * digest segment) additionally makes the path unpredictable to
+     * same-UID observers and stale-shell sessions; it comes from the
+     * environment so all forked workers of one host agree on it — see the
+     * constant's docblock for why a per-process random salt would DISSOLVE
+     * the election instead of hardening it.
+     *
+     * The UID segment uses getmyuid() (core, always resolvable to phpstan);
+     * where it is unavailable the segment degrades to 'shared', which keeps
+     * election function on a single-user host at the cost of the cross-UID
+     * naming separation only.
+     *
+     * Protected seam so the election test pins can point it at a scratch
+     * filesystem instead of the shared temp dir (offline temp-fs seam).
+     */
+    protected function syncLockDir(): string
+    {
+        $uid = getmyuid();
+        $owner = $uid === false ? 'shared' : (string) $uid;
+
+        $salt = getenv(self::LOCK_SALT_ENV);
+        $salted = is_string($salt) && $salt !== ''
+            ? '-' . substr(hash('sha256', $salt), 0, 16)
+            : '';
+
+        return sys_get_temp_dir() . '/phlix-anilist-' . $owner . $salted;
+    }
+
+    /**
+     * Full path of this install's election lockfile: inside the private
+     * election directory, named by a hash of the AniList username so
+     * multiple configured installs on one host keep separate elections.
+     */
+    protected function syncLockPath(): string
+    {
+        return $this->syncLockDir() . '/phlix-anilist-sync-'
+            . hash('sha256', $this->settings->username) . '.lock';
+    }
+
+    /**
+     * Is the operator's election policy fail-closed? See
+     * {@see self::LOCK_FAIL_CLOSED_ENV}.
+     */
+    private function electionFailClosed(): bool
+    {
+        $value = getenv(self::LOCK_FAIL_CLOSED_ENV);
+
+        return is_string($value) && $value !== '' && $value !== '0';
+    }
+
+    /**
      * Elect this worker as the single syncer for the tick.
      *
      * Non-blocking exclusive flock() on a per-username lockfile; the lock is
      * per open file description, so it excludes the sibling forked workers.
      * Returns the held handle, or null when another worker already holds it.
-     * If the lockfile cannot be opened at all the election fails OPEN (sync
-     * proceeds) so a read-only temp dir cannot disable syncing.
      *
-     * @return resource|false|null handle, false = no lockfile available (proceed), null = lost
+     * Hardening laws (phlix-anilist-027, phlix-anilist-053):
+     *  - the file lives inside the private 0700 per-UID directory from
+     *    {@see syncLockDir()}, created here on demand; a pre-existing
+     *    directory NOT owned by our UID is a planted suppression base and
+     *    is refused (fail-open/fail-closed then decides the tick);
+     *  - newly created files are opened under a 0077 umask so they land
+     *    0600 — world-writable /tmp neighbours can neither read the name's
+     *    existence nor flock it afterwards;
+     *  - the handle is fstat-verified BEFORE flocking: a file whose mode is
+     *    not 0600 or whose UID is not ours cannot have been created by this
+     *    law, so it is somebody else's plant on the (salted, if set) path.
+     *    It is reported and refused, never flocked through and never
+     *    chmod'd into compliance — taking ownership of a file we did not
+     *    create is exactly the confusion this check ends;
+     *  - a false return hands the tick to the policy branch in
+     *    {@see runScheduledSync()} — fail OPEN with a visible warning by
+     *    default (a read-only temp dir must not disable syncing; the old
+     *    silent-proceed posture kept its outcome, lost its invisibility),
+     *    fail CLOSED under {@see self::LOCK_FAIL_CLOSED_ENV}.
+     *
+     * @return resource|false|null handle, false = no usable lockfile (policy decides), null = lost election
      */
     protected function acquireSyncLock()
     {
-        $path = sys_get_temp_dir() . '/phlix-anilist-sync-' . hash('sha256', $this->settings->username) . '.lock';
+        $dir = $this->syncLockDir();
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return false;
+        }
+
+        $uid = getmyuid();
+        if ($uid !== false) {
+            $dirOwner = @fileowner($dir);
+            if ($dirOwner !== false && $dirOwner !== $uid) {
+                $this->logger->warning(
+                    'AniList: election lock directory is owned by another user — refusing it '
+                    . '(pre-creation suppression?) instead of syncing on a contested path: ' . $dir
+                );
+
+                return false;
+            }
+        }
+
+        $path = $this->syncLockPath();
+
+        // 0077 umask around the create so mode 'c' cannot birth a 0666 file;
+        // umask() is process-wide and restored immediately (workers are
+        // single-threaded event loops; the window holds no await point).
+        $previousUmask = umask(0077);
         $handle = @fopen($path, 'c');
+        umask($previousUmask);
+
         if ($handle === false) {
+            return false;
+        }
+
+        $stat = fstat($handle);
+        $mode = is_array($stat) ? ((int) $stat['mode'] & 0777) : -1;
+        $owned = $uid === false || !is_array($stat) || (int) $stat['uid'] === $uid;
+
+        if ($mode !== 0600 || !$owned) {
+            fclose($handle);
+            $this->logger->warning(
+                'AniList: election lockfile refused — unexpected mode (want 0600, saw '
+                . decoct($mode) . ') or foreign owner on ' . $path
+            );
+
             return false;
         }
 
@@ -1504,14 +1712,28 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Release the election lock taken by {@see acquireSyncLock()}.
      *
+     * The name is unlinked WHILE the flock is still held, then the lock is
+     * dropped and the handle closed (phlix-anilist-053): holding the lock
+     * across the unlink means a rival opening the path in that instant
+     * blocks on the still-flocked old inode rather than joining a second
+     * simultaneous sync — the flock barrier covers the window the unlink
+     * would otherwise open. No real waiter can block long here anyway: the
+     * election is non-blocking, so losers skip the tick and only retry on
+     * the next interval, seconds to minutes after this release completes.
+     * The net effect is zero residue in the election directory between
+     * ticks. A false or null (never-acquired) handle is a no-op.
+     *
      * @param resource|false $handle
      */
     protected function releaseSyncLock($handle): void
     {
-        if (is_resource($handle)) {
-            flock($handle, LOCK_UN);
-            fclose($handle);
+        if (!is_resource($handle)) {
+            return;
         }
+
+        @unlink($this->syncLockPath());
+        flock($handle, LOCK_UN);
+        fclose($handle);
     }
 
     /**

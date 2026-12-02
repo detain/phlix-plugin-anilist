@@ -64,7 +64,7 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | `access_token` | string | No | Yes | `standard` | `null` | Personal AniList API access token, pasted in by hand. Create one at [anilist.co/settings/developer](https://anilist.co/settings/developer). Phlix does **not** run an AniList OAuth flow. |
 | `username` | string | No | No | `standard` | `""` | Your AniList username. Every AniList feature requires it together with the access token: nothing runs (enrichment included) until both are set. The lists it pulls during sync are addressed by it. |
 | `sync_enabled` | boolean | No | No | `advanced` | `true` | Sync your watched status and episode progress with your AniList list. |
-| `sync_interval_minutes` | integer | No | No | `advanced` | `60` | How often to sync with AniList — **per worker process**. The host runs a pool of resident workers (~14) and each arms its own sync timer; each tick elects a single syncer per host via a non-blocking `flock()` on a per-user lockfile in the system temp dir (workers that lose the election skip the tick), and the winner paces its watchlist page-walk at 0.7 s per page. |
+| `sync_interval_minutes` | integer | No | No | `advanced` | `60` | How often to sync with AniList — **per worker process**. The host runs a pool of resident workers (~14) and each arms its own sync timer; each tick elects a single syncer per host via a non-blocking `flock()` on a per-username lockfile inside a private, owner-only (`0700`) `phlix-anilist-<uid>` directory under the system temp dir (workers that lose the election skip the tick), and the winner paces its watchlist page-walk at 0.7 s per page. If the election path is unusable the tick **fails open** — every worker syncs and the multiplication is warned once per enable cycle; set `PHLIX_ANILIST_ELECTION_FAIL_CLOSED=1` in the server's environment to skip those ticks instead. See **Election lock** below. |
 | `auto_match` | boolean | No | No | `advanced` | `true` | Auto-match anime to AniList entries using the item's MyAnimeList id (mal_id). |
 
 > **`access_token` is stored in plaintext at rest.** The token you paste above
@@ -77,6 +77,54 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 > Encrypting it at rest — precedent: the sibling trakt plugin's
 > `SodiumTokenCipher`, keyed by its `token_encryption_key` setting — is an
 > open owner decision for this plugin.
+
+### Election lock
+
+The per-tick single-syncer election (see `sync_interval_minutes` above) lives
+at `$(temp)/phlix-anilist-<uid>/phlix-anilist-sync-<sha256(username)>.lock`
+(`<sha256(salt)>`-truncated segment appended to the directory name when
+`PHLIX_ANILIST_LOCK_SALT` is set). Rules worth knowing as an operator:
+
+- The directory is created `0700` owned by the server's user and lockfiles
+  `0600`; the plugin refuses to flock a pre-existing file with foreign owner
+  or unexpected mode and says so in the log. Do not run several servers as
+  *different* users expecting them to share one election — they will not.
+- Set `PHLIX_ANILIST_LOCK_SALT` (any high-entropy string) **once** in the
+  server's environment — e.g. a systemd `Environment=` line or
+  `EnvironmentFile=` — never per worker: every forked worker must compute
+  the same path, and a differing salt dissolves the election into full
+  request multiplication.
+- If the election cannot run (read-only temp dir, planted path), the default
+  is **fail-open**: syncing continues (the feature is more important than
+  the pacing) with a once-per-enable warning naming the directory. To invert
+  that policy — skip ticks rather than multiply requests — set
+  `PHLIX_ANILIST_ELECTION_FAIL_CLOSED=1`.
+- The lockfile unlinks itself at every release, and `onDisable()` sweeps
+  residue: a running install leaves nothing behind in the temp dir between
+  ticks. A host running with systemd `PrivateTmp=true` keeps the whole
+  directory in the unit's private namespace, which the kernel discards at
+  stop; on a shared `/tmp` host an emptied `phlix-anilist-<uid>` directory
+  may linger harmlessly and may be removed by the owner at any time.
+
+## Uninstall & cleanup
+
+Uninstalling from the admin UI (or `php bin/phlix plugin:uninstall`) removes
+the plugin's `plugins` row and its `settings_json` — which contains the
+plaintext `access_token`, so deleting the row deletes the stored credential.
+Two classes of data deliberately **survive** an uninstall:
+
+- **`anilist_*` metadata keys already written into media items'
+  `metadata_json`** — `anilist_id`, `anilist_status`, `anilist_score`,
+  `anilist_score_format`, `anilist_progress`. They are plain item metadata
+  (the same shape the MyAnimeList path stores as `mal_id`), nothing reads
+  them once the plugin is gone, and the plugin never bulk-deletes library
+  data. Removing them is a manual, per-item or `UPDATE`-level library
+  cleanup decision for the host operator.
+- **The election lock directory itself** (`/tmp/phlix-anilist-<uid>[…]`) —
+  lockfiles self-unlink at release and `onDisable()`, so a clean uninstall
+  leaves at most an empty directory; `PrivateTmp` hosts discard even that.
+  If you configured `PHLIX_ANILIST_LOCK_SALT` in an environment file, that
+  file is owner-managed and removed by you, not by the plugin.
 
 ## Troubleshooting
 
@@ -110,7 +158,8 @@ AniList allows roughly 90 requests per minute per client, and any other
 service using the same AniList account shares that budget. The plugin
 paces itself: enrichment requests are throttled to at most one per second,
 the periodic syncer walks list pages at 0.7 s per page, and only one
-worker per host is elected (via `flock()`) to run each sync tick. A 429
+worker per host is elected (via `flock()` on the private election lockfile —
+see **Election lock** above) to run each sync tick. A 429
 response is retried up to three times — honoring AniList's `Retry-After`
 (clamped to 1–60 s) when present, otherwise backing off exponentially
 (2 s, 4 s, 8 s). After the third retry the request gives up **loudly**:
