@@ -540,6 +540,80 @@ final class AniListApiTest extends TestCase
     }
 
     /**
+     * phlix-anilist-013 (ANL-15 law): type, meanScore and the five-level
+     * nested relations projection were requested by every media-shaped
+     * query yet read by nothing — buildMetadataFromEntry() stores no
+     * relations/meanScore/type. They stay out until a consumer reads them.
+     */
+    public function testMediaSelectionCarriesNoDeadTypeMeanScoreOrRelations(): void
+    {
+        $selection = (string) (new \ReflectionClass(AniListApi::class))->getConstant('MEDIA_FIELDS');
+
+        $this->assertDoesNotMatchRegularExpression(
+            '/\b(type|meanScore|relations|relationType)\b/',
+            $selection,
+            'the shared Media selection must carry only what a consumer reads'
+        );
+
+        // Control: the fields the metadata builder does read stay selected.
+        $this->assertStringContainsString('averageScore', $selection);
+        $this->assertStringContainsString('popularity', $selection);
+        $this->assertStringContainsString('favourites', $selection);
+
+        // And the pruned names must not ride a dispatched query either.
+        $http = new MockHttpClient([['data' => ['Media' => []]]]);
+        (new AniListApi($http, self::ACCESS_TOKEN, new NullLogger()))->getMediaById(1);
+        $query = (string) ($http->lastData['query'] ?? '');
+        $this->assertDoesNotMatchRegularExpression('/\b(meanScore|relations|relationType)\b/', $query);
+        $this->assertDoesNotMatchRegularExpression('/\btype\b/', $query);
+        $this->assertStringContainsString('nextAiringEpisode { episode airingAt }', $query);
+    }
+
+    /**
+     * phlix-anilist-013 (ANL-15 law): the watchlist list-queries requested
+     * entry id/status/repeat/notes/startedAt/completedAt, the manga twin's
+     * progressVolumes and a twelve-field media sub-projection of which the
+     * walk (syncStatusList() -> updateWatchlistStatus()) consumes only
+     * score, scoreFormat, progress and media id/idMal. The unread half is
+     * pruned on both twins; these pins keep it pruned.
+     */
+    public function testUserListSelectionsCarryOnlyTheFieldsTheWalkConsumes(): void
+    {
+        /** @var array<string, \Closure(AniListApi): array> $twins */
+        $twins = [
+            'getUserAnimeList' => static fn (AniListApi $api): array => $api->getUserAnimeList('testuser'),
+            'getUserMangaList' => static fn (AniListApi $api): array => $api->getUserMangaList('testuser'),
+        ];
+
+        foreach ($twins as $name => $call) {
+            $http = new MockHttpClient([['data' => ['Page' => ['mediaList' => []]]]]);
+            $call(new AniListApi($http, self::ACCESS_TOKEN, new NullLogger()));
+            $query = (string) ($http->lastData['query'] ?? '');
+
+            $this->assertDoesNotMatchRegularExpression(
+                '/\b(repeat|notes|startedAt|completedAt|progressVolumes)\b/',
+                $query,
+                "$name must not request unread list-entry fields"
+            );
+            $this->assertStringNotContainsString(
+                'title { romaji english native }',
+                $query,
+                "$name media sub-projection must stay pruned to the mapping keys"
+            );
+
+            // Control: exactly what the walk reads is still selected.
+            $this->assertStringContainsString('score', $query, "$name must keep the score field");
+            $this->assertStringContainsString('progress', $query, "$name must keep the progress field");
+            $this->assertStringContainsString('user { mediaListOptions { scoreFormat } }', $query);
+            $this->assertMatchesRegularExpression(
+                '/media \{\s*id\s+idMal\s*\}/',
+                $query,
+                "$name media projection must carry exactly id + idMal"
+            );
+        }
+    }
+
+    /**
      * ANL-3: header-site bearer re-check. The client concatenates the token
      * into the Authorization header verbatim, so a value that bypassed
      * AniListSettings (direct construction) must be refused loudly before

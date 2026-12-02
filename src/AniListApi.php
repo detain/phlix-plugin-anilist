@@ -50,17 +50,19 @@ class AniListApi
      * produced for their mismatched halves and every consumer guards.
      *
      * The selection carries only what a consumer reads (ANL-15):
-     * `tags { name rank }` and `externalLinks { url site }` were requested
-     * on every media query but never read by
-     * {@see AniListPlugin::buildMetadataFromEntry()} — dead response
-     * weight and query complexity against the rate budget. A field joins
-     * this list in the same change that teaches a consumer to read it.
+     * `tags { name rank }` and `externalLinks { url site }` were the first
+     * pruning; `type`, `meanScore` and the five-level nested
+     * `relations { edges { … } }` selection followed for the same reason
+     * (phlix-anilist-013) — requested by every media-shaped query yet read
+     * by nothing in {@see AniListPlugin::buildMetadataFromEntry()} or
+     * anywhere else, paying dead response weight and query complexity
+     * against the rate budget on every call. A field joins this list in
+     * the same change that teaches a consumer to read it.
      */
     private const MEDIA_FIELDS = <<<'GRAPHQL'
         id
         idMal
         title { romaji english native }
-        type
         format
         status
         episodes
@@ -69,7 +71,6 @@ class AniListApi
         volumes
         description(asHtml: false)
         averageScore
-        meanScore
         popularity
         favourites
         genres
@@ -79,7 +80,6 @@ class AniListApi
         seasonYear
         coverImage { large extraLarge }
         bannerImage
-        relations { edges { relationType node { id title { romaji } type } } }
         nextAiringEpisode { episode airingAt }
         GRAPHQL;
 
@@ -653,6 +653,14 @@ class AniListApi
      * in {@see AniListPlugin::syncStatusList()} stitches pages together, and
      * page boundaries are only sound under a fixed order.
      *
+     * The selection carries only what that walk consumes (ANL-15 law,
+     * phlix-anilist-013): media.id + media.idMal for the row mapping, and
+     * score, progress and the owner's scoreFormat for the watchlist write.
+     * Entry id, status, repeat, notes, startedAt/completedAt and a
+     * twelve-field media sub-projection rode every page unread — pruned,
+     * exactly as tags/externalLinks were on the media selection. A field
+     * joins this list in the same change that teaches a consumer to read it.
+     *
      * @param string $username AniList username; "" dispatches unqueried (the
      *                         "no username" arm) and any value the settings
      *                         boundary would not store verbatim is refused
@@ -685,27 +693,12 @@ class AniListApi
         query GetUserAnimeList(\$userName: String, \$status: MediaListStatus, \$page: Int, \$perPage: Int) {
             Page(page: \$page, perPage: \$perPage) {
                 mediaList(userName: \$userName, {$typeFilter}, sort: [MEDIA_ID]) {
-                    id
-                    status
                     score
-                    user { mediaListOptions { scoreFormat } }
                     progress
-                    repeat
-                    notes
-                    startedAt { year month day }
-                    completedAt { year month day }
+                    user { mediaListOptions { scoreFormat } }
                     media {
                         id
                         idMal
-                        title { romaji english native }
-                        type
-                        format
-                        episodes
-                        duration
-                        coverImage { large extraLarge }
-                        bannerImage
-                        averageScore
-                        genres
                     }
                 }
             }
@@ -727,6 +720,11 @@ class AniListApi
      * {@see self::getUserAnimeList()}: a host consumer that stitches pages
      * of this list inherits the same fixed-order requirement, and paging
      * without it silently duplicates or drops entries.
+     *
+     * The selection mirrors the anime twin's pruned shape (ANL-15 law,
+     * phlix-anilist-013): entry id/status, progressVolumes, repeat, notes,
+     * startedAt/completedAt and the twelve-field media sub-projection were
+     * requested on every page with no reader on either side of the seam.
      *
      * @param string $username AniList username; "" dispatches unqueried (the
      *                         "no username" arm) and any value the settings
@@ -760,28 +758,12 @@ class AniListApi
         query GetUserMangaList(\$userName: String, \$status: MediaListStatus, \$page: Int, \$perPage: Int) {
             Page(page: \$page, perPage: \$perPage) {
                 mediaList(userName: \$userName, {$typeFilter}, sort: [MEDIA_ID]) {
-                    id
-                    status
                     score
-                    user { mediaListOptions { scoreFormat } }
                     progress
-                    progressVolumes
-                    repeat
-                    notes
-                    startedAt { year month day }
-                    completedAt { year month day }
+                    user { mediaListOptions { scoreFormat } }
                     media {
                         id
                         idMal
-                        title { romaji english native }
-                        type
-                        format
-                        chapters
-                        volumes
-                        coverImage { large extraLarge }
-                        bannerImage
-                        averageScore
-                        genres
                     }
                 }
             }
