@@ -96,8 +96,11 @@ next call.
 **Required** and **Tier** describe the admin dialog, not the runtime:
 *Required* marks a field the host treats as mandatory (the dialog stars it
 and never hides it; every setting here is `No`, so each is labelled
-optional). *Tier* is the disclosure grouping: `standard` fields are always
-visible in the dialog, `advanced` ones sit under the advanced disclosure.
+optional). *Tier* is the host's disclosure vocabulary (`standard` /
+`advanced`): the plugin configure form currently shows every declared
+setting — no advanced disclosure is implemented there yet — while the
+server never projects a required field as `advanced` (its settings
+masker enforces required→standard).
 `access_token` and `username` are still hard runtime prerequisites even
 though the dialog marks them optional: with either one missing, no AniList
 feature runs at all (see Overview).
