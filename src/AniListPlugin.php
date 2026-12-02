@@ -108,6 +108,44 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private const MAX_LOG_FIELD_CHARS = 200;
 
+    /**
+     * Ceiling (characters) for a remote title stored into metadata_json.
+     *
+     * The 8 MiB whole-response ceiling bounds one fetch, not one field: a
+     * hostile upstream can answer with a single multi-megabyte title. The
+     * per-field ceiling caps what actually gets persisted (phlix-anilist-014).
+     * Overlong text is CUT, not dropped — the prefix carries the real title.
+     */
+    private const MAX_STORED_TITLE_CHARS = 300;
+
+    /**
+     * Ceiling (characters) for the enum-backed display fields AniList sends
+     * as free strings (format, status, season). Legitimate answers are words;
+     * the ceiling is generous headroom, never a reached limit in practice.
+     */
+    private const MAX_STORED_ENUM_CHARS = 100;
+
+    /**
+     * Per-element ceiling (characters) for genres stored through
+     * {@see self::stringListOrEmpty()}.
+     */
+    private const MAX_STORED_GENRE_CHARS = 100;
+
+    /**
+     * Ceiling on the number of stored genres. AniList's genre enum runs to
+     * a dozen members; the cap bounds a flood-shaped list walk (the loop
+     * stops consuming once it is reached, phlix-anilist-014).
+     */
+    private const MAX_STORED_GENRES = 30;
+
+    /**
+     * Ceiling (bytes) for a remote image URL stored into metadata_json.
+     * An over-ceiling URL is REJECTED whole, never truncated — half a URL
+     * resolves nowhere, and the ceiling exists to bound storage, not to
+     * preserve a hostile value's prefix.
+     */
+    private const MAX_STORED_URL_BYTES = 2048;
+
     private ?ItemRepository $itemRepository = null;
 
     /**
@@ -635,6 +673,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Build a metadata array from an AniList entry.
      *
+     * Every stored remote string passes the scrub-then-cap boundary
+     * ({@see self::storedText()}, {@see self::descriptionText()},
+     * {@see self::httpsUrlOrNull()}): the 8 MiB response ceiling alone let a
+     * single field carry megabytes into metadata_json (phlix-anilist-014).
+     *
      * @param array<string, mixed> $entry AniList media entry
      *
      * @return array<string, mixed> Metadata key-value array
@@ -647,21 +690,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         return [
             'anilist_id' => is_int($entry['id'] ?? null) ? $entry['id'] : null,
             'mal_id' => is_int($entry['idMal'] ?? null) ? $entry['idMal'] : null,
-            'title_romaji' => self::scrubRemoteText(self::optionalString($title['romaji'] ?? null)),
-            'title_english' => self::scrubRemoteText(self::optionalString($title['english'] ?? null)),
-            'title_native' => self::scrubRemoteText(self::optionalString($title['native'] ?? null)),
+            'title_romaji' => self::storedTitle($title['romaji'] ?? null),
+            'title_english' => self::storedTitle($title['english'] ?? null),
+            'title_native' => self::storedTitle($title['native'] ?? null),
             'description' => self::scrubRemoteText(self::descriptionText($entry['description'] ?? null)),
             'average_score' => is_int($entry['averageScore'] ?? null) ? $entry['averageScore'] : null,
             'popularity' => is_int($entry['popularity'] ?? null) ? $entry['popularity'] : null,
             'favourites' => is_int($entry['favourites'] ?? null) ? $entry['favourites'] : null,
             'genres' => self::stringListOrEmpty($entry['genres'] ?? null),
-            'format' => self::scrubRemoteText(self::optionalString($entry['format'] ?? null)),
-            'status' => self::scrubRemoteText(self::optionalString($entry['status'] ?? null)),
+            'format' => self::storedEnum($entry['format'] ?? null),
+            'status' => self::storedEnum($entry['status'] ?? null),
             'episodes' => is_int($entry['episodes'] ?? null) ? $entry['episodes'] : null,
             'duration' => is_int($entry['duration'] ?? null) ? $entry['duration'] : null,
             'chapters' => is_int($entry['chapters'] ?? null) ? $entry['chapters'] : null,
             'volumes' => is_int($entry['volumes'] ?? null) ? $entry['volumes'] : null,
-            'season' => self::scrubRemoteText(self::optionalString($entry['season'] ?? null)),
+            'season' => self::storedEnum($entry['season'] ?? null),
             'season_year' => is_int($entry['seasonYear'] ?? null) ? $entry['seasonYear'] : null,
             'cover_image_large' => self::httpsUrlOrNull(self::optionalString($coverImage['large'] ?? null)),
             'cover_image_extralarge' => self::httpsUrlOrNull(self::optionalString($coverImage['extraLarge'] ?? null)),
@@ -755,6 +798,56 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * Trust-boundary for stored remote display strings: scrub, then cap.
+     *
+     * The scrub runs first — it can only shorten — so the value that passes
+     * the field ceiling is both control/bidi-free and length-bounded. An
+     * undecodable value is dropped whole (the scrub answers null) rather
+     * than stored raw. Titles, enum-backed fields and genres all enter
+     * metadata_json through here (phlix-anilist-014).
+     *
+     * @param string|null $value Already-narrowed string candidate
+     * @param int $maxChars Field ceiling in characters
+     *
+     * @return string|null
+     */
+    private static function storedText(?string $value, int $maxChars): ?string
+    {
+        $scrubbed = self::scrubRemoteText($value);
+
+        if ($scrubbed === null) {
+            return null;
+        }
+
+        return mb_strlen($scrubbed) > $maxChars ? mb_substr($scrubbed, 0, $maxChars) : $scrubbed;
+    }
+
+    /**
+     * Stored-title boundary: narrow, scrub, cap (phlix-anilist-014).
+     *
+     * @param mixed $value Raw remote title member
+     *
+     * @return string|null
+     */
+    private static function storedTitle(mixed $value): ?string
+    {
+        return self::storedText(self::optionalString($value), self::MAX_STORED_TITLE_CHARS);
+    }
+
+    /**
+     * Enum-backed display-field boundary (format/status/season): narrow,
+     * scrub, cap (phlix-anilist-014).
+     *
+     * @param mixed $value Raw remote field value
+     *
+     * @return string|null
+     */
+    private static function storedEnum(mixed $value): ?string
+    {
+        return self::storedText(self::optionalString($value), self::MAX_STORED_ENUM_CHARS);
+    }
+
+    /**
      * Project a scrubbed remote title for one log line.
      *
      * Input is the value the storage copy already scrubbed (control/bidi
@@ -835,9 +928,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * JSON gives no guarantees about list element types; non-strings are
      * dropped so a malformed payload cannot inject typed garbage into
      * metadata_json. Each surviving element passes the same
-     * {@see self::scrubRemoteText()} control/bidi scrub as titles: genres
-     * are enum-backed upstream today, but the plugin does not vouch for
-     * that contract at the trust boundary (ANL-15).
+     * {@see self::storedText()} scrub-and-cap as titles: genres are
+     * enum-backed upstream, but the plugin does not vouch for that contract
+     * at the trust boundary (ANL-15). The walk stops at
+     * {@see self::MAX_STORED_GENRES} elements, bounding a flood-shaped list
+     * without draining it (phlix-anilist-014).
      *
      * @param mixed $value Raw remote array-or-nothing value
      *
@@ -851,9 +946,14 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         $list = [];
         foreach ($value as $item) {
-            $scrubbed = self::scrubRemoteText(self::optionalString($item));
-            if ($scrubbed !== null) {
-                $list[] = $scrubbed;
+            $stored = self::storedText(self::optionalString($item), self::MAX_STORED_GENRE_CHARS);
+            if ($stored === null) {
+                continue;
+            }
+
+            $list[] = $stored;
+            if (count($list) >= self::MAX_STORED_GENRES) {
+                break;
             }
         }
 
@@ -861,11 +961,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Accept remote image URLs over `https:` only; anything else is nulled.
+     * Accept remote image URLs only as scrubbed, validated, capped `https:`.
      *
      * Covers and banners are rendered by the SPA and fetched by clients; an
      * `http:`, `javascript:` or unknown-scheme value from the API is not a
-     * URL this plugin will vouch for.
+     * URL this plugin will vouch for. The old scheme-only match read
+     * `parse_url(..., PHP_URL_SCHEME)` off the RAW string and stored it
+     * unscrubbed (phlix-anilist-036): "https://" followed by zero-width or
+     * bidi characters passed the check, and opaque `https:<text>` forms
+     * slipped through as "urls". The boundary is now, in order: the byte
+     * ceiling (an over-ceiling URL is storage-flood noise, rejected whole,
+     * never truncated), the shared control/bidi scrub (invisible payload is
+     * REMOVED — whatever still parses as a clean https URL is legitimate
+     * text that passed through), FILTER_VALIDATE_URL (opaque and malformed
+     * forms answer false), and finally the https scheme.
      *
      * @param string|null $value Already-narrowed string candidate
      *
@@ -873,11 +982,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private static function httpsUrlOrNull(?string $value): ?string
     {
-        if ($value === null) {
+        if ($value === null || strlen($value) > self::MAX_STORED_URL_BYTES) {
             return null;
         }
 
-        return parse_url($value, PHP_URL_SCHEME) === 'https' ? $value : null;
+        $scrubbed = self::scrubRemoteText($value);
+
+        if ($scrubbed === null || filter_var($scrubbed, FILTER_VALIDATE_URL) === false) {
+            return null;
+        }
+
+        return parse_url($scrubbed, PHP_URL_SCHEME) === 'https' ? $scrubbed : null;
     }
 
     /**

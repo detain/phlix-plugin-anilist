@@ -13,6 +13,11 @@
  *   fields), never a TypeError or a stray character-offset read;
  * - the five baseline rows stay retired.
  *
+ * S-anilist-09 reuses this boundary harness to pin the stored-string caps
+ * (phlix-anilist-014: every value entering metadata_json carries a field
+ * ceiling) and the strict image-URL boundary (phlix-anilist-036: scrub +
+ * FILTER_VALIDATE_URL + cap, never a scheme-only raw match).
+ *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
  */
@@ -117,5 +122,134 @@ final class AniListFragmentNarrowingTest extends TestCase
         $baseline = (string) file_get_contents(dirname(__DIR__, 2) . '/phpstan.baseline.neon');
 
         $this->assertStringNotContainsString('Cannot access offset', $baseline);
+    }
+
+    // ---------------------------------------------------------------
+    // S-anilist-09 / phlix-anilist-014 — stored strings carry field caps
+    // ---------------------------------------------------------------
+
+    public function testOversizedTitlesAreCappedAtTheirFieldCeiling(): void
+    {
+        $meta = $this->buildMetadata([
+            'id' => 1,
+            'title' => [
+                'romaji' => str_repeat('R', 5000),
+                'native' => str_repeat("\u{202E}E", 2500),
+            ],
+        ]);
+
+        // The scrub runs BEFORE the cap: the RLO-prefixed native title first
+        // loses every invisible character (2500 surviving 'E'), then meets
+        // the 300-char ceiling. The stored value is both clean and bounded.
+        $this->assertSame(str_repeat('R', 300), $meta['title_romaji']);
+        $this->assertSame(str_repeat('E', 300), $meta['title_native']);
+    }
+
+    public function testOversizedEnumFieldsAreCapped(): void
+    {
+        $meta = $this->buildMetadata([
+            'id' => 1,
+            'format' => str_repeat('F', 500),
+            'status' => str_repeat('S', 500),
+            'season' => str_repeat('W', 500),
+        ]);
+
+        $this->assertSame(str_repeat('F', 100), $meta['format']);
+        $this->assertSame(str_repeat('S', 100), $meta['status']);
+        $this->assertSame(str_repeat('W', 100), $meta['season']);
+    }
+
+    public function testGenreListIsCappedPerElementAndWide(): void
+    {
+        $genres = ['Action', str_repeat('G', 500)];
+        for ($i = 1; $i <= 40; $i++) {
+            $genres[] = 'g' . $i;
+        }
+
+        $meta = $this->buildMetadata(['id' => 1, 'genres' => $genres]);
+
+        $stored = $meta['genres'];
+        $this->assertCount(30, $stored);
+        $this->assertSame('Action', $stored[0]);
+        $this->assertSame(str_repeat('G', 100), $stored[1]);
+        $this->assertSame('g28', $stored[29]);
+        foreach ($stored as $genre) {
+            $this->assertLessThanOrEqual(100, mb_strlen($genre));
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // S-anilist-09 / phlix-anilist-036 — strict stored-URL boundary
+    // ---------------------------------------------------------------
+
+    public function testInvisibleCharactersAreScrubbedOutOfStoredUrls(): void
+    {
+        $meta = $this->buildMetadata([
+            'id' => 1,
+            'coverImage' => ['large' => "https://s4.anilist.co/lar\u{202E}ge.jpg"],
+            'bannerImage' => "https://s4.anilist.co/large\u{202E}.jpg",
+        ]);
+
+        // Both raw forms would have passed the old scheme-only match and
+        // stored the invisible payload verbatim; now the scrub runs first
+        // and whatever remains must still parse as a clean https URL.
+        $this->assertSame('https://s4.anilist.co/large.jpg', $meta['cover_image_large']);
+        $this->assertSame('https://s4.anilist.co/large.jpg', $meta['banner_image']);
+    }
+
+    public function testInvisiblePayloadOutsideTheScrubClassIsRejectedWhole(): void
+    {
+        $meta = $this->buildMetadata([
+            'id' => 1,
+            'coverImage' => ['large' => "https://s4\u{200B}.anilist.co/large.jpg"],
+            'bannerImage' => "https://s4.anilist.co\u{2060}/large.jpg",
+        ]);
+
+        // Characters the display-string scrub deliberately keeps out of
+        // reach (ZWSP, word joiner) poison the URL instead of being cut:
+        // FILTER_VALIDATE_URL convicts the whole value. The old check vouched
+        // for both of these on a bare scheme read of the raw string.
+        $this->assertNull($meta['cover_image_large']);
+        $this->assertNull($meta['banner_image']);
+    }
+
+    public function testOpaqueSchemeOnlyUrlsAreRejected(): void
+    {
+        $meta = $this->buildMetadata([
+            'id' => 1,
+            'coverImage' => ['large' => 'https:evil.example', 'extraLarge' => 'https:nonsense'],
+            'bannerImage' => 'https:',
+        ]);
+
+        // parse_url() reads the scheme off these ("https" both), which is
+        // exactly how the old check vouched for them; FILTER_VALIDATE_URL
+        // demands the full //authority form instead.
+        $this->assertNull($meta['cover_image_large']);
+        $this->assertNull($meta['cover_image_extralarge']);
+        $this->assertNull($meta['banner_image']);
+    }
+
+    public function testOversizedImageUrlsAreRejectedWhole(): void
+    {
+        $meta = $this->buildMetadata([
+            'id' => 1,
+            'coverImage' => ['large' => 'https://example.com/' . str_repeat('p', 3000)],
+            'bannerImage' => 'https://example.com/' . str_repeat('q', 3000),
+        ]);
+
+        // A URL is never stored truncated — half a URL resolves nowhere;
+        // the byte ceiling rejects flood-shaped values outright.
+        $this->assertNull($meta['cover_image_large']);
+        $this->assertNull($meta['banner_image']);
+    }
+
+    public function testWellFormedUrlUnderTheCeilingIsStoredUnchanged(): void
+    {
+        $url = 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/'
+            . str_repeat('a', 1800) . '.jpg';
+
+        $meta = $this->buildMetadata(['id' => 1, 'bannerImage' => $url]);
+
+        $this->assertSame($url, $meta['banner_image']);
     }
 }
