@@ -274,26 +274,170 @@ final class AniListApiTest extends TestCase
         $this->assertSame('PLANNING', $result[0]['status']);
     }
 
-    public function testToggleFavoriteIssuesTheToggleMutation(): void
+    public function testToggleFavoriteMutationIsPinnedToTheRecordedUpstreamSchema(): void
     {
-        $expectedResponse = [
-            'ToggleFavourite' => [
-                'media' => ['id' => 1],
+        $http = new MockHttpClient([['data' => []]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+        $api->toggleFavorite(42, 'ANIME');
+
+        /** @var string $mutation */
+        $mutation = (string) $http->lastData['query'];
+        $operation = self::parseMutationOperation($mutation);
+        $types = self::recordedSchemaTypes();
+        $anchor = self::recordedToggleFavourite($types);
+
+        self::assertSame(
+            'ToggleFavourite',
+            $operation['rootField'],
+            'the root field must be the upstream-cased ToggleFavourite'
+        );
+
+        foreach ($operation['rootArgs'] as $argument => $variable) {
+            self::assertArrayHasKey(
+                $argument,
+                $anchor['args'],
+                sprintf(
+                    'ToggleFavourite(%s:) is not an upstream argument (recorded args: %s)',
+                    $argument,
+                    implode(', ', array_keys($anchor['args']))
+                )
+            );
+            self::assertArrayHasKey(
+                $variable,
+                $operation['variables'],
+                'root argument references an undeclared variable'
+            );
+            self::assertSame(
+                $anchor['args'][$argument],
+                $operation['variables'][$variable],
+                sprintf(
+                    '$%s is declared %s but upstream %s takes %s',
+                    $variable,
+                    $operation['variables'][$variable],
+                    $argument,
+                    $anchor['args'][$argument]
+                )
+            );
+        }
+
+        self::assertSame(
+            ['animeId', 'mangaId'],
+            array_keys($operation['rootArgs']),
+            'the plugin must route exactly the two media id arguments upstream '
+            . 'offers (character/staff/studio ids are not media)'
+        );
+        self::assertSame(
+            [],
+            array_diff(array_keys($operation['variables']), array_values($operation['rootArgs'])),
+            'every declared mutation variable must reach a checked root argument; a dead declaration is shape drift'
+        );
+        self::assertDoesNotMatchRegularExpression(
+            '/\bmediaId\b/',
+            $mutation,
+            'the fabricated mediaId argument must never return (phlix-anilist-005)'
+        );
+
+        self::assertSelectionAgainstSchema($types, $anchor['returns'], $operation['selection'], 'ToggleFavourite');
+    }
+
+    public function testTheAnchorConvictsTheSupersededFabricatedSelection(): void
+    {
+        $types = self::recordedSchemaTypes();
+        $anchor = self::recordedToggleFavourite($types);
+
+        $this->expectException(\PHPUnit\Framework\ExpectationFailedException::class);
+
+        // Regression probe for the anchor itself: the superseded selection
+        // asked ToggleFavourite for `media { id }`, which the recorded
+        // Favourites type does not define. If the checker ever stops
+        // descending, this reddens before any pin can drift back to the
+        // plugin's own string.
+        self::assertSelectionAgainstSchema($types, $anchor['returns'], ['media' => ['id' => true]], 'regression probe');
+    }
+
+    public function testToggleFavoriteAnimeRoutesTheIdToAnimeIdAndReadsTheFavouritesPayload(): void
+    {
+        // Envelope per the recorded anchor: Favourites -> MediaConnection
+        // -> nodes (id) + pageInfo (total).
+        $payload = [
+            'anime' => [
+                'nodes' => [['id' => 42]],
+                'pageInfo' => ['total' => 1],
+            ],
+            'manga' => [
+                'nodes' => [],
+                'pageInfo' => ['total' => 0],
             ],
         ];
 
-        $http = new MockHttpClient([['data' => $expectedResponse]]);
+        $http = new MockHttpClient([['data' => ['ToggleFavourite' => $payload]]]);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
-        $result = $api->toggleFavorite(1);
+        $result = $api->toggleFavorite(42, 'ANIME');
 
-        $this->assertSame(['media' => ['id' => 1]], $result);
-        $this->assertSame(
-            'mutation ToggleFavorite($mediaId: Int) { ToggleFavourite(mediaId: $mediaId) { media { id } } }',
-            $http->lastData['query']
+        self::assertSame(
+            ['animeId' => 42],
+            $http->lastData['variables'],
+            'exactly one upstream id argument is sent: GraphQL coerces the '
+            . 'absent nullable variable to null, so upstream can never '
+            . 'double-toggle two entities from one call'
         );
+        self::assertSame($payload, $result);
+    }
+
+    public function testToggleFavoriteMangaRoutesTheIdToMangaId(): void
+    {
+        $payload = [
+            'anime' => [
+                'nodes' => [],
+                'pageInfo' => ['total' => 0],
+            ],
+            'manga' => [
+                'nodes' => [['id' => 42]],
+                'pageInfo' => ['total' => 1],
+            ],
+        ];
+
+        $http = new MockHttpClient([['data' => ['ToggleFavourite' => $payload]]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $result = $api->toggleFavorite(42, 'MANGA');
+
+        self::assertSame(['mangaId' => 42], $http->lastData['variables']);
+        self::assertSame($payload, $result);
+    }
+
+    public function testToggleFavoriteRefusesMediaTypesUpstreamCannotRoute(): void
+    {
+        $http = new MockHttpClient([]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/ANIME or MANGA/');
+
+        $api->toggleFavorite(42, 'CHARACTER');
+    }
+
+    public function testToggleFavoriteIsCaseStrictAboutTheMediaTypeAndRefusesBeforeDialing(): void
+    {
+        $http = new MockHttpClient([]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        try {
+            $api->toggleFavorite(42, 'anime');
+            $this->fail(
+                'lowercase media types must be refused: the upstream enum '
+                . 'values are uppercase and the id argument name is derived from them'
+            );
+        } catch (\InvalidArgumentException $exception) {
+            self::assertSame([], $http->lastData, 'refusal must happen before any request is dialed');
+        }
+    }
+
+    public function testTheDirectionalLieSurfaceStaysDeleted(): void
+    {
         $this->assertFalse(
-            method_exists($api, 'setFavorite'),
+            method_exists(AniListApi::class, 'setFavorite'),
             'the superseded directional surface lied (both arms toggled) and must not return'
         );
     }
@@ -746,6 +890,284 @@ final class AniListApiTest extends TestCase
         $api->getUserAnimeList('testuser');
         $this->assertSame(1, $http->lastData['variables']['page']);
         $this->assertSame(50, $http->lastData['variables']['perPage']);
+    }
+
+    // ---------------------------------------------------------------
+    // External-anchor machinery (phlix-anilist-005): GraphQL shapes are
+    // verified against the recorded upstream introspection under
+    // tests/Fixtures/, never against the plugin's own strings. The
+    // grammar accepted here is exactly the shape AniListApi emits; any
+    // other text fails loudly instead of checking nothing.
+    // ---------------------------------------------------------------
+
+    /**
+     * The introspection fragment recorded live from graphql.anilist.co
+     * (provenance + re-record command: tests/Fixtures/anilist-toggle-
+     * favourite-schema.meta.json).
+     *
+     * @return array<string, array<array-key, mixed>> recorded type name => type record
+     */
+    private static function recordedSchemaTypes(): array
+    {
+        $path = dirname(__DIR__) . '/Fixtures/anilist-toggle-favourite-schema.json';
+        self::assertFileExists($path);
+
+        /** @var array<array-key, mixed> $fixture */
+        $fixture = json_decode((string) file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+        /** @var mixed $data */
+        $data = $fixture['data'] ?? null;
+        self::assertIsArray($data, 'the recorded anchor must carry a data envelope');
+
+        /** @var array<string, array<array-key, mixed>> $data */
+        return $data;
+    }
+
+    /**
+     * The upstream ToggleFavourite field as recorded.
+     *
+     * @param array<string, array<array-key, mixed>> $types
+     *
+     * @return array{args: array<string, string|null>, returns: string}
+     */
+    private static function recordedToggleFavourite(array $types): array
+    {
+        $fields = self::recordedFields($types, 'Mutation');
+        self::assertArrayHasKey('ToggleFavourite', $fields, 'the recorded Mutation carries no ToggleFavourite field');
+
+        $arguments = [];
+        /** @var mixed $args */
+        $args = $fields['ToggleFavourite']['args'] ?? null;
+        self::assertIsArray($args);
+        foreach ($args as $arg) {
+            self::assertIsArray($arg);
+            /** @var mixed $name */
+            $name = $arg['name'] ?? null;
+            self::assertIsString($name);
+            $arguments[$name] = self::recordedTypeName(is_array($arg['type'] ?? null) ? $arg['type'] : []);
+        }
+
+        /** @var mixed $toggleType */
+        $toggleType = $fields['ToggleFavourite']['type'] ?? null;
+        $returns = self::recordedTypeName(is_array($toggleType) === true ? $toggleType : []);
+        self::assertNotNull($returns, 'the recorded ToggleFavourite carries no resolvable return type');
+
+        return ['args' => $arguments, 'returns' => $returns];
+    }
+
+    /**
+     * A recorded type's fields keyed by name; values are the fields' full
+     * records (leaf types were recorded without type refs — a nested
+     * selection under such a field fails loudly, exactly as intended).
+     *
+     * @param array<string, array<array-key, mixed>> $types
+     *
+     * @return array<string, array<array-key, mixed>>
+     */
+    private static function recordedFields(array $types, string $typeName): array
+    {
+        self::assertArrayHasKey($typeName, $types, 'the anchor records no type ' . $typeName);
+
+        /** @var array<array-key, mixed> $type */
+        $type = $types[$typeName];
+        /** @var mixed $fields */
+        $fields = $type['fields'] ?? null;
+        self::assertIsArray($fields, 'recorded type ' . $typeName . ' carries no field list');
+
+        $byName = [];
+        foreach ($fields as $field) {
+            self::assertIsArray($field);
+            /** @var mixed $name */
+            $name = $field['name'] ?? null;
+            self::assertIsString($name);
+            $byName[$name] = $field;
+        }
+
+        return $byName;
+    }
+
+    /**
+     * Unwrap LIST/NON_NULL wrappers down to the underlying named type.
+     *
+     * @param array<array-key, mixed> $typeRef
+     */
+    private static function recordedTypeName(array $typeRef): ?string
+    {
+        /** @var array<array-key, mixed> $ref */
+        $ref = $typeRef;
+        while (true) {
+            /** @var mixed $name */
+            $name = $ref['name'] ?? null;
+            if (is_string($name) === true) {
+                return $name;
+            }
+            /** @var mixed $next */
+            $next = $ref['ofType'] ?? null;
+            if (is_array($next) === false) {
+                return null;
+            }
+            /** @var array<array-key, mixed> $ref */
+            $ref = $next;
+        }
+    }
+
+    /**
+     * Parse the emitted operation: named `mutation Op($v: T, ...) { Field(a:
+     * $v, ...) { field-only selection } }`.
+     *
+     * @return array{rootField: string, variables: array<string, string>,
+     *     rootArgs: array<string, string>, selection: array<string, mixed>}
+     */
+    private static function parseMutationOperation(string $mutation): array
+    {
+        $source = trim($mutation);
+        self::assertSame(
+            1,
+            preg_match('/^mutation\s+([A-Za-z0-9_]*)\s*\((.*?)\)\s*\{\s*(.*)$/s', $source, $header),
+            'emitted operation is not a `mutation Name($var: Type, ...) { ... }` the anchor can parse'
+        );
+
+        $variables = [];
+        foreach (array_filter(array_map('trim', explode(',', $header[2])), 'strlen') as $declaration) {
+            self::assertSame(
+                1,
+                preg_match('/^\$([A-Za-z0-9_]+):\s*([A-Za-z0-9_!]+)$/', $declaration, $match),
+                'variable declaration outside the anchor grammar: ' . $declaration
+            );
+            $variables[$match[1]] = rtrim($match[2], '!');
+        }
+
+        self::assertSame(
+            1,
+            preg_match('/\A([A-Za-z0-9_]+)\((.*?)\)\s*\{/s', $header[3], $root),
+            'emitted operation must carry exactly one root field with inline $-variable arguments'
+        );
+
+        $rootArgs = [];
+        foreach (array_filter(array_map('trim', explode(',', $root[2])), 'strlen') as $argument) {
+            self::assertSame(
+                1,
+                preg_match('/\A([A-Za-z0-9_]+):\s*\$([A-Za-z0-9_]+)\z/', $argument, $match),
+                'root-field argument outside the anchor grammar (literal arguments are not checked): ' . $argument
+            );
+            $rootArgs[$match[1]] = $match[2];
+        }
+
+        $selectionSource = rtrim(substr($header[3], strlen($root[0])));
+        self::assertStringEndsWith('}', $selectionSource, 'the root selection never closed');
+        $rootSelection = rtrim(substr($selectionSource, 0, -1));
+        self::assertStringEndsWith(
+            '}',
+            $rootSelection,
+            'the operation must close immediately after the single root selection'
+        );
+        $inner = rtrim(substr($rootSelection, 0, -1));
+
+        /** @var list<string> $tokens */
+        $tokens = preg_split('/\s+/', str_replace(['{', '}'], [' { ', ' } '], $inner), -1, PREG_SPLIT_NO_EMPTY) ?? [];
+
+        return [
+            'rootField' => $root[1],
+            'variables' => $variables,
+            'rootArgs' => $rootArgs,
+            'selection' => self::readSelectionTree($tokens),
+        ];
+    }
+
+    /**
+     * Stack-parse a brace-delimited field-only selection into a tree of
+     * name => true (leaf) | nested map. Any token that is not a plain field
+     * name (an inline selection argument, for example) fails loudly: the
+     * anchor only certifies what it can resolve against the recorded schema.
+     *
+     * @param list<string> $tokens
+     *
+     * @return array<string, mixed>
+     */
+    private static function readSelectionTree(array $tokens): array
+    {
+        $levels = [[]];
+        $names = [];
+        $pending = null;
+
+        foreach ($tokens as $token) {
+            if ($token === '{') {
+                self::assertNotNull($pending, 'a selection block opened without a field name');
+                $levels[] = [];
+                $names[] = (string) $pending;
+                $pending = null;
+                continue;
+            }
+
+            if ($token === '}') {
+                self::assertTrue(count($levels) >= 2, 'unbalanced } in the emitted selection');
+                $closed = array_pop($levels);
+                if ($pending !== null) {
+                    $closed[(string) $pending] = true;
+                    $pending = null;
+                }
+                $levels[count($levels) - 1][(string) array_pop($names)] = $closed;
+                continue;
+            }
+
+            self::assertSame(
+                1,
+                preg_match('/\A[A-Za-z_][A-Za-z0-9_]*\z/', $token),
+                'token ' . $token . ' is not a plain field name: the anchor checks field-only selections'
+            );
+            if ($pending !== null) {
+                $levels[count($levels) - 1][(string) $pending] = true;
+            }
+            $pending = $token;
+        }
+
+        self::assertNull($pending, 'selection ended on a dangling field name');
+        self::assertCount(1, $levels, 'the emitted selection is not a single balanced tree');
+
+        /** @var array<string, mixed> */
+        return $levels[0];
+    }
+
+    /**
+     * Descend the selection tree strictly along recorded types: every field
+     * must exist on its parent type upstream, and nested selections may only
+     * follow recorded object/list element types.
+     *
+     * @param array<string, array<array-key, mixed>> $types
+     * @param array<string, mixed>                   $tree
+     */
+    private static function assertSelectionAgainstSchema(
+        array $types,
+        string $typeName,
+        array $tree,
+        string $context
+    ): void {
+        $fields = self::recordedFields($types, $typeName);
+
+        foreach ($tree as $field => $subtree) {
+            self::assertArrayHasKey(
+                $field,
+                $fields,
+                sprintf(
+                    '%s selects %s.%s, which the recorded upstream schema does not define',
+                    $context,
+                    $typeName,
+                    $field
+                )
+            );
+
+            if ($subtree === true) {
+                continue;
+            }
+
+            self::assertIsArray($subtree);
+            /** @var array<array-key, mixed> $fieldRecord */
+            $fieldRecord = $fields[$field];
+            /** @var mixed $fieldType */
+            $fieldType = $fieldRecord['type'] ?? null;
+            $child = self::recordedTypeName(is_array($fieldType) === true ? $fieldType : []);
+            self::assertNotNull($child, sprintf('%s.%s is not a recorded object/list field', $typeName, $field));
+            self::assertSelectionAgainstSchema($types, $child, $subtree, $context);
+        }
     }
 }
 

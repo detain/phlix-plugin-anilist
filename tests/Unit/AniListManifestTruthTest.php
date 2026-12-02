@@ -101,7 +101,20 @@ final class AniListManifestTruthTest extends TestCase
         $this->assertFalse(method_exists(AniListApi::class, 'setFavorite'));
 
         $toggle = new \ReflectionMethod(AniListApi::class, 'toggleFavorite');
-        $this->assertSame(1, $toggle->getNumberOfParameters(), 'the inert direction bool must not come back');
+        $directionArms = array_values(array_filter(
+            $toggle->getParameters(),
+            static fn (\ReflectionParameter $parameter): bool => (string) $parameter->getType() === 'bool'
+        ));
+        $this->assertSame([], $directionArms, 'the inert direction bool must not come back');
+        $this->assertSame(
+            ['mediaId', 'mediaType'],
+            array_map(
+                static fn (\ReflectionParameter $parameter): string => $parameter->getName(),
+                $toggle->getParameters()
+            ),
+            'upstream routes an id plus the explicit ANIME/MANGA discriminator '
+            . '(no mediaId argument exists) and nothing else'
+        );
     }
 
     // ---------------------------------------------------------------

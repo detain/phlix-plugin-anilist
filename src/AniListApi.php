@@ -820,29 +820,73 @@ class AniListApi
     }
 
     /**
-     * Flip a media entry's favourite state on the viewer's list.
+     * Toggle the viewer's favourite flag for one anime or manga.
      *
-     * AniList's ToggleFavourite is a toggle, not a setter: the superseded
-     * setFavorite(int, bool) promised directional control while BOTH of its
-     * branches issued the identical mutation, so the bool was inert and
-     * "remove" could actually ADD. The honest surface drops the lie. (True
-     * remove-semantics would need SaveFavourites list rewriting — a feature,
-     * deliberately out of scope here.)
+     * Re-derived against the live AniList schema (recorded at
+     * tests/Fixtures/anilist-toggle-favourite-schema.json, law source
+     * phlix-anilist-005): upstream ToggleFavourite takes animeId/mangaId
+     * (plus characterId/staffId/studioId) — there is no mediaId argument —
+     * and answers a Favourites object whose anime/manga fields are
+     * MediaConnection selections, so the superseded `{ media { id } }`
+     * projection resolved against nothing. The media type is therefore an
+     * explicit parameter: routing the same integer to the wrong id argument
+     * targets a different entity.
+     *
+     * Toggle semantics, not set semantics: upstream has no SaveFavourites
+     * mutation to rewrite the lists, so "remove" means calling again with
+     * the same ids. The superseded setFavorite(int, bool) promised
+     * directional control while BOTH of its branches issued the identical
+     * mutation, so the bool was inert and "remove" could actually ADD; the
+     * honest surface drops the lie.
      *
      * Retained as public client API (host/plugin consumers); not internal
      * dead code.
      *
-     * @param int $mediaId AniList media ID
+     * @param int    $mediaId   AniList media ID
+     * @param string $mediaType 'ANIME' or 'MANGA' (the upstream Media.type values)
      *
-     * @return array<string, mixed> Updated favourite list entry
+     * @return array<string, mixed> Viewer's favourite anime/manga connections
+     *                               after the toggle (MediaConnection objects:
+     *                               `nodes { id }` membership + `pageInfo { total }`)
      *
      * @throws AniListApiException
+     * @throws \InvalidArgumentException When $mediaType is neither 'ANIME' nor 'MANGA'
      */
-    public function toggleFavorite(int $mediaId): array
+    public function toggleFavorite(int $mediaId, string $mediaType): array
     {
-        $mutation = 'mutation ToggleFavorite($mediaId: Int) { ToggleFavourite(mediaId: $mediaId) { media { id } } }';
+        $argument = match ($mediaType) {
+            'ANIME' => 'animeId',
+            'MANGA' => 'mangaId',
+            default => throw new \InvalidArgumentException(
+                'toggleFavorite() routes the media id to animeId or mangaId; '
+                . '$mediaType must be ANIME or MANGA, got: ' . $mediaType
+            ),
+        };
 
-        $data = $this->query($mutation, ['mediaId' => $mediaId]);
+        $mutation = <<<'GRAPHQL'
+        mutation ToggleFavorite($animeId: Int, $mangaId: Int) {
+            ToggleFavourite(animeId: $animeId, mangaId: $mangaId) {
+                anime {
+                    nodes {
+                        id
+                    }
+                    pageInfo {
+                        total
+                    }
+                }
+                manga {
+                    nodes {
+                        id
+                    }
+                    pageInfo {
+                        total
+                    }
+                }
+            }
+        }
+        GRAPHQL;
+
+        $data = $this->query($mutation, [$argument => $mediaId]);
 
         return self::readMutationPayload($data, 'ToggleFavourite');
     }

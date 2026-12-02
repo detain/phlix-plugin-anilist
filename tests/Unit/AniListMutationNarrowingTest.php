@@ -69,7 +69,7 @@ final class AniListMutationNarrowingTest extends TestCase
             ],
             'toggleFavorite' => [
                 'ToggleFavourite',
-                static fn (AniListApi $api): array => $api->toggleFavorite(1),
+                static fn (AniListApi $api): array => $api->toggleFavorite(1, 'ANIME'),
             ],
             'updateStatus' => [
                 'SaveMediaListEntry',

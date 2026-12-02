@@ -1,0 +1,13 @@
+{
+    "_meta": {
+        "file": "anilist-toggle-favourite-schema.json",
+        "kind": "recorded GraphQL introspection fragment (external anchor)",
+        "source": "POST https://graphql.anilist.co (public introspection, no auth)",
+        "recorded_at": "2026-12-01",
+        "recorded_by": "S-anilist-07 implementer lane",
+        "fixings": "phlix-anilist-005 (high), phlix-anilist-070 (low)",
+        "purpose": "AniListApi::toggleFavorite() emits a mutation that tests/Fixtures pin against THIS upstream record instead of against the plugin's own strings (the superseded self-fulfilling pin asserted a fabricated ToggleFavourite(mediaId:) shape that could never resolve: upstream takes animeId/mangaId/characterId/staffId/studioId and answers a Favourites object whose anime/manga are MediaConnection). Any selection the code emits must descend the recorded type graph, or the anchor test reddens.",
+        "re_record": "curl -s -X POST https://graphql.anilist.co -H 'Content-Type: application/json' --data '{\"query\":\"{ Mutation: __type(name: \\\"Mutation\\\") { name kind fields { name args { name type { kind name ofType { kind name } } } type { kind name ofType { kind name } } } } Favourites: __type(name: \\\"Favourites\\\") { name kind fields { name type { kind name ofType { kind name } } } } MediaConnection: __type(name: \\\"MediaConnection\\\") { name kind fields { name type { kind name ofType { kind name } } } } PageInfo: __type(name: \\\"PageInfo\\\") { name kind fields { name } } Media: __type(name: \\\"Media\\\") { name kind fields { name } } }\"}'",
+        "fidelity": "The schema JSON is the verbatim response body of that query (key-sorted for diff stability); upstream drift shows as fixture churn, never as silent test rot."
+    }
+}
