@@ -1634,8 +1634,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Hardening laws (phlix-anilist-027, phlix-anilist-053):
      *  - the file lives inside the private 0700 per-UID directory from
      *    {@see syncLockDir()}, created here on demand; a pre-existing
-     *    directory NOT owned by our UID is a planted suppression base and
-     *    is refused (fail-open/fail-closed then decides the tick);
+     *    directory carrying group/world permission bits or NOT owned by our
+     *    UID is a planted suppression base and is refused (fail-open/
+     *    fail-closed then decides the tick);
      *  - newly created files are opened under a 0077 umask so they land
      *    0600 — world-writable /tmp neighbours can neither read the name's
      *    existence nor flock it afterwards;
@@ -1661,6 +1662,16 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $uid = getmyuid();
+        $dirPerm = @fileperms($dir);
+        if ($dirPerm !== false && ((int) $dirPerm & 0077) !== 0) {
+            $this->logger->warning(
+                'AniList: election lock directory refused — unexpected mode (want 0700, saw '
+                . decoct((int) $dirPerm & 0777) . ' group/world bits set) on ' . $dir
+            );
+
+            return false;
+        }
+
         if ($uid !== false) {
             $dirOwner = @fileowner($dir);
             if ($dirOwner !== false && $dirOwner !== $uid) {
@@ -1713,13 +1724,16 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Release the election lock taken by {@see acquireSyncLock()}.
      *
      * The name is unlinked WHILE the flock is still held, then the lock is
-     * dropped and the handle closed (phlix-anilist-053): holding the lock
-     * across the unlink means a rival opening the path in that instant
-     * blocks on the still-flocked old inode rather than joining a second
-     * simultaneous sync — the flock barrier covers the window the unlink
-     * would otherwise open. No real waiter can block long here anyway: the
-     * election is non-blocking, so losers skip the tick and only retry on
-     * the next interval, seconds to minutes after this release completes.
+     * dropped and the handle closed (phlix-anilist-053): a rival that opens
+     * the path before the unlink blocks on the still-flocked old inode, so
+     * holding the lock across the unlink NARROWS the window the unlink would
+     * otherwise open — it does not close it. A rival that fopens after the
+     * unlink returns but before the LOCK_UN below creates a FRESH inode it
+     * can flock immediately; the next tick's election arbitrates that race
+     * and the consequence is bounded (at most one duplicated sync pass).
+     * No real waiter can block long here anyway: the election is
+     * non-blocking, so losers skip the tick and only retry on the next
+     * interval, seconds to minutes after this release completes.
      * The net effect is zero residue in the election directory between
      * ticks. A false or null (never-acquired) handle is a no-op.
      *

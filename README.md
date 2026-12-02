@@ -99,9 +99,12 @@ at `$(temp)/phlix-anilist-<uid>/phlix-anilist-sync-<sha256(username)>.lock`
   the pacing) with a once-per-enable warning naming the directory. To invert
   that policy — skip ticks rather than multiply requests — set
   `PHLIX_ANILIST_ELECTION_FAIL_CLOSED=1`.
-- The lockfile unlinks itself at every release, and `onDisable()` sweeps
-  residue: a running install leaves nothing behind in the temp dir between
-  ticks. A host running with systemd `PrivateTmp=true` keeps the whole
+- The lockfile unlinks itself at every release that did not change the
+  account mid-tick, and `onDisable()` sweeps residue: a running install
+  leaves nothing behind in the temp dir between ticks (residue edge: a
+  username reconfigured between acquire and release makes the release
+  unlink the new name, and the old lockfile lingers until that sweep).
+  A host running with systemd `PrivateTmp=true` keeps the whole
   directory in the unit's private namespace, which the kernel discards at
   stop; on a shared `/tmp` host an emptied `phlix-anilist-<uid>` directory
   may linger harmlessly and may be removed by the owner at any time.
