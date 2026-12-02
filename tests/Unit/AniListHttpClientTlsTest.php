@@ -78,10 +78,49 @@ final class FakeWorkermanHttpResponseForTls
 }
 
 /**
+ * Stands in for Workerman\Worker (host-supplied, never a composer
+ * requirement) so the Swoole-loop branch of the transport router can be
+ * exercised offline. Shares the $eventLoopClass/isRunning surface the
+ * runtime-guard suite's fake provides, so whichever file aliases first,
+ * both probes keep working.
+ */
+final class FakeWorkerForTlsLoop
+{
+    public static ?string $eventLoopClass = null;
+
+    public static function isRunning(): bool
+    {
+        return false;
+    }
+}
+
+/**
  * TLS posture contract tests.
  */
 final class AniListHttpClientTlsTest extends TestCase
 {
+    /**
+     * Point Workerman\Worker::$eventLoopClass at the given loop class (or
+     * null), aliasing the fake when the real package is absent.
+     */
+    private function setLoopClass(?string $class): void
+    {
+        if (class_exists('Workerman\\Worker') === false) {
+            class_alias(FakeWorkerForTlsLoop::class, 'Workerman\\Worker');
+        }
+
+        $worker = 'Workerman\\Worker';
+        $worker::$eventLoopClass = $class;
+    }
+
+    protected function tearDown(): void
+    {
+        if (class_exists('Workerman\\Worker')) {
+            $worker = 'Workerman\\Worker';
+            $worker::$eventLoopClass = null;
+        }
+    }
+
     protected function setUp(): void
     {
         if (!class_exists(\Workerman\Http\Client::class, false)) {
@@ -225,6 +264,102 @@ final class AniListHttpClientTlsTest extends TestCase
             preg_match($constructionSite, $source),
             'the sole construction site must pass the strict TLS context inline'
         );
+    }
+
+    /**
+     * Transport law (phlix-anilist-001): https under Workerman's Swoole loop
+     * is the host-registered cURL exception — the cooperative client must
+     * NOT be constructed there, because Swoole\Event never sees the
+     * OpenSSL-buffered TLS bytes and every async request false-times out on
+     * deployed hosts. Branch selection pinned offline at the seams.
+     */
+    public function testHttpsUnderTheSwooleLoopTakesTheCurlPathAndNeverBuildsTheVendorClient(): void
+    {
+        $this->setLoopClass('Workerman\\Events\\Swoole');
+
+        $client = new class extends HttpClient {
+            public bool $curlTook = false;
+
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return true;
+            }
+
+            protected function sendOnceCurl(string $method, string $url, ?string $requestBody, array $headers): array
+            {
+                $this->curlTook = true;
+
+                return ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null];
+            }
+        };
+
+        $result = $this->invokeSendOnce($client, 'https://graphql.anilist.co');
+
+        self::assertTrue($client->curlTook, 'https under the Swoole loop must route to the cURL transport');
+        self::assertSame(
+            0,
+            FakeWorkermanHttpClientForTls::$constructCount,
+            'the broken-regime path must never construct the async vendor client'
+        );
+        self::assertSame(200, $result['status']);
+    }
+
+    /**
+     * The cURL exception is scoped to https-under-Swoole only: a live
+     * coroutine on the same loop class still yields cooperatively for
+     * plaintext, so the async path (and its strict context, harmless for
+     * http) keeps working — pinning that the fix does not over-fork.
+     */
+    public function testPlaintextUnderTheSwooleLoopStillUsesTheAsyncVendorClient(): void
+    {
+        $this->setLoopClass('Workerman\\Events\\Swoole');
+
+        $client = new class extends HttpClient {
+            protected function tick(): void
+            {
+            }
+
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return true;
+            }
+        };
+
+        $this->invokeSendOnce($client, 'http://graphql.anilist.co');
+
+        self::assertSame(
+            1,
+            FakeWorkermanHttpClientForTls::$constructCount,
+            'plaintext is not the broken TLS regime; the cooperative dispatch stands'
+        );
+    }
+
+    /**
+     * Structural law: the blocking transport is a single site and pins the
+     * same security posture the async path carries — verification on, HTTPS
+     * protocol restriction both ways, no redirect following (the bearer
+     * token must not ride one), and a size-gated streaming sink. A laxer
+     * cURL option or a second unbraced curl_init site reddens this pin.
+     */
+    public function testTheBlockingCurlSitePinsTheTlsAndCeilingPosture(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        preg_match_all('/curl_init\s*\(/', $source, $initSites);
+        self::assertCount(1, $initSites[0], 'exactly one cURL transport site is allowed');
+
+        $pins = [
+            '/CURLOPT_SSL_VERIFYPEER\s*=>\s*true/',
+            '/CURLOPT_SSL_VERIFYHOST\s*=>\s*2/',
+            '/CURLOPT_PROTOCOLS\s*=>\s*CURLPROTO_HTTPS/',
+            '/CURLOPT_REDIR_PROTOCOLS\s*=>\s*CURLPROTO_HTTPS/',
+            '/CURLOPT_FOLLOWLOCATION\s*=>\s*false/',
+            '/CURLOPT_WRITEFUNCTION/',
+            '/CURLOPT_HEADERFUNCTION/',
+        ];
+        foreach ($pins as $pattern) {
+            self::assertSame(1, preg_match($pattern, $source), 'the cURL transport must pin ' . $pattern);
+        }
     }
 
     /**

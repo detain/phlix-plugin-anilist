@@ -7,6 +7,7 @@
     "homepage": "https://github.com/detain/phlix-plugin-anilist",
     "require": {
         "php": ">=8.3",
+        "ext-curl": "*",
         "detain/phlix-shared": "^0.54.0",
         "ext-mbstring": "*",
         "psr/container": "^1.1 || ^2.0",
@@ -18,7 +19,8 @@
         "squizlabs/php_codesniffer": "^4.0"
     },
     "suggest": {
-        "workerman/http-client": "Host-supplied async transport for the AniList outbound client. The phlix server runtime ships it; without it HttpClient throws AniListApiException at dispatch instead of silently degrading."
+        "workerman/http-client": "Optional cooperative async transport for the AniList outbound client. The phlix server runtime ships it; without it the client simply uses the default blocking cURL transport.",
+        "ext-swoole": "^6.0 — optional, async transport only. The cooperative path is chosen only inside a live Swoole coroutine whose runtime hooks yield, and never for https on Workerman's Swoole event loop (phlix-server EventLoopTls law); the default blocking cURL transport needs ext-curl, not swoole."
     },
     "repositories": [
         { "type": "vcs", "url": "https://github.com/detain/phlix-shared.git" }

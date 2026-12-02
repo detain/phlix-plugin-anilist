@@ -274,4 +274,32 @@ final class AniListHttpClientTest extends TestCase
             );
         }
     }
+
+    public function testUnencodablePostBodyFailsOnTheCurlBranchBeforeAnyTransport(): void
+    {
+        // phlix-anilist-026 now lives in the transport ROUTER, so it must
+        // convict on the cURL path too: a dirty-UTF-8 payload fails loud
+        // locally before curl is ever invoked. The URL is loopback-closed so
+        // a regression surfaces as a transport error (message assertion
+        // still convicts) instead of reaching the network.
+        $client = new class extends HttpClient {
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return false;
+            }
+
+            public function callSendOnce(): void
+            {
+                $this->sendOnce('POST', 'https://127.0.0.1:1/graphql', ['query' => "\xB1\x31"], []);
+            }
+        };
+
+        try {
+            $client->callSendOnce();
+            self::fail('expected AniListApiException for an unencodable POST body');
+        } catch (\Phlix\Plugins\Metadata\AniList\AniListApiException $e) {
+            self::assertStringContainsString('refusing to dispatch an empty request', $e->getMessage());
+            self::assertStringNotContainsString('transport error', $e->getMessage());
+        }
+    }
 }

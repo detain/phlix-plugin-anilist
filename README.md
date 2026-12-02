@@ -44,6 +44,27 @@ enrichment, stopped-playback write-back, and the host-armed list sync) consult
 the same gate at their own entry and drain boundaries, and refuse in flight the
 same way.
 
+## Requirements
+
+- **PHP 8.3+** with **ext-curl** — required. The default HTTP transport is
+  blocking cURL, which needs ext-curl (declared in `composer.json`).
+- **Optional async transport:** the cooperative
+  [`Workerman\Http\Client`](https://github.com/workerman-http/client)
+  (host-provided by the phlix server runtime) plus **ext-swoole** enables the
+  non-blocking path, but only when it is actually safe: the client takes it
+  only inside a live Swoole coroutine whose runtime hooks make the 1 ms tick
+  yield, and never for `https` requests under Workerman's Swoole event loop —
+  that regime is the host contract `phlix-server/src/Common/Http/EventLoopTls.php`
+  registers as the blocking-cURL exception (`requiresBlockingCurl`), because
+  there async TLS reads never see bytes and every request would false-timeout.
+  The same branch law is mirrored in
+  [`src/HttpClient.php`](src/HttpClient.php) (`coroutineRuntimeAvailable()`,
+  `requiresBlockingCurl()`, `sleepHookUsable()` — see their docblocks).
+- TLS verification is strict on **both** transports (peer verify, hostname
+  check, no self-signed acceptance, HTTPS-only protocols, no redirects) and
+  cannot be turned off — the bearer token in the `Authorization` header makes
+  an unverified channel a token-theft vector.
+
 ## Install
 
 From the Phlix admin **Plugins** section, paste this repo's URL:

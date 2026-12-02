@@ -15,20 +15,29 @@ use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
 /**
- * Non-blocking HTTP client for the AniList GraphQL API.
+ * HTTP client for the AniList GraphQL API with a host-law transport choice.
  *
- * Uses the canonical Workerman cooperative-wait pattern (see phlix-server
- * CLAUDE.md "Async Patterns"): the request is dispatched through
- * {@see \Workerman\Http\Client} and the caller yields to the event loop with a
- * bounded 1ms tick until the async callback resolves. This never stalls the
- * resident worker the way the previous synchronous cURL implementation did.
+ * Transport law (phlix-anilist-001, mirroring the trakt sibling and the host
+ * contract phlix-server/src/Common/Http/EventLoopTls.php): BLOCKING cURL is
+ * the default transport. The cooperative {@see \Workerman\Http\Client} path
+ * is valid only inside a live Swoole coroutine whose runtime hooks make the
+ * 1ms tick yield (phlix-anilist-023), and never for https under Workerman's
+ * Swoole event loop — there Swoole\Event epolls the raw socket fd while
+ * OpenSSL buffers the TLS records, async reads never see bytes, and every
+ * request false-times out. The host registers a bounded blocking cURL stall
+ * as the required exception in that regime. Everywhere else — unit tests,
+ * CLI, timer callbacks owning the worker thread — a synchronous round-trip
+ * is both safe and required: there is nothing to yield to, so a spinning
+ * async wait could only ever false-timeout (trakt PG-125 law).
  *
- * TLS posture: the host-provided workerman/http-client pool defaults to
- * certificate verification OFF, so every request here carries the strict
- * context built by {@see self::strictTlsContext()} — verification, peer-name
- * check, no self-signed acceptance, explicit SNI anchored to the request host.
- * The bearer token in the Authorization header makes an unverified channel a
- * token-theft + metadata-injection vector; there is deliberately no opt-out.
+ * TLS posture on BOTH transports: the host-provided workerman/http-client
+ * pool defaults to certificate verification OFF, so async requests carry the
+ * strict context built by {@see self::strictTlsContext()} — verification,
+ * peer-name check, no self-signed acceptance, explicit SNI anchored to the
+ * request host. The cURL transport pins the same law (CURLOPT_SSL_VERIFYPEER,
+ * VERIFYHOST=2, HTTPS-only protocols) and never follows redirects. The bearer
+ * token in the Authorization header makes an unverified channel a token-theft
+ * + metadata-injection vector; there is deliberately no opt-out.
  *
  * AniList rate-limits at roughly 90 requests/minute and answers a breach with
  * HTTP 429. {@see request()} honours a `Retry-After` header (falling back to
@@ -325,11 +334,25 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
-     * Dispatch a single request via the Workerman async client and cooperatively
-     * wait for it to resolve.
+     * Dispatch a single request over the transport the host law selects.
+     *
+     * Blocking cURL is the DEFAULT transport (phlix-anilist-001); the
+     * cooperative Workerman path is taken only when the probe reports a live
+     * sleep-hooked coroutine, the host-provided vendor client is installed,
+     * and the request is not the https-under-the-Swoole-loop regime the host
+     * registers as broken for TLS (mirror of phlix-server
+     * src/Common/Http/EventLoopTls.php, see
+     * {@see self::requiresBlockingCurl()}). Everywhere else a synchronous
+     * round-trip is both safe and required: with nothing to yield to, a
+     * spinning async wait could only ever false-timeout (trakt PG-125 law).
+     *
+     * The POST body is encoded once here so BOTH transports share the
+     * phlix-anilist-026 law: an unencodable payload fails locally before any
+     * transport state is touched, never as an empty dispatch.
      *
      * Extracted as a protected seam so the retry/backoff loop in
-     * {@see request()} can be unit-tested without a live Workerman runtime.
+     * {@see request()} can be unit-tested without a live Workerman runtime;
+     * the two transports are separate protected seams for the same reason.
      *
      * @param string $method HTTP method
      * @param string $url Request URL
@@ -342,39 +365,10 @@ class HttpClient implements HttpClientInterface
      */
     protected function sendOnce(string $method, string $url, array $data, array $headers): array
     {
-        // The cooperative wait below only yields under a Swoole coroutine; on
-        // any other loop usleep() would block the whole worker for up to
-        // MAX_WAIT_SEC, so fail fast instead of stalling every other task.
-        if ($this->coroutineRuntimeAvailable() === false) {
-            throw new AniListApiException(
-                'AniList HTTP client requires a Swoole coroutine runtime; refusing to block the event loop'
-            );
-        }
-
-        if (!class_exists(\Workerman\Http\Client::class)) {
-            throw new AniListApiException('Workerman HTTP client is unavailable in this runtime');
-        }
-
-        /**
-         * Cooperative-wait state. The shape is DECLARED (register PG-167):
-         * before this, the literal's type was only ever "proven" by the
-         * happy path, and the closures below wrote whatever the vendor
-         * handed them into it.
-         *
-         * @var array{done: bool, status: int, body: string, retry_after: string|null, error: string|null} $state
-         */
-        $state = [
-            'done' => false,
-            'status' => 0,
-            'body' => '',
-            'retry_after' => null,
-            'error' => null,
-        ];
-
-        // Encode the POST body at this boundary, before any transport state
-        // is touched: json_encode() returns false when $data carries invalid
-        // UTF-8 anywhere, and the old `(string)` cast turned that false into
-        // an empty body dispatched anyway — upstream answered with an opaque
+        // Encode at this boundary, before any transport state is touched:
+        // json_encode() returns false when $data carries invalid UTF-8
+        // anywhere, and the old `(string)` cast turned that false into an
+        // empty body dispatched anyway — upstream answered with an opaque
         // GraphQL parse error while the real fault (our own dirty payload)
         // stayed hidden. Fail loud here instead, naming the encode error as
         // the cause (phlix-anilist-026). An array always encodes to non-empty
@@ -391,6 +385,54 @@ class HttpClient implements HttpClientInterface
             }
             $requestBody = $encoded;
         }
+
+        if (
+            $this->coroutineRuntimeAvailable() === true
+            && class_exists(\Workerman\Http\Client::class) === true
+            && $this->requiresBlockingCurl($url) === false
+        ) {
+            return $this->sendOnceAsync($method, $url, $requestBody, $headers);
+        }
+
+        return $this->sendOnceCurl($method, $url, $requestBody, $headers);
+    }
+
+    /**
+     * Cooperative-wait dispatch via the Workerman async client.
+     *
+     * Reachable ONLY through the gate in {@see self::sendOnce()}: a live
+     * coroutine whose hooks turn the 1ms tick into a yield, and never https
+     * under the Swoole loop. Outside that gate the caller takes
+     * {@see self::sendOnceCurl()} instead — usleep() on a non-yielding loop
+     * would block the whole worker for up to MAX_WAIT_SEC.
+     *
+     * @param string $method HTTP method
+     * @param string $url Request URL
+     * @param string|null $requestBody Pre-encoded POST body (null for GET)
+     * @param array<string, string> $headers HTTP headers
+     *
+     * @return array{status: int, body: string, retry_after: string|null}
+     *
+     * @throws AniListApiException On transport failure or timeout
+     */
+    protected function sendOnceAsync(string $method, string $url, ?string $requestBody, array $headers): array
+    {
+
+        /**
+         * Cooperative-wait state. The shape is DECLARED (register PG-167):
+         * before this, the literal's type was only ever "proven" by the
+         * happy path, and the closures below wrote whatever the vendor
+         * handed them into it.
+         *
+         * @var array{done: bool, status: int, body: string, retry_after: string|null, error: string|null} $state
+         */
+        $state = [
+            'done' => false,
+            'status' => 0,
+            'body' => '',
+            'retry_after' => null,
+            'error' => null,
+        ];
 
         $parsedHost = parse_url($url, PHP_URL_HOST);
         $hostKey = is_string($parsedHost) && $parsedHost !== '' ? $parsedHost : $url;
@@ -467,6 +509,135 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
+     * Blocking cURL request — the default transport under the host law.
+     *
+     * Used when the async path is unavailable or forbidden: no coroutine in a
+     * running worker to yield to, no vendor client installed, or https under
+     * Workerman's Swoole loop where async TLS reads false-timeout
+     * (phlix-anilist-001, mirror of phlix-server
+     * EventLoopTls::requiresBlockingCurl). There a synchronous round-trip is
+     * the host-ratified exception: a bounded stall of at most
+     * {@see self::MAX_WAIT_SEC} seconds in exchange for a transport that
+     * actually completes on the deployed hosts.
+     *
+     * The size ceiling is enforced streaming — the WRITEFUNCTION sink aborts
+     * at the chunk that breaches it and the overflow flag re-raises the
+     * 8 MiB law message — matching the ceiling request() applies to buffered
+     * bodies, so an oversized answer never reaches the decoder.
+     *
+     * @param string $method HTTP method
+     * @param string $url Request URL
+     * @param string|null $requestBody Pre-encoded POST body (null for GET)
+     * @param array<string, string> $headers HTTP headers
+     *
+     * @return array{status: int, body: string, retry_after: string|null}
+     *
+     * @throws AniListApiException On transport failure or ceiling breach
+     */
+    protected function sendOnceCurl(string $method, string $url, ?string $requestBody, array $headers): array
+    {
+        // Fail fast on empty transport inputs: cURL's option contract
+        // demands non-empty strings for URL and method, and an empty one
+        // could only ever produce a malformed dispatch.
+        if ($url === '' || $method === '') {
+            throw new AniListApiException(
+                'AniList HTTP transport error (cURL): refusing to dispatch an empty request'
+            );
+        }
+
+        $handle = curl_init();
+        if (!$handle instanceof \CurlHandle) {
+            throw new AniListApiException(
+                'AniList HTTP transport error (cURL): failed to initialize a handle'
+            );
+        }
+
+        $requestHeaders = [];
+        foreach ($headers as $key => $value) {
+            $requestHeaders[] = $key . ': ' . $value;
+        }
+
+        $status = 0;
+        $retryAfter = null;
+
+        // The body arrives through a size-gated sink instead of
+        // RETURNTRANSFER buffering. The state is per-call and by-reference,
+        // never an instance property: swoole-hooked curl_exec can interleave
+        // coroutines inside one HttpClient.
+        /** @var array{buffered: int, overflow: bool, body: string} $bodyState */
+        $bodyState = ['buffered' => 0, 'overflow' => false, 'body' => ''];
+
+        curl_setopt_array($handle, [
+            CURLOPT_URL => $url,
+            CURLOPT_CUSTOMREQUEST => $method,
+            CURLOPT_HTTPHEADER => $requestHeaders,
+            CURLOPT_TIMEOUT => (int) ceil(self::MAX_WAIT_SEC),
+            CURLOPT_CONNECTTIMEOUT => (int) ceil(self::MAX_WAIT_SEC),
+            // TLS verification — explicitly enabled, the same law the async
+            // strictTlsContext carries for the vendor path.
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            // HTTPS only, both directions: no plaintext downgrade, and the
+            // bearer token never rides a redirect (trakt TRK-2 law).
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_WRITEFUNCTION => static function (mixed $handle, string $chunk) use (&$bodyState): int {
+                if ($bodyState['buffered'] + strlen($chunk) > self::MAX_RESPONSE_BYTES) {
+                    $bodyState['overflow'] = true;
+
+                    return 0;
+                }
+
+                $bodyState['buffered'] += strlen($chunk);
+                $bodyState['body'] .= $chunk;
+
+                return strlen($chunk);
+            },
+            CURLOPT_HEADERFUNCTION => static function (mixed $handle, string $line) use (&$status, &$retryAfter): int {
+                if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $matches) === 1) {
+                    $status = (int) $matches[1];
+
+                    return strlen($line);
+                }
+
+                if (preg_match('#^retry-after\s*:\s*(\S+)#i', $line, $matches) === 1) {
+                    $retryAfter = $matches[1];
+                }
+
+                return strlen($line);
+            },
+        ]);
+
+        if ($requestBody !== null) {
+            curl_setopt($handle, CURLOPT_POSTFIELDS, $requestBody);
+        }
+
+        $transferred = curl_exec($handle);
+        $error = curl_error($handle);
+        curl_close($handle);
+
+        if ($bodyState['overflow'] === true) {
+            // Fail loud as a size law — not as the generic write-error the
+            // cURL layer records when the sink aborts the transfer.
+            throw new AniListApiException(
+                'AniList response body exceeded the '
+                . intdiv(self::MAX_RESPONSE_BYTES, 1024 * 1024) . ' MiB response ceiling'
+            );
+        }
+
+        if ($transferred === false || $error !== '') {
+            throw new AniListApiException('AniList HTTP transport error (cURL): ' . $error);
+        }
+
+        return [
+            'status' => $status,
+            'body' => $bodyState['body'],
+            'retry_after' => $retryAfter,
+        ];
+    }
+
+    /**
      * Build a strict TLS stream context for the given request URL.
      *
      * The host-provided workerman/http-client pool defaults to
@@ -499,11 +670,20 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
-     * Dependency-free probe: is the cooperative wait safe to run here?
+     * Dependency-free probe: is the cooperative async wait safe to run here?
      *
-     * True only inside a live Swoole coroutine (cid > 0) on a worker whose
-     * event loop is Workerman's Swoole driver. Protected so tests can pin
-     * both outcomes without a Swoole runtime.
+     * True only inside a live Swoole coroutine (cid > 0) on a RUNNING
+     * Workerman worker whose runtime hooks make the 1ms tick cooperative.
+     * If hooks are disabled or lack SWOOLE_HOOK_SLEEP the tick would
+     * hard-block the resident worker for the whole wait budget, so the gate
+     * reports false and the caller takes the blocking cURL path instead
+     * (phlix-anilist-023). The old gate REQUIRED the Swoole loop class —
+     * precisely the https regime the host documents as broken
+     * (phlix-anilist-001); that case is now handled by
+     * {@see self::requiresBlockingCurl()}. The probes are built as runtime
+     * callable pairs behind string-literal class guards so the probe stays
+     * dependency-free without ext-swoole or workerman installed.
+     * Protected so tests can pin both outcomes.
      *
      * @return bool
      */
@@ -524,9 +704,137 @@ class HttpClient implements HttpClientInterface
             return false;
         }
 
-        $loop = get_class_vars('Workerman\\Worker')['eventLoopClass'] ?? null;
+        // is_callable() rather than method_exists()/ReflectionClass: a
+        // static analyser constant-folds the literal class name against the
+        // analysis-time class table, which need not match the deployment
+        // (CI may run without workerman installed; tests alias this name at
+        // runtime). The callable pair stays an honest runtime question.
+        $isRunning = ['Workerman\\Worker', 'isRunning'];
+        if (!is_callable($isRunning)) {
+            return false;
+        }
 
-        return is_string($loop) && $loop === 'Workerman\\Events\\Swoole';
+        if ($isRunning() !== true) {
+            return false;
+        }
+
+        return $this->sleepHookUsable();
+    }
+
+    /**
+     * Mirror of the host contract phlix-server EventLoopTls::requiresBlockingCurl.
+     *
+     * https under Workerman's Swoole event loop is the registered cURL
+     * exception: Swoole\Event epolls the raw socket fd while OpenSSL buffers
+     * the TLS records, so async TLS reads never see bytes and every request
+     * false-times out; the host accepts a bounded blocking cURL stall in
+     * exchange for a transport that actually completes. Keep this branch in
+     * sync with the host class (phlix-anilist-001).
+     *
+     * @param string $url Request URL
+     *
+     * @return bool True when this request must use the blocking cURL transport
+     */
+    protected function requiresBlockingCurl(string $url): bool
+    {
+        if (stripos($url, 'https://') !== 0) {
+            return false;
+        }
+
+        return self::currentStaticProperty('Workerman\\Worker', 'eventLoopClass')
+            === 'Workerman\\Events\\Swoole';
+    }
+
+    /**
+     * Current value of a named static string property, or null when absent.
+     *
+     * get_class_vars() reports the property table as DECLARED, never the
+     * runtime value — a loop class assigned after boot (which is how
+     * Workerman sets eventLoopClass) would never be seen through it. The
+     * class name is passed through a string-typed parameter on purpose: a
+     * static analyser constant-folds inline literals against the
+     * analysis-time class table, which need not match the deployment.
+     *
+     * @param string $class Class name to inspect
+     * @param string $name Static property name
+     *
+     * @return string|null Property value, or null when the class is absent
+     *                     or the property does not hold a string
+     */
+    private static function currentStaticProperty(string $class, string $name): ?string
+    {
+        if (!class_exists($class)) {
+            return null;
+        }
+
+        $props = (new \ReflectionClass($class))->getStaticProperties();
+        $value = $props[$name] ?? null;
+
+        return is_string($value) ? $value : null;
+    }
+
+    /**
+     * Which Swoole runtime hooks are enabled, or null when unobservable.
+     *
+     * Protected seam so tests can pin the degraded-hook regime without a
+     * live hook-state runtime (phlix-anilist-023).
+     *
+     * @return int|null Flag bitmask from Swoole\Runtime::getHookFlags(), or
+     *                  null when the class or the method is absent
+     */
+    protected function swooleHookFlags(): ?int
+    {
+        return self::hookFlagsFor('Swoole\\Runtime');
+    }
+
+    /**
+     * Read Swoole\Runtime::getHookFlags() without a compile-time class bond.
+     *
+     * The class name is passed through a string-typed parameter on purpose:
+     * a static analyser constant-folds inline literals against the
+     * analysis-time class table — the analysis box may have ext-swoole
+     * loaded while a CI leg does not (or vice versa), and method-existence
+     * judgements made there would not match the deployment.
+     *
+     * @param string $class Runtime class holding getHookFlags()
+     *
+     * @return int|null Flag bitmask, or null when unobservable
+     */
+    private static function hookFlagsFor(string $class): ?int
+    {
+        if (!class_exists($class)) {
+            return null;
+        }
+
+        $getHookFlags = [$class, 'getHookFlags'];
+        if (!is_callable($getHookFlags)) {
+            return null;
+        }
+
+        $flags = $getHookFlags();
+
+        return is_int($flags) ? $flags : null;
+    }
+
+    /**
+     * Whether tick()'s 1ms sleep yields cooperatively under current hooks.
+     *
+     * No observation (null flags) means the extension-present default
+     * stands; an observed flag set must carry SWOOLE_HOOK_SLEEP for the
+     * cooperative wait to actually yield.
+     *
+     * @return bool
+     */
+    protected function sleepHookUsable(): bool
+    {
+        $flags = $this->swooleHookFlags();
+        if ($flags === null) {
+            return true;
+        }
+
+        $hook = defined('SWOOLE_HOOK_SLEEP') === true ? (int) constant('SWOOLE_HOOK_SLEEP') : 0;
+
+        return $hook !== 0 && ($flags & $hook) === $hook;
     }
 
     /**
