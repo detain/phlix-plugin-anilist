@@ -47,7 +47,11 @@ use Psr\Log\NullLogger;
  * seam beyond the filesystem: each tick elects a single syncer per host by
  * taking a non-blocking exclusive flock() on a per-user lockfile in the
  * system temp dir; workers that lose the election skip the tick. The walk
- * itself is paced ({@see self::SYNC_PAGE_PACING_SEC}) between page fetches.
+ * itself is paced ({@see self::SYNC_PAGE_PACING_SEC}) between page fetches,
+ * and it re-reads the {@see self::syncGateOpen()} gate at every page
+ * boundary: a disable or reconfigure that lands mid-walk stops the walk
+ * before its next fetch instead of letting the captured client keep dialing
+ * (phlix-anilist-015).
  *
  * The periodic timer's lifecycle is explicit: one arm per enable cycle (the
  * id is kept and repeat arming is refused), and {@see onDisable()} removes
@@ -1256,6 +1260,22 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * The SYNC gate: the full {@see isConfigured()} master gate (enable flag
+     * AND token AND username) plus the watchlist sync sub-toggle.
+     *
+     * Single source for the compound check every sync path runs on: refused
+     * at arming, re-read at every tick entry, and re-read again at every
+     * page checkpoint of an in-flight walk (phlix-anilist-015). A disable,
+     * a master-toggle-off reconfigure, or a token/username clear therefore
+     * takes effect no later than the walk's next page boundary — never after
+     * it, with the stale client still dialing.
+     */
+    private function syncGateOpen(): bool
+    {
+        return $this->isConfigured() && $this->settings->syncEnabled !== false;
+    }
+
+    /**
      * Lazily build the AniList API client from the manually-configured personal
      * access token (the "connect" step, kept out of {@see onEnable()}).
      *
@@ -1320,8 +1340,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Takes no arguments: collaborators were moved to {@see onEnable()} long
      * ago and the timer interval is resolved by {@see syncIntervalSeconds()}.
      *
-     * Gate law: the full {@see isConfigured()} gate — master enable AND token
-     * AND username — refuses arming, matching the event paths; a disabled
+     * Gate law: the {@see syncGateOpen()} gate — full {@see isConfigured()}
+     * master gate AND the sync sub-toggle — refuses arming, matching the
+     * event paths; a disabled
      * plugin must never leave a live timer that dials AniList. Arming is
      * idempotent while a timer is outstanding (same discipline as the
      * drainArmed bool), so repeated enable() calls cannot stack timers.
@@ -1339,7 +1360,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private function schedulePeriodicSync(): void
     {
-        if (!$this->isConfigured() || $this->settings->syncEnabled === false) {
+        if (!$this->syncGateOpen()) {
             return;
         }
 
@@ -1418,15 +1439,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Execute the periodic watchlist sync.
      *
-     * The master enable is re-checked at every tick (not just at arming):
-     * a settings reconfigure can disable the plugin while its timer is
-     * already outstanding on a resident worker.
+     * The {@see syncGateOpen()} gate is re-checked at every tick (not just at
+     * arming): a settings reconfigure can disable the plugin while its timer
+     * is already outstanding on a resident worker. The walk this launches
+     * re-reads the same gate at every page checkpoint, so a gate that closes
+     * mid-walk stops the dialing there (phlix-anilist-015).
      *
      * @return void
      */
     private function runScheduledSync(): void
     {
-        if (!$this->isConfigured() || $this->settings->syncEnabled === false) {
+        if (!$this->syncGateOpen()) {
             return;
         }
 
@@ -1512,6 +1535,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Sync watchlist status from AniList to Phlix.
      *
+     * Walks the five synced statuses in order. When a status walk aborts at
+     * its page checkpoint (the sync gate closed mid-walk), the remaining
+     * statuses are NOT started with the stale configuration, and the
+     * completed line is never logged for a partial pass — the checkpoint
+     * inside {@see syncStatusList()} owns the abort report.
+     *
      * @return void
      */
     private function syncWatchlistFromAniList(): void
@@ -1533,7 +1562,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         $statuses = ['CURRENT', 'COMPLETED', 'PLANNING', 'PAUSED', 'DROPPED'];
         foreach ($statuses as $status) {
-            $this->syncStatusList($username, $status);
+            if (!$this->syncStatusList($username, $status)) {
+                return; // gate closed mid-walk; partial abort already logged
+            }
         }
 
         $this->logger->info('AniList: watchlist sync completed', [
@@ -1550,19 +1581,44 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * entries per status. The walk is capped at {@see self::MAX_SYNC_PAGES}
      * pages and hitting the cap warns loudly.
      *
+     * Checkpoint law (phlix-anilist-015): the {@see syncGateOpen()} gate is
+     * re-read at the top of every page, before the pacing sleep and before
+     * the fetch. A walk yields inside {@see pageSleep()} and inside every
+     * HTTP fetch on a resident worker, and a configure()/disable can run in
+     * that gap; without the re-read the client captured at entry (old token,
+     * or one behind a now-closed master gate) keeps dialing for minutes. A
+     * closed gate aborts the walk loudly — entries already written stay
+     * written, and the false result stops the remaining statuses and the
+     * completed line.
+     *
      * @param string $username AniList username
      * @param string $status Status to sync
      *
-     * @return void
+     * @return bool False only when the walk aborted at the page checkpoint;
+     *              true when it ended under its own rules (short page, cap,
+     *              or an API failure already logged in place).
      */
-    private function syncStatusList(string $username, string $status): void
+    private function syncStatusList(string $username, string $status): bool
     {
         $api = $this->api;
         if ($api === null) {
-            return;
+            return true;
         }
 
         for ($page = 1; $page <= self::MAX_SYNC_PAGES; $page++) {
+            if (!$this->syncGateOpen()) {
+                $this->logger->warning(
+                    'AniList: watchlist sync aborted at the page checkpoint; configuration changed mid-walk',
+                    [
+                        'username' => self::usernameForLog($username),
+                        'status' => $status,
+                        'page' => $page,
+                    ]
+                );
+
+                return false;
+            }
+
             if ($page > 1) {
                 $this->pageSleep(self::SYNC_PAGE_PACING_SEC);
             }
@@ -1577,7 +1633,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                     'error' => $e->getMessage(),
                 ]);
 
-                return;
+                return true;
             }
 
             foreach ($entries as $entry) {
@@ -1596,7 +1652,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             }
 
             if (count($entries) < self::SYNC_PAGE_SIZE) {
-                return; // short (or empty) page = end of this status's list
+                return true; // short (or empty) page = end of this status's list
             }
         }
 
@@ -1605,6 +1661,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             'status' => $status,
             'pages' => self::MAX_SYNC_PAGES,
         ]);
+
+        return true;
     }
 
     /**

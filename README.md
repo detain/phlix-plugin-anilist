@@ -31,9 +31,14 @@ and `phlix.playback.stopped` (episode progress sync). Every AniList feature —
 the metadata lookups included — requires both the access token and the AniList
 username to be configured: with either one missing, nothing runs (see Settings
 below). The master toggle gates every AniList path on top of that: with it off
-no periodic sync timer is even armed, and sync ticks already in flight refuse
-to run — the event-driven features (enrichment and progress write-back) and
-the host-armed list sync behave the same way.
+no periodic sync timer is even armed, and ticks already in flight refuse to
+run. The refusal is per-checkpoint, not instantaneous: the gate is re-read at
+every sync tick, at every enrichment drain tick, and at every page boundary of
+an in-flight watchlist walk — a disable or reconfigure that lands mid-walk
+stops the walk before its next page fetch and logs the partial abort, and the
+entries the walk already wrote stay written. The event-driven features
+(enrichment and progress write-back) and the host-armed list sync behave the
+same way.
 
 ## Install
 
