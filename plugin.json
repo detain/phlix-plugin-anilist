@@ -15,7 +15,7 @@
             "required": false,
             "tier": "standard",
             "label": "Enable AniList",
-            "description": "Master on/off for AniList sync/matching. Optional; default off."
+            "description": "Master on/off for AniList sync/matching. Optional; default off. Takes effect the next time the plugin is configured: the current host persists a save without rewiring the running process, so disable+enable the plugin (or restart the server) after changing this. Enabling before a token and username exist arms nothing until they arrive through a later configure."
         },
         "access_token": {
             "type": "string",
@@ -50,7 +50,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Sync interval (minutes)",
-            "description": "How often to sync with AniList. Optional; default 60. Applies per worker process: each worker arms its own timer, but a per-tick lock election lets only one worker per host actually sync."
+            "description": "How often to sync with AniList. Optional; default 60. Applies per worker process: each worker arms its own timer, but a per-tick lock election lets only one worker per host actually sync. An edit re-arms the live timer the next time the plugin is configured — the current host persists a save without rewiring, so disable+enable the plugin (or restart) for a changed interval to take effect."
         },
         "auto_match": {
             "type": "boolean",

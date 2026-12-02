@@ -58,6 +58,28 @@ php bin/phlix plugin:install https://github.com/detain/phlix-plugin-anilist
 
 Configure these in the Phlix admin **Plugins → Configure** dialog.
 
+### When changes take effect
+
+The plugin sees its settings only when the host hands them to it — at
+wire/enable time, or through a live reconfigure on hosts that hot-apply
+saves. The current host persists an admin-UI save to the database without
+rewiring the running process, so after changing ANY of these settings,
+**disable + re-enable the plugin (or restart the server)** for the change to
+land. This ordering matters most on first setup: installing, toggling
+`enabled` on, and only then pasting the token leaves the plugin reporting
+enabled with `has_token` set while nothing syncs — enable wired it with
+empty settings, and nothing rewires until a disable+enable or restart.
+
+When a configure() does run, the plugin reconciles its live state with it:
+the periodic sync timer is armed when the sync gate opens (token, username,
+master, and sub-toggle all on), disarmed when the gate closes, and re-armed
+at the new cadence when `sync_interval_minutes` changed — the old timer is
+taken down first, and only after the disarm is confirmed; a disarm that
+fails keeps the old timer on its old cadence with a loud warning rather
+than stacking a twin. Token rotation likewise lands on that configure():
+the cached API client is dropped and rebuilt on the new bearer token at the
+next call.
+
 | Setting | Type | Required | Secret | Tier | Default | Description |
 |---|---|---|---|---|---|---|
 | `enabled` | boolean | No | No | `standard` | `false` | Master on/off for AniList sync/matching. |
@@ -159,8 +181,11 @@ starts failing and the plugin logs warnings such as
 each tick, while the settings screen still shows the old (dead) token as
 configured. Cure: create a fresh token at
 [anilist.co/settings/developer](https://anilist.co/settings/developer),
-paste it into `access_token`, and save — the plugin re-reads settings on
-the next configure and rebuilds its client immediately.
+paste it into `access_token`, and save — then **disable + re-enable the
+plugin** (or restart the server): the current host persists a save without
+rewiring the running process. On that settings round-trip the plugin takes
+the new token, drops its cached client, and rebuilds on the next AniList
+call (on hosts that hot-apply saves, the save itself is enough).
 
 **Rate limits (HTTP 429) and give-up behavior.**
 AniList allows roughly 90 requests per minute per client, and any other

@@ -57,9 +57,13 @@ use Psr\Log\NullLogger;
  * before its next fetch instead of letting the captured client keep dialing
  * (phlix-anilist-015).
  *
- * The periodic timer's lifecycle is explicit: one arm per enable cycle (the
- * id is kept and repeat arming is refused), and {@see onDisable()} removes
- * it — an untracked repeating timer would survive disable and stack a new
+ * The periodic timer's lifecycle is explicit: {@see configure()} reconciles
+ * the live timer to the settings just applied (arm when the sync gate
+ * opens, disarm when it closes, re-arm through the del+add seam when the
+ * interval changes — phlix-anilist-004, phlix-anilist-012), one arm per
+ * enable cycle stands (the id is kept and repeat arming is refused), and
+ * {@see onDisable()} removes it — an untracked repeating timer would
+ * survive disable and stack a new
  * full-walk timer on every enable/disable cycle. The enrichment drain
  * chain is ended by onDisable() too (backlog dropped, drain generation
  * bumped so an outstanding one-shot tick no-ops). The Workerman calls sit
@@ -262,6 +266,16 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private ?int $periodicTimerId = null;
 
+    /**
+     * The interval, in seconds, the outstanding periodic timer was armed
+     * with. The Workerman id alone is opaque: {@see reconcilePeriodicTimer()}
+     * needs the armed cadence to tell a genuine `sync_interval_minutes`
+     * change from a no-op re-save, so an interval edit can re-arm the live
+     * timer through the confirmed del+add seam (phlix-anilist-012). Null
+     * means nothing is armed (or an arm attempt failed outside Workerman).
+     */
+    private ?int $periodicIntervalSeconds = null;
+
     /** User-specific settings (tokens, username, prefs). */
     private AniListSettings $settings;
 
@@ -296,6 +310,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * (phlix-anilist-024). The host calls configure() exactly once per
      * change, which is the once-per-change bound — no process latch.
      *
+     * A reconfigure also reconciles the periodic sync timer to the new
+     * settings through {@see reconcilePeriodicTimer()}: an interval edit
+     * re-arms the live timer, a gate that closes disarms it, and a gate that
+     * opens arms it even when the enable happened before the settings ever
+     * existed (the install → toggle-on → paste-token → Save flow that used to
+     * leave the plugin permanently inert — phlix-anilist-004). HONEST SCOPE:
+     * this heals every host that actually re-invokes configure() on a
+     * settings save; the current host's PluginLoader::updateSettings persists
+     * to the DB only and re-invokes configure() solely at wire/enable time,
+     * so on today's hosts an edit lands on the next disable+enable or server
+     * restart (the host-side hot-apply half is tracked separately).
+     *
      * @param array<string, mixed> $settings Key-value settings from plugins.settings_json
      *
      * @return void
@@ -305,6 +331,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->settings = AniListSettings::fromArray($settings, $this->logger);
         $this->enabled = ($settings['enabled'] ?? false) === true;
         $this->api = null;
+        $this->reconcilePeriodicTimer();
     }
 
     /**
@@ -384,18 +411,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     public function onDisable(): void
     {
-        if ($this->periodicTimerId !== null) {
-            try {
-                $this->removeRepeatingTimer($this->periodicTimerId);
-                $this->periodicTimerId = null;
-            } catch (\Throwable $e) {
-                $this->enabled = false;
-                $this->logger->warning(
-                    'AniList: periodic sync timer could not be disarmed; '
-                    . 'keeping its id so a re-enable cannot stack a twin',
-                    ['error' => $e->getMessage()]
-                );
-            }
+        if ($this->periodicTimerId !== null && !$this->disarmPeriodicTimer()) {
+            // Confirmed-disarm law (phlix-anilist-002): the seam threw, the
+            // id is KEPT (loudly — the helper warns) so the stacking guard in
+            // schedulePeriodicSync() can never be fooled into a twin arm,
+            // and the master enable flag is cleared here so a surviving tick
+            // fails the isConfigured() gate instead of rebuilding the
+            // token-holding client and churning the election lock behind a
+            // disabled plugin.
+            $this->enabled = false;
         }
 
         $this->enrichQueue = [];
@@ -1421,12 +1445,125 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return; // already armed this enable cycle — never stack
         }
 
+        $this->armPeriodicTimer();
+    }
+
+    /**
+     * Bring the periodic sync timer in line with freshly applied settings.
+     *
+     * Called by {@see configure()} after the settings swap, so a plugin whose
+     * live state and settings diverge heals itself the moment the host hands
+     * it new settings (phlix-anilist-004, phlix-anilist-012). Four cases:
+     *
+     * - gate closed, timer outstanding → disarm it. The master-off case has
+     *   already had the enable flag (self::$enabled) cleared by the
+     *   configure() above, and the sync-toggle/token-clear cases close the
+     *   per-tick gate through the settings object, so — unlike the failed-
+     *   disable case in onDisable() — no extra flag clearing is required even
+     *   when the disarm throws: the surviving tick fails
+     *   {@see syncGateOpen()} either way.
+     * - gate open, nothing armed → arm. This is the flow the finding called
+     *   permanently inert: enable ran while the settings were still empty,
+     *   the token arrives later through configure(), and without this leg
+     *   nothing would ever arm until disable+enable or a restart.
+     * - gate open, armed, cadence unchanged → no-op, so a host that
+     *   re-invokes configure() with unchanged settings (every plain Save,
+     *   every enable-cycle round trip) never churns the live timer.
+     * - gate open, armed, interval moved → re-arm through the S-02 seam
+     *   pair: confirmed del, then add on the new cadence. A FAILED del keeps
+     *   the possibly-alive old timer and its id (stacking guard,
+     *   phlix-anilist-002 law) — no twin is armed, the loud warning names
+     *   it, and the next configure() retries the swap.
+     */
+    private function reconcilePeriodicTimer(): void
+    {
+        if (!$this->syncGateOpen()) {
+            if ($this->periodicTimerId !== null) {
+                $this->disarmPeriodicTimer();
+            }
+
+            return;
+        }
+
+        if ($this->periodicTimerId === null) {
+            $this->armPeriodicTimer();
+
+            return;
+        }
+
+        if ($this->syncIntervalSeconds() === $this->periodicIntervalSeconds) {
+            return; // same cadence — repeated saves must not churn the timer
+        }
+
+        if (!$this->disarmPeriodicTimer()) {
+            return;
+        }
+
+        $this->armPeriodicTimer();
+    }
+
+    /**
+     * Arm the repeating periodic-sync timer and record the cadence it was
+     * armed at, in one place, so the id and {@see $periodicIntervalSeconds}
+     * can never disagree.
+     *
+     * The cadence is deliberately NOT a parameter: the armed interval can
+     * only ever be {@see syncIntervalSeconds()} — the clamped, resolved
+     * value — flowing directly into the protected {@see addRepeatingTimer()}
+     * seam (the law pinned by AniListSyncIntervalTest's source scan). The
+     * resolver is a pure function of $this->settings + the clamp, so the
+     * tracker assignment reading it again within this synchronous stretch
+     * records exactly the value the seam received. A failed arm (no
+     * Workerman runtime) leaves both tracker fields null, exactly as before
+     * — nothing throws into the caller.
+     */
+    private function armPeriodicTimer(): void
+    {
         $this->periodicTimerId = $this->addRepeatingTimer(
             $this->syncIntervalSeconds(),
             function (): void {
                 $this->runScheduledSync();
             }
         );
+        $this->periodicIntervalSeconds = $this->periodicTimerId !== null
+            ? $this->syncIntervalSeconds()
+            : null;
+    }
+
+    /**
+     * Disarm the outstanding periodic timer under the confirmed-disarm law
+     * (phlix-anilist-002): the id and the tracked cadence are cleared ONLY
+     * when the {@see removeRepeatingTimer()} seam returns without throwing.
+     * A throwing seam logs the failure loudly and keeps both, so no later
+     * arm can stack a twin on top of a timer that may still be alive.
+     *
+     * @return bool true when the timer is confirmed disarmed (or none was
+     *              outstanding), false when the disarm threw and the id was
+     *              deliberately kept
+     */
+    private function disarmPeriodicTimer(): bool
+    {
+        $timerId = $this->periodicTimerId;
+        if ($timerId === null) {
+            return true;
+        }
+
+        try {
+            $this->removeRepeatingTimer($timerId);
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                'AniList: periodic sync timer could not be disarmed; '
+                . 'keeping its id so no later arm can stack a twin',
+                ['error' => $e->getMessage()]
+            );
+
+            return false;
+        }
+
+        $this->periodicTimerId = null;
+        $this->periodicIntervalSeconds = null;
+
+        return true;
     }
 
     /**
