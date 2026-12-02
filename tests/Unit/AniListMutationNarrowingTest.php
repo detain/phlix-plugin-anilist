@@ -14,6 +14,9 @@
  * - only string-keyed members survive (int keys of a list are dropped);
  * - a well-formed object passes through unchanged.
  *
+ * Beyond narrowing, the suite pins the phlix-anilist-055 wire floor: the same
+ * SaveMediaListEntry request path must never carry an episode below 1.
+ *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
  */
@@ -154,5 +157,41 @@ final class AniListMutationNarrowingTest extends TestCase
             'mutation returns must narrow through readMutationPayload(), not annotate'
         );
         $this->assertSame(3, substr_count($source, 'return self::readMutationPayload($data, '));
+    }
+
+    public function testSaveEpisodeProgressFloorsEpisodeOnTheWire(): void
+    {
+        // SaveMediaListEntry persists whatever it is sent, so a 0/negative
+        // episode on the wire clobbers real remote progress (phlix-anilist-055).
+        $http = new class implements HttpClientInterface {
+            /** @var array<string, mixed> */
+            public array $lastData = [];
+
+            public function post(string $url, array $data, array $headers = []): array
+            {
+                $this->lastData = $data;
+
+                return ['data' => ['SaveMediaListEntry' => ['id' => 1]]];
+            }
+
+            public function get(string $url, array $params = [], array $headers = []): array
+            {
+                return ['data' => ['SaveMediaListEntry' => ['id' => 1]]];
+            }
+        };
+        $api = new AniListApi($http, 'test-access-token', new NullLogger());
+
+        foreach ([0, -1, -100, PHP_INT_MIN] as $bogus) {
+            $api->saveEpisodeProgress(1, $bogus);
+
+            $this->assertSame(1, $http->lastData['variables']['episode'], sprintf(
+                'episode %s on the wire must clamp to 1 (the mutation persists whatever it receives)',
+                var_export($bogus, true)
+            ));
+        }
+
+        // Positive control: a real episode travels untouched.
+        $api->saveEpisodeProgress(1, 5);
+        $this->assertSame(5, $http->lastData['variables']['episode']);
     }
 }

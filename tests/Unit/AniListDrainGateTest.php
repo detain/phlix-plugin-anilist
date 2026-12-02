@@ -16,6 +16,12 @@
  *    chain (no double rate, no flag theft);
  * 4. a configure() that turns the master enable off while a tick is
  *    outstanding ends the chain at that tick: no dial, no re-arm.
+ * 5. a configure() that flips auto_match off while the master enable stays
+ *    on ends the enrichment chain at the next tick too: backlog dropped, no
+ *    dial, no re-arm — the toggle binds per tick, not only at enqueue
+ *    (phlix-anilist-010).
+ * 6. the progress backlog refuses episode numbers below 1 at admission and
+ *    arms nothing for a refused write (phlix-anilist-055).
  *
  * The drain timer is observed through the protected addOneShotTimer() seam
  * (the addRepeatingTimer() posture): the spy records each arm and keeps the
@@ -156,6 +162,14 @@ final class AniListDrainGateTest extends TestCase
     private function getProp(object $obj, string $name): mixed
     {
         return $this->prop($obj, $name)->getValue($obj);
+    }
+
+    /**
+     * @param list<mixed> $args
+     */
+    private function invokePrivate(object $obj, string $method, array $args = []): mixed
+    {
+        return (new \ReflectionMethod($obj, $method))->invoke($obj, ...$args);
     }
 
     public function test_positive_control_an_armed_tick_drains_one_and_rearms(): void
@@ -308,5 +322,53 @@ final class AniListDrainGateTest extends TestCase
         $this->fire($tick);
 
         $this->assertNull($this->getProp($plugin, 'api'), 'ensureApi() must not run behind the master enable');
+    }
+
+    public function test_configure_auto_match_off_mid_backlog_ends_the_chain_at_the_next_tick(): void
+    {
+        $plugin = $this->makeDrainSpyPlugin();
+
+        $this->enqueue($plugin, 'm1');
+        $this->enqueue($plugin, 'm2');
+        $tick = $plugin->drainArms[0];
+
+        // Master enable stays ON: only auto_match moves. The old code checked
+        // it at enqueue only, so a backlog armed while it was true kept
+        // dialing after the flip (phlix-anilist-010).
+        $plugin->configure([
+            'enabled' => true,
+            'access_token' => 'test-token',
+            'username' => 'testuser',
+            'sync_enabled' => true,
+            'auto_match' => false,
+        ]);
+        // configure() drops the client; seat a counting one so a dial would show.
+        $api = $this->countingApi();
+        $this->setProp($plugin, 'api', $api);
+
+        $this->fire($tick);
+
+        $this->assertSame(0, $api->lookups, 'an auto_match-off plugin must not enrich from its backlog');
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'the chain ends: backlog dropped');
+        $this->assertFalse($this->getProp($plugin, 'drainArmed'));
+        $this->assertCount(1, $plugin->drainArms, 'an auto_match-off tick must not re-arm');
+    }
+
+    public function test_progress_admission_refuses_episode_numbers_below_one(): void
+    {
+        $plugin = $this->makeDrainSpyPlugin();
+
+        foreach ([0, -3] as $bogus) {
+            $this->invokePrivate($plugin, 'enqueueProgressSync', [555, $bogus]);
+        }
+
+        $this->assertSame([], $this->getProp($plugin, 'progressQueue'), 'a below-1 write must never reach the backlog');
+        $this->assertCount(0, $plugin->drainArms, 'a refused write must not arm the progress chain');
+
+        // Positive control: episode 1 is the admission floor, not a refusal.
+        $this->invokePrivate($plugin, 'enqueueProgressSync', [555, 1]);
+
+        $this->assertSame([555 => 1], $this->getProp($plugin, 'progressQueue'));
+        $this->assertCount(1, $plugin->drainArms, 'the admitted write arms the progress drain');
     }
 }

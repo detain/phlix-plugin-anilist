@@ -649,11 +649,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * item is therefore logged and dropped from the queue (drainOne() pops
      * before work), and the walk always continues (M-ANILIST-06).
      *
-     * The full {@see isConfigured()} gate is re-checked at every tick (the
-     * runScheduledSync() posture): a configure() that turns the master
-     * enable off, or clears the token/username, while a tick is outstanding
+     * The full {@see isConfigured()} gate AND the auto_match toggle are
+     * re-checked at every tick (the runScheduledSync() posture): a
+     * configure() that turns the master enable off, clears the
+     * token/username, or flips auto_match off while a tick is outstanding
      * ends the chain here — the backlog is dropped (event paths refuse new
-     * items while unconfigured anyway) and nothing re-arms or dials.
+     * items while unconfigured or auto_match-off anyway) and nothing
+     * re-arms or dials (phlix-anilist-010).
      *
      * @return void
      */
@@ -661,7 +663,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     {
         $this->drainArmed = false;
 
-        if ($this->isConfigured() === false) {
+        if ($this->isConfigured() === false || $this->settings->autoMatch === false) {
             $this->enrichQueue = [];
             $this->resetLookupMemo();
 
@@ -712,9 +714,25 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * monotonic guard in {@see syncProgressToAniList()} would (correctly)
      * refuse anyway — the coalesce keeps the backlog honest about how many
      * DISTINCT series are pending.
+     *
+     * Admission law (phlix-anilist-055): a progress write must name at least
+     * episode 1. A 0 or negative episode_number on a completed stop is corrupt
+     * metadata, and SaveMediaListEntry persists whatever it is sent — the old
+     * unclamped path let such values clobber real remote progress. The queue
+     * refuses them loudly (the -051 law: progress losses must be visible) and
+     * {@see AniListApi::saveEpisodeProgress()} floors the wire as a belt.
      */
     private function enqueueProgressSync(int $anilistId, int $episodeNumber): void
     {
+        if ($episodeNumber < 1) {
+            $this->logger->warning('AniList: progress write refused — episode number below 1', [
+                'anilist_id' => $anilistId,
+                'episode' => $episodeNumber,
+            ]);
+
+            return;
+        }
+
         if (array_key_exists($anilistId, $this->progressQueue)) {
             $this->progressQueue[$anilistId] = max(
                 $this->progressQueue[$anilistId],
@@ -812,7 +830,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Drain and dial the oldest queued series.
      *
-     * syncProgressToAniList() owns its own error reporting (probe fallback,
+     * syncProgressToAniList() owns its own error reporting (probe refusal,
      * monotonic skip, mutation failure), so the tick-level catch stays the
      * chain's last defense rather than duplicating the log.
      */
@@ -1547,8 +1565,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * blindly, so an older episode reaching this path (re-watched episode,
      * out-of-order stop event, replay) would walk the user's saved progress
      * BACKWARDS. The viewer's current progress is probed first and the write is
-     * skipped unless it is strictly newer. A failed probe must never block the
-     * write: on uncertainty the previous always-write behavior stands.
+     * skipped unless it is strictly newer. A failed probe aborts the write
+     * (phlix-anilist-055): the remote state is unknown and the mutation
+     * overwrites blindly, so on uncertainty NOTHING is written — the old
+     * fail-open arm ("write without the check") let every stop dial blind on
+     * hosts where the probe always fails, which is the exact hazard the guard
+     * exists to close.
      *
      * Off the event path (phlix-anilist-006): this ladder runs ONLY from the
      * progress drain timer ({@see onProgressDrainTick()}) or a direct test
@@ -1578,11 +1600,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         try {
             $savedProgress = $this->api->getMediaListProgress($anilistId);
         } catch (AniListApiException $e) {
-            $savedProgress = null;
-            $this->logger->debug('AniList: progress probe failed; writing without the monotonic check', [
+            // Never write blind (phlix-anilist-055): with no answer from the
+            // probe the remote progress is unknown, and SaveMediaListEntry
+            // overwrites it blindly — skip the write (the item is already
+            // popped; the next stop of the same series re-enqueues with the
+            // newest episode, so a transient probe fault self-heals).
+            $this->logger->warning('AniList: progress probe failed; skipping write (remote state unknown)', [
                 'anilist_id' => $anilistId,
+                'episode' => $episodeNumber,
                 'error' => $e->getMessage(),
             ]);
+
+            return;
         }
 
         if ($savedProgress !== null && $episodeNumber <= $savedProgress) {

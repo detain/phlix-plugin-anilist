@@ -840,8 +840,15 @@ class AniListApi
     /**
      * Save (upsert) an anime episode progress entry.
      *
+     * The progress floor is enforced HERE, on the wire (phlix-anilist-055):
+     * SaveMediaListEntry overwrites `progress` with whatever it receives, and
+     * 0 or negative values clobber the viewer's real progress. Values below
+     * 1 clamp to 1 (the {@see self::getUserAnimeList()} page-clamp idiom), so
+     * no caller — internal ladder or retained public consumer — can post a
+     * progress the remote should never persist.
+     *
      * @param int $mediaId AniList media ID
-     * @param int $episode Episode number watched
+     * @param int $episode Episode number watched (values below 1 clamp to 1)
      * @param int|null $score Optional score (0-100)
      * @param string|null $status Optional status override
      *
@@ -865,7 +872,7 @@ class AniListApi
 
         $variables = [
             'mediaId' => $mediaId,
-            'episode' => $episode,
+            'episode' => max(1, $episode),
         ];
 
         if ($score !== null) {

@@ -238,19 +238,21 @@ final class AniListSyncProgressTest extends TestCase
         $this->assertSame(2, $http->postCount, 'newer progress must probe, then save');
     }
 
-    public function testUnreadableProgressDoesNotBlockTheWrite(): void
+    public function testUnreadableProgressSkipsTheWrite(): void
     {
-        // Fail-soft: a failed probe (transport/API error) must fall through to
-        // the save, preserving the old always-write behavior on uncertainty.
+        // phlix-anilist-055: the old fail-open fell through to a blind save —
+        // a host whose AniList reads are broken could clobber newer remote
+        // progress with any stop. A failed probe now skips, so the save
+        // response stays UNQUEUED: if the guard regresses to fail-open, the
+        // extra request throws in the recorder (teeth).
         $http = new SyncProgressTransportRecorder([
             new AniListApiException('AniList API returned HTTP 500: boom'),
-            ['data' => ['SaveMediaListEntry' => ['id' => 1, 'progress' => 3]]],
         ]);
         $plugin = $this->makePluginWithApi($http);
 
         $this->invokePrivate($plugin, 'syncProgressToAniList', [555, 3]);
 
-        $this->assertSame(2, $http->postCount);
+        $this->assertSame(1, $http->postCount, 'a failed probe must not be followed by a blind write');
     }
 
     public function testEntryLookupsAreMemoizedWithinTheDrainCycle(): void
