@@ -443,6 +443,43 @@ final class AniListSyncElectionPacingTest extends TestCase
         $this->assertCount(1, $this->warningsMatching($logger->records, 'fail-CLOSED'));
     }
 
+    public function test_planted_group_world_election_dir_is_refused_before_the_lockfile(): void
+    {
+        $dir = $this->newScratchDir();
+        $this->assertTrue(mkdir($dir, 0700, true));
+        // Plant a group/world-writable election DIRECTORY: the 0700 private
+        // dir law must refuse the base itself, before any lockfile is
+        // opened. chmod post-mkdir defeats the process umask so the plant
+        // is real in every venue (mkdir(0777) under a 077 umask would
+        // silently land 0700 and not convict anything).
+        $this->assertTrue(chmod($dir, 0777));
+
+        $api = $this->api(0);
+        $logger = $this->recorder();
+        $plugin = $this->plugin($api, $logger, $dir);
+
+        (new \ReflectionMethod($plugin, 'runScheduledSync'))->invoke($plugin);
+
+        // DIR-specific needle: the file branch says 'lockfile refused' and
+        // the fail-open notice says 'Check the lock directory ...' without
+        // 'refused', so only the directory refusal can match here — the
+        // two hardening branches keep distinguishable identities.
+        $refused = $this->warningsMatching($logger->records, 'lock directory refused');
+        $this->assertCount(1, $refused, 'the directory tamper is reported, once');
+        $this->assertStringContainsString($dir, $refused[0], 'the warning names the refused directory');
+        $this->assertCount(0, $this->warningsMatching($logger->records, 'lockfile refused'), 'the dir branch must not speak as the file branch');
+        $this->assertSame(5, $api->listCalls, 'default fail-open still syncs — visibly, after the refusal');
+
+        // Same plant under the operator's fail-closed flag: the tick burns,
+        // the planted directory never wins by silencing the sync quietly.
+        putenv(self::FAIL_CLOSED_ENV . '=1');
+        $plugin2 = $this->plugin($api, $logger, $dir);
+        $ticksBefore = $api->listCalls;
+        (new \ReflectionMethod($plugin2, 'runScheduledSync'))->invoke($plugin2);
+        $this->assertSame($ticksBefore, $api->listCalls, 'fail-closed refuses to sync through the planted directory too');
+        $this->assertCount(1, $this->warningsMatching($logger->records, 'fail-CLOSED'));
+    }
+
     public function test_disable_sweeps_lock_residue(): void
     {
         $dir = $this->newScratchDir();

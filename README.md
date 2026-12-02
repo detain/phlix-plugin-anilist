@@ -103,7 +103,13 @@ at `$(temp)/phlix-anilist-<uid>/phlix-anilist-sync-<sha256(username)>.lock`
   account mid-tick, and `onDisable()` sweeps residue: a running install
   leaves nothing behind in the temp dir between ticks (residue edge: a
   username reconfigured between acquire and release makes the release
-  unlink the new name, and the old lockfile lingers until that sweep).
+  unlink the new name — and because `onDisable()` recomputes the lock
+  path from the CURRENT settings, the sweep only names that new one;
+  the old lockfile lingers and is **not** covered by it. Nothing ever
+  names it again unless the account is reconfigured back, so the
+  operator may remove it by hand; it is harmless once no election uses
+  it, and a `PrivateTmp=true` host discards the whole namespace at
+  stop).
   A host running with systemd `PrivateTmp=true` keeps the whole
   directory in the unit's private namespace, which the kernel discards at
   stop; on a shared `/tmp` host an emptied `phlix-anilist-<uid>` directory
