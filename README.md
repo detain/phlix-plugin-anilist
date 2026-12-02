@@ -1,6 +1,8 @@
 # phlix-plugin-anilist
 
-[![tests](https://github.com/detain/phlix-plugin-anilist/actions/workflows/test.yml/badge.svg)](https://github.com/detain/phlix-plugin-anilist/actions/workflows/test.yml)
+[![tests](https://github.com/detain/phlix-plugin-anilist/actions/workflows/test.yml/badge.svg)][tests-ci]
+
+[tests-ci]: https://github.com/detain/phlix-plugin-anilist/actions/workflows/test.yml
 
 > AniList metadata provider for [Phlix](https://github.com/detain/phlix-server) —
 > anime metadata and watchlist sync, over the AniList GraphQL API.
@@ -18,13 +20,14 @@ library with anime metadata:
   through the host repository's metadata lookup (`mal_id`), and the synced
   AniList fields are written authoritatively for their own namespace. Host
   requirement (this leg only): the lookup ships in `phlix-server` commit
-  `bfd4af98`, and no server release tag through v1.2.3 carries it. Release
-  hosts without the hook skip the write-back entirely: the plugin logs a
-  single warning per worker when the skip first fires (once per host, not
-  once per entry) and stays in that mode until the host ships `bfd4af98`.
+  `bfd4af98`, and no server release tag through v1.2.3 carries it. A host
+  release that lacks the hook simply skips the write-back entirely: the plugin
+  logs a single warning per worker when the skip first fires (once per host,
+  not once per entry) and stays in that mode until the host ships `bfd4af98`.
   Enrichment and progress sync are unaffected.
 - **Episode progress** — tracks which episodes you've completed for each series.
-- **Average score & favourites** — surfaces AniList average scores and the community favourites count (how many AniList users favourited a title).
+- **Average score & favourites** — surfaces AniList average scores and the
+  community favourites count (how many AniList users favourited a title).
 
 It subscribes to `phlix.library.item.added` (throttled background enrichment)
 and `phlix.playback.stopped` (episode progress sync). Every AniList feature —
@@ -36,8 +39,9 @@ run. The refusal is per-checkpoint, not instantaneous: the gate is re-read at
 every sync tick, at every enrichment drain tick, and at every page boundary of
 an in-flight watchlist walk — a disable or reconfigure that lands mid-walk
 stops the walk before its next page fetch and logs the partial abort, and the
-entries the walk already wrote stay written. The event-driven features
-(enrichment and progress write-back) and the host-armed list sync behave the
+entries the walk already wrote stay written. The event-driven paths (added-item
+enrichment, stopped-playback write-back, and the host-armed list sync) consult
+the same gate at their own entry and drain boundaries, and refuse in flight the
 same way.
 
 ## Install
@@ -80,14 +84,62 @@ than stacking a twin. Token rotation likewise lands on that configure():
 the cached API client is dropped and rebuilt on the new bearer token at the
 next call.
 
-| Setting | Type | Required | Secret | Tier | Default | Description |
-|---|---|---|---|---|---|---|
-| `enabled` | boolean | No | No | `standard` | `false` | Master on/off for AniList sync/matching. |
-| `access_token` | string | No | Yes | `standard` | `null` | Personal AniList API access token, pasted in by hand. Create one at [anilist.co/settings/developer](https://anilist.co/settings/developer). Phlix does **not** run an AniList OAuth flow. |
-| `username` | string | No | No | `standard` | `""` | Your AniList username. Every AniList feature requires it together with the access token: nothing runs (enrichment included) until both are set. The lists it pulls during sync are addressed by it. |
-| `sync_enabled` | boolean | No | No | `advanced` | `true` | Sync your watched status and episode progress with your AniList list. |
-| `sync_interval_minutes` | integer | No | No | `advanced` | `60` | How often to sync with AniList — **per worker process**. The host runs a pool of resident workers (~14) and each arms its own sync timer; each tick elects a single syncer per host via a non-blocking `flock()` on a per-username lockfile inside a private, owner-only (`0700`) `phlix-anilist-<uid>` directory under the system temp dir (workers that lose the election skip the tick), and the winner paces its watchlist page-walk at 0.7 s per page. If the election path is unusable the tick **fails open** — every worker syncs and the multiplication is warned once per enable cycle; set `PHLIX_ANILIST_ELECTION_FAIL_CLOSED=1` in the server's environment to skip those ticks instead. See **Election lock** below. |
-| `auto_match` | boolean | No | No | `advanced` | `true` | Auto-match anime to AniList entries using the item's MyAnimeList id (mal_id). |
+| Setting | Type | Required | Secret | Tier | Default |
+|---|---|---|---|---|---|
+| `enabled` | boolean | No | No | `standard` | `false` |
+| `access_token` | string | No | Yes | `standard` | `null` |
+| `username` | string | No | No | `standard` | `""` |
+| `sync_enabled` | boolean | No | No | `advanced` | `true` |
+| `sync_interval_minutes` | integer | No | No | `advanced` | `60` |
+| `auto_match` | boolean | No | No | `advanced` | `true` |
+
+**Required** and **Tier** describe the admin dialog, not the runtime:
+*Required* marks a field the host treats as mandatory (the dialog stars it
+and never hides it; every setting here is `No`, so each is labelled
+optional). *Tier* is the disclosure grouping: `standard` fields are always
+visible in the dialog, `advanced` ones sit under the advanced disclosure.
+`access_token` and `username` are still hard runtime prerequisites even
+though the dialog marks them optional: with either one missing, no AniList
+feature runs at all (see Overview).
+
+What each setting does — these descriptions mirror the `plugin.json`
+descriptions, which are the text the admin dialog renders:
+
+- **`enabled`** — master switch for every AniList feature: watchlist sync
+  and metadata matching. Optional; default off. Takes effect the next time
+  the plugin is configured: the current host persists a save without
+  rewiring the running process, so disable+enable the plugin (or restart
+  the server) after changing this. Enabling before a token and username
+  exist arms nothing until they arrive through a later configure.
+- **`access_token`** — personal AniList API access token, pasted in by hand.
+  Create one at [anilist.co/settings/developer](https://anilist.co/settings/developer).
+  Phlix does **not** run an AniList OAuth flow. Optional; default unset
+  (no AniList feature runs without it). Stored in plaintext at rest — see
+  the note below.
+- **`username`** — your AniList account name. Sync pulls the lists of
+  exactly this account, and every AniList feature needs it together with
+  the access token: with either unset, nothing runs (enrichment included).
+  Optional; default empty.
+- **`sync_enabled`** — sync your watched status and episode progress with
+  your AniList list. Optional; default on. Host requirement (local status
+  write-back only): mapping AniList entries back to library items needs a
+  `phlix-server` build carrying the metadata reverse-lookup hook (commit
+  `bfd4af98`; no release tag through v1.2.3 includes it). On hosts without
+  it the write-back is skipped with one warning logged per worker (not per
+  entry), while episode progress, enrichment and matching keep working.
+- **`sync_interval_minutes`** — how often to sync with AniList. Optional;
+  default 60. Applies per worker process: each worker arms its own timer,
+  but a per-tick `flock()` election lets only one worker per host actually
+  sync per tick (losers skip). If the election path is unusable the tick
+  fails open — every worker syncs — unless
+  `PHLIX_ANILIST_ELECTION_FAIL_CLOSED=1` is set in the server's
+  environment. An edit re-arms the live timer the next time the plugin is
+  configured — the current host persists a save without rewiring, so
+  disable+enable the plugin (or restart) for a changed interval to take
+  effect. See **Election lock** below for the full operator rules.
+- **`auto_match`** — auto-match anime to AniList entries using the item's
+  MyAnimeList id (`mal_id`). Optional; default on. See **Where `mal_id`
+  comes from** below for who populates that key.
 
 > **`access_token` is stored in plaintext at rest.** The token you paste above
 > is persisted verbatim, unencrypted, in the host's plugin-settings storage
@@ -99,6 +151,22 @@ next call.
 > Encrypting it at rest — precedent: the sibling trakt plugin's
 > `SodiumTokenCipher`, keyed by its `token_encryption_key` setting — is an
 > open owner decision for this plugin.
+
+### Where `mal_id` comes from
+
+Auto-match and the watchlist write-back resolve local items through the same
+key: `mal_id`, the item's MyAnimeList id stored at the top level of its
+`metadata_json`. The plugin never guesses it from titles. It arrives from
+whoever seeds external ids into the library — importers and metadata
+providers that carry MyAnimeList ids, including the sibling MyAnimeList
+plugin, which stores `mal_id` for every item it enriches — and AniList
+enrichment itself re-stamps the key from AniList's `idMal` cross-reference
+once a match succeeds. A fresh library where nothing has ever supplied
+`mal_id` maps nothing: auto-match logs a per-item debug miss and moves on,
+and a list entry whose id finds no local row is skipped. If your library
+carries no MyAnimeList ids, seed them first (for example by enriching with
+the MyAnimeList plugin) or expect AniList matching and write-back to cover
+only the items that already have the key.
 
 ### Election lock
 
@@ -216,6 +284,19 @@ The entry class is `Phlix\Plugins\Metadata\AniList\AniListPlugin` (implements
 `Phlix\Shared\Plugin\LifecycleInterface` and
 `Phlix\Shared\Plugin\ConfigurableInterface`). It runs inside a Phlix server host,
 which provides the playback/library services at runtime.
+
+## Attribution & AniList terms
+
+AniList is a trademark of its owners. This plugin is an independent consumer
+of the public AniList GraphQL API — not an official client, and not
+affiliated with or endorsed by AniList. Titles, descriptions, cover images,
+scores, and list statuses stored by enrichment are user-curated data
+provided by AniList, and their display and caching are governed by AniList's
+own terms of service and API usage rules. Those terms are not vendored here
+and can change at any time: review the current ones on the AniList site
+before deploying, and honour whatever attribution AniList requires for
+data you show. Checking the live terms is an operator task, not something
+this plugin can attest to.
 
 ## License
 

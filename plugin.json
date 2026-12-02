@@ -15,7 +15,7 @@
             "required": false,
             "tier": "standard",
             "label": "Enable AniList",
-            "description": "Master on/off for AniList sync/matching. Optional; default off. Takes effect the next time the plugin is configured: the current host persists a save without rewiring the running process, so disable+enable the plugin (or restart the server) after changing this. Enabling before a token and username exist arms nothing until they arrive through a later configure."
+            "description": "Master switch for every AniList feature: watchlist sync and metadata matching. Optional; default off. Takes effect the next time the plugin is configured: the current host persists a save without rewiring the running process, so disable+enable the plugin (or restart the server) after changing this. Enabling before a token and username exist arms nothing until they arrive through a later configure."
         },
         "access_token": {
             "type": "string",
@@ -24,7 +24,7 @@
             "required": false,
             "tier": "standard",
             "label": "Access token",
-            "description": "Paste a personal AniList API access token here — Phlix does not run an AniList OAuth flow.",
+            "description": "Paste a personal AniList API access token here — Phlix does not run an AniList OAuth flow. Optional; default unset (no AniList feature runs until it is provided). Stored in plaintext at rest; see the plugin README.",
             "link": "https://anilist.co/settings/developer",
             "link_text": "AniList developer settings"
         },
@@ -34,7 +34,7 @@
             "required": false,
             "tier": "standard",
             "label": "AniList username",
-            "description": "Your AniList username. Every AniList feature requires this username AND the access token together: nothing runs (enrichment included) until both are set. It addresses the watch/read lists pulled during sync."
+            "description": "Your AniList account name. Sync pulls the lists of exactly this account, and every AniList feature needs it together with the access token: with either unset, nothing runs (enrichment included). Optional; default empty."
         },
         "sync_enabled": {
             "type": "boolean",
@@ -50,7 +50,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Sync interval (minutes)",
-            "description": "How often to sync with AniList. Optional; default 60. Applies per worker process: each worker arms its own timer, but a per-tick lock election lets only one worker per host actually sync. An edit re-arms the live timer the next time the plugin is configured — the current host persists a save without rewiring, so disable+enable the plugin (or restart) for a changed interval to take effect."
+            "description": "How often to sync with AniList. Optional; default 60. Applies per worker process: each worker arms its own timer, but a per-tick flock() election lets only one worker per host actually sync per tick (losers skip). If the election path is unusable the tick fails open — every worker syncs — unless PHLIX_ANILIST_ELECTION_FAIL_CLOSED=1 is set in the server's environment. An edit re-arms the live timer the next time the plugin is configured — the current host persists a save without rewiring, so disable+enable the plugin (or restart) for a changed interval to take effect. See the plugin README's Election lock section for the full operator rules."
         },
         "auto_match": {
             "type": "boolean",
@@ -58,7 +58,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Auto-match",
-            "description": "Automatically match anime to AniList entries using the item's MyAnimeList id (mal_id). Optional; default on."
+            "description": "Auto-match anime to AniList entries using the item's MyAnimeList id (mal_id). Optional; default on. The key must already be on the item — see the plugin README's 'Where mal_id comes from' section."
         }
     }
 }
