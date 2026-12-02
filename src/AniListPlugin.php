@@ -210,13 +210,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * would otherwise 401 forever with only a restart as the cure. The
      * next call rebuilds it through {@see ensureApi()} on the new token.
      *
+     * The plugin logger rides into the parse boundary, so a dirty-paste
+     * token or username refused there warns once per change/boot instead of
+     * failing silently while the host UI still shows the pasted value
+     * (phlix-anilist-024). The host calls configure() exactly once per
+     * change, which is the once-per-change bound — no process latch.
+     *
      * @param array<string, mixed> $settings Key-value settings from plugins.settings_json
      *
      * @return void
      */
     public function configure(array $settings): void
     {
-        $this->settings = AniListSettings::fromArray($settings);
+        $this->settings = AniListSettings::fromArray($settings, $this->logger);
         $this->enabled = ($settings['enabled'] ?? false) === true;
         $this->api = null;
     }

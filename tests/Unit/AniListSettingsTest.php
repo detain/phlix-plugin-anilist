@@ -11,8 +11,10 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugins\Metadata\AniList;
 
+use Phlix\Plugins\Metadata\AniList\AniListPlugin;
 use Phlix\Plugins\Metadata\AniList\AniListSettings;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\AbstractLogger;
 
 final class AniListSettingsTest extends TestCase
 {
@@ -229,5 +231,168 @@ final class AniListSettingsTest extends TestCase
         $settings = AniListSettings::fromArray(['access_token' => "token-123\n"]);
 
         $this->assertSame('token-123', $settings->accessToken());
+    }
+
+    /**
+     * A content-free PSR-3 recorder for the boundary warnings. Declared
+     * inline (anonymous class) so this test file stays load-order
+     * independent of the sibling suites' own loggers.
+     *
+     * @return AbstractLogger&object{records: list<array{level: string, message: string, context: array<mixed>}>}
+     */
+    private function newRecordingLogger(): AbstractLogger
+    {
+        return new class extends AbstractLogger {
+            /** @var list<array{level: string, message: string, context: array<mixed>}> */
+            public array $records = [];
+
+            /**
+             * @param mixed $level
+             * @param string|\Stringable $message
+             * @param array<mixed> $context
+             */
+            public function log($level, $message, array $context = []): void
+            {
+                $this->records[] = [
+                    'level' => (string) $level,
+                    'message' => (string) $message,
+                    'context' => $context,
+                ];
+            }
+        };
+    }
+
+    public function testDirtyTokenRefusalWarnsOnceAtTheBoundary(): void
+    {
+        // phlix-anilist-024: a dirty paste that survives the trim fails
+        // closed to "no token" — the admin UI still shows the pasted value,
+        // so the refusal must be loud in the log exactly once per change.
+        $logger = $this->newRecordingLogger();
+
+        $settings = AniListSettings::fromArray(['access_token' => "ab\ncd"], $logger);
+
+        $this->assertNull($settings->accessToken());
+        $this->assertCount(1, $logger->records);
+        $this->assertSame('warning', $logger->records[0]['level']);
+        $this->assertStringContainsString('access_token', $logger->records[0]['message']);
+    }
+
+    public function testDirtyTokenWarningNeverEchoesTheRawValue(): void
+    {
+        // The refused value is a bearer secret and a log-injection
+        // primitive: only its byte length may surface in the log.
+        $logger = $this->newRecordingLogger();
+        $secret = "sEcReTtOkEn\x1b[31m\n";
+
+        AniListSettings::fromArray(['access_token' => $secret], $logger);
+
+        $this->assertCount(1, $logger->records);
+        $rendered = json_encode($logger->records[0], JSON_THROW_ON_ERROR);
+        $this->assertStringNotContainsString('sEcReTtOkEn', $rendered);
+        $this->assertStringNotContainsString("\x1b", $rendered);
+        $this->assertSame(['bytes' => strlen(trim($secret))], $logger->records[0]['context']);
+    }
+
+    public function testCleanTokenAndBlankTokenLogNothing(): void
+    {
+        $logger = $this->newRecordingLogger();
+
+        AniListSettings::fromArray(['access_token' => "tok-clean\n"], $logger);
+        AniListSettings::fromArray(['access_token' => ''], $logger);
+        AniListSettings::fromArray(['access_token' => '   '], $logger);
+        AniListSettings::fromArray(['access_token' => null], $logger);
+        AniListSettings::fromArray([], $logger);
+
+        // Accepted values and the documented "no token" shapes (absent,
+        // null, blank) are silent: only a refused seemingly-present value
+        // warns.
+        $this->assertSame([], $logger->records);
+    }
+
+    public function testNonStringTokenWarnsAndReportsItsType(): void
+    {
+        $logger = $this->newRecordingLogger();
+
+        $settings = AniListSettings::fromArray(['access_token' => 12345], $logger);
+
+        $this->assertNull($settings->accessToken());
+        $this->assertCount(1, $logger->records);
+        $this->assertSame('warning', $logger->records[0]['level']);
+        $this->assertStringContainsString('expected a string', $logger->records[0]['message']);
+        $this->assertSame(['type' => 'int'], $logger->records[0]['context']);
+    }
+
+    public function testDirtyUsernameRefusalWarnsOnceAtTheBoundary(): void
+    {
+        $logger = $this->newRecordingLogger();
+
+        $settings = AniListSettings::fromArray(['username' => "me\nyou"], $logger);
+
+        $this->assertSame('', $settings->username);
+        $this->assertCount(1, $logger->records);
+        $this->assertSame('warning', $logger->records[0]['level']);
+        $this->assertStringContainsString('username', $logger->records[0]['message']);
+        $this->assertStringNotContainsString('you', json_encode($logger->records[0], JSON_THROW_ON_ERROR));
+    }
+
+    public function testNonStringUsernameWarnsAndReportsItsType(): void
+    {
+        $logger = $this->newRecordingLogger();
+
+        $settings = AniListSettings::fromArray(['username' => ['array-handle']], $logger);
+
+        $this->assertSame('', $settings->username);
+        $this->assertCount(1, $logger->records);
+        $this->assertStringContainsString('expected a string', $logger->records[0]['message']);
+        $this->assertSame(['type' => 'array'], $logger->records[0]['context']);
+    }
+
+    public function testCleanAndBlankUsernamesLogNothing(): void
+    {
+        $logger = $this->newRecordingLogger();
+
+        AniListSettings::fromArray(['username' => "handle-9\n"], $logger);
+        AniListSettings::fromArray(['username' => ''], $logger);
+        AniListSettings::fromArray(['username' => null], $logger);
+        AniListSettings::fromArray([], $logger);
+
+        $this->assertSame([], $logger->records);
+    }
+
+    public function testWarningsArePerParseCallNotProcessWide(): void
+    {
+        // Once PER CHANGE, not once per process: two settings changes
+        // through the same (resident) logger warn twice, so a later save
+        // can never be silenced by an earlier refusal.
+        $logger = $this->newRecordingLogger();
+
+        AniListSettings::fromArray(['access_token' => "ab\ncd"], $logger);
+        AniListSettings::fromArray(['access_token' => "ab\ncd"], $logger);
+
+        $this->assertCount(2, $logger->records);
+    }
+
+    public function testDirtyValuesWithoutALoggerStillFailClosedSilently(): void
+    {
+        // Back-compat: the logger is optional; callers that pass none
+        // (per-request re-parses) keep the exact pre-024 parse behavior.
+        $settings = AniListSettings::fromArray(['access_token' => "ab\ncd", 'username' => "me\nyou"]);
+
+        $this->assertNull($settings->accessToken());
+        $this->assertSame('', $settings->username);
+    }
+
+    public function testPluginConfigureRoutesParseWarningsThroughItsLogger(): void
+    {
+        // The wiring itself: configure() hands its logger to fromArray, so
+        // an admin save with a dirty token produces the boundary warning.
+        $logger = $this->newRecordingLogger();
+        $plugin = new AniListPlugin(null, $logger);
+
+        $plugin->configure(['access_token' => "ab\ncd"]);
+
+        $this->assertCount(1, $logger->records);
+        $this->assertSame('warning', $logger->records[0]['level']);
+        $this->assertStringContainsString('access_token', $logger->records[0]['message']);
     }
 }

@@ -73,6 +73,47 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 > `SodiumTokenCipher`, keyed by its `token_encryption_key` setting — is an
 > open owner decision for this plugin.
 
+## Troubleshooting
+
+**A pasted token or username is refused ("dirty paste").**
+A trailing newline from a normal paste is trimmed and accepted. Anything
+still dirty after the trim — an interior space, a tab, a control or ANSI
+escape sequence carried along with the value — is refused at the settings
+boundary: nothing is stored, the plugin reports `has_token: false` (or an
+empty username), and sync stays off until a clean value is saved. Since the
+admin UI keeps showing what you pasted, the refusal is announced once per
+save with a warning log line naming the refused field
+(`AniList: stored access_token refused at the settings boundary …`); the
+warning never echoes the value itself. Self-check: re-paste the token from
+the developer page (not from a terminal or chat app that can inject
+characters), save, and confirm the warning is gone.
+
+**Sync stopped working about a year after setup (expired token).**
+Phlix does not run AniList's OAuth flow and cannot renew anything: the
+personal access token you pasted is a static credential that AniList
+expires roughly one year after issue. When it dies, every AniList call
+starts failing and the plugin logs warnings such as
+`AniList: periodic sync failed` or `AniList: failed to sync status list`
+each tick, while the settings screen still shows the old (dead) token as
+configured. Cure: create a fresh token at
+[anilist.co/settings/developer](https://anilist.co/settings/developer),
+paste it into `access_token`, and save — the plugin re-reads settings on
+the next configure and rebuilds its client immediately.
+
+**Rate limits (HTTP 429) and give-up behavior.**
+AniList allows roughly 90 requests per minute per client, and any other
+service using the same AniList account shares that budget. The plugin
+paces itself: enrichment requests are throttled to at most one per second,
+the periodic syncer walks list pages at 0.7 s per page, and only one
+worker per host is elected (via `flock()`) to run each sync tick. A 429
+response is retried up to three times — honoring AniList's `Retry-After`
+(clamped to 1–60 s) when present, otherwise backing off exponentially
+(2 s, 4 s, 8 s). After the third retry the request gives up **loudly**:
+the caller logs a warning for that operation and the next scheduled tick
+retries normally; no sync is marked successful on a given-up request. If
+429s persist, raise `sync_interval_minutes` and check what else is dialing
+AniList with the same token.
+
 ## Development
 
 ```bash

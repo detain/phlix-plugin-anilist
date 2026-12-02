@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Plugins\Metadata\AniList;
 
+use Psr\Log\LoggerInterface;
+
 /**
  * Per-user settings for the AniList metadata provider plugin.
  *
@@ -56,6 +58,33 @@ final class AniListSettings
      * {@see self::TOKEN_PATTERN}: `$` admits a trailing "\n".
      */
     private const USERNAME_PATTERN = '/^[\x21-\x7E]{1,64}\z/';
+
+    /**
+     * Loud-diagnostic lines emitted (warning level) when the parse boundary
+     * refuses a seemingly-present value (phlix-anilist-024).
+     *
+     * The fail-closed arms below silently project "unconfigured" to the host
+     * UI, which still shows whatever the admin pasted — without a log line the
+     * refusal is invisible. These warnings close that gap. They are
+     * content-free by law: the refused raw value is a bearer secret and a log
+     * injection primitive, so no message or context here ever carries it —
+     * only its type or its byte length.
+     */
+    private const TOKEN_DIRTY_WARNING = 'AniList: stored access_token refused at the settings boundary '
+        . '(dirty paste - printable ASCII, no whitespace or control characters required); '
+        . 'nothing is stored and the plugin reports unconfigured until a clean token is saved';
+
+    private const TOKEN_TYPE_WARNING = 'AniList: stored access_token refused at the settings boundary '
+        . '(expected a string); nothing is stored and the plugin reports unconfigured '
+        . 'until a clean token is saved';
+
+    private const USERNAME_DIRTY_WARNING = 'AniList: stored username refused at the settings boundary '
+        . '(dirty paste - 1-64 printable ASCII, no whitespace or control characters required); '
+        . 'nothing is stored and AniList sync stays off until a clean handle is saved';
+
+    private const USERNAME_TYPE_WARNING = 'AniList: stored username refused at the settings boundary '
+        . '(expected a string); nothing is stored and AniList sync stays off '
+        . 'until a clean handle is saved';
 
     /**
      * Fastest sync interval the plugin admits, in minutes (phlix-anilist-003).
@@ -156,15 +185,28 @@ final class AniListSettings
      * every forked worker, and its output is what the sync timer is armed
      * from — so the interval bounds are enforced here, in the boot-safe path.
      *
-     * @param array<string, mixed> $data Key-value array from settings_json
+     * @param array<string, mixed>  $data   Key-value array from settings_json
+     * @param LoggerInterface|null  $logger Optional listener for parse-boundary
+     *                                      refusals (phlix-anilist-024). The
+     *                                      host wires it from
+     *                                      {@see AniListPlugin::configure()},
+     *                                      which runs exactly once per change
+     *                                      or boot — so every warning is
+     *                                      once-per-change by construction, no
+     *                                      process latch. Omitting it keeps the
+     *                                      silent-parse behavior for callers
+     *                                      that build settings off a hot path
+     *                                      (e.g. AniListApi's per-request
+     *                                      username re-parse, which already
+     *                                      throws loudly downstream).
      *
      * @return self
      */
-    public static function fromArray(array $data): self
+    public static function fromArray(array $data, ?LoggerInterface $logger = null): self
     {
         return new self(
-            accessToken: self::parseToken($data['access_token'] ?? null),
-            username: self::parseUsername($data['username'] ?? null),
+            accessToken: self::parseToken($data['access_token'] ?? null, $logger),
+            username: self::parseUsername($data['username'] ?? null, $logger),
             syncEnabled: is_bool($data['sync_enabled'] ?? null) === true ? $data['sync_enabled'] : true,
             syncIntervalMinutes: self::parseSyncIntervalMinutes($data['sync_interval_minutes'] ?? null),
             autoMatch: is_bool($data['auto_match'] ?? null) === true ? $data['auto_match'] : true,
@@ -240,15 +282,24 @@ final class AniListSettings
      * inside every forked worker, and a throw there crash-loops the host
      * boot. Fail-closed means the plugin reports itself unconfigured
      * (`has_token` false in the SPA projection) and dials nothing until
-     * the admin pastes a clean token — never replay.
+     * the admin pastes a clean token — never replay. Because that silence
+     * is indistinguishable from success in the host UI, a refusal of a
+     * seemingly-present value also emits one warning through the optional
+     * logger (phlix-anilist-024); a blank/absent value is "no token" by
+     * contract and stays silent. The raw value never reaches the log.
      *
-     * @param mixed $raw Raw `access_token` candidate
+     * @param mixed                $raw    Raw `access_token` candidate
+     * @param LoggerInterface|null $logger Optional refusal listener
      *
      * @return string|null A token that satisfies {@see self::TOKEN_PATTERN}, or null
      */
-    private static function parseToken(mixed $raw): ?string
+    private static function parseToken(mixed $raw, ?LoggerInterface $logger = null): ?string
     {
         if (is_string($raw) === false) {
+            if ($raw !== null && $logger !== null) {
+                $logger->warning(self::TOKEN_TYPE_WARNING, ['type' => get_debug_type($raw)]);
+            }
+
             return null;
         }
 
@@ -259,6 +310,10 @@ final class AniListSettings
         }
 
         if (self::isWellFormedToken($trimmed) === false) {
+            if ($logger !== null) {
+                $logger->warning(self::TOKEN_DIRTY_WARNING, ['bytes' => strlen($trimmed)]);
+            }
+
             return null;
         }
 
@@ -274,21 +329,38 @@ final class AniListSettings
      * NOT stored — it fails CLOSED to "" rather than throwing, for the same
      * enable-time crash-loop reason as the token guard. An empty username
      * leaves the plugin unconfigured ({@see self::isConfigured()}), so
-     * nothing dials AniList until the admin enters a clean handle.
+     * nothing dials AniList until the admin enters a clean handle. Like
+     * {@see self::parseToken()}, a refusal of a seemingly-present value
+     * emits one content-free warning through the optional logger
+     * (phlix-anilist-024); a blank/absent value is "no username" by
+     * contract and stays silent.
      *
-     * @param mixed $raw Raw `username` candidate
+     * @param mixed                $raw    Raw `username` candidate
+     * @param LoggerInterface|null $logger Optional refusal listener
      *
      * @return string A username that satisfies {@see self::USERNAME_PATTERN}, or ""
      */
-    private static function parseUsername(mixed $raw): string
+    private static function parseUsername(mixed $raw, ?LoggerInterface $logger = null): string
     {
         if (is_string($raw) === false) {
+            if ($raw !== null && $logger !== null) {
+                $logger->warning(self::USERNAME_TYPE_WARNING, ['type' => get_debug_type($raw)]);
+            }
+
             return '';
         }
 
         $trimmed = trim($raw);
 
+        if ($trimmed === '') {
+            return '';
+        }
+
         if (preg_match(self::USERNAME_PATTERN, $trimmed) !== 1) {
+            if ($logger !== null) {
+                $logger->warning(self::USERNAME_DIRTY_WARNING, ['bytes' => strlen($trimmed)]);
+            }
+
             return '';
         }
 
