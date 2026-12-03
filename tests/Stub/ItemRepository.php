@@ -15,6 +15,10 @@
  * v1.2.x release tags — the plugin therefore calls it behind a runtime
  * method_exists() guard, which this mirror intentionally does NOT model
  * (analysis sees the modern host; the guard is a deploy-matrix concern).
+ * findManyByMetadataField() is NOT on host master at all: it is the set
+ * seam REQUESTED of phlix-server by S-anilist-16, mirrored here so the
+ * batch arm is analysable; the plugin only dials it behind its own
+ * method_exists() probe and today's hosts take the per-id fallback.
  * The public recording props below mirror the runtime SPY surface from
  * tests/bootstrap.php so the tests tree analyses honestly.
  *
@@ -55,6 +59,9 @@ class ItemRepository
     /** @var list<array{field: string, value: mixed}> */
     public array $byMetadataCalls = [];
 
+    /** @var list<array{field: string, values: list<mixed>}> */
+    public array $byMetadataSetCalls = [];
+
     /** @var list<string> IDs whose update() should throw (simulated fault). */
     public array $failIds = [];
 
@@ -75,6 +82,16 @@ class ItemRepository
      * @return array<string, mixed>|null
      */
     public function findByMetadataField(string $field, $value): ?array
+    {
+        throw new \LogicException('PHPStan analysis-only stub; never called at runtime.');
+    }
+
+    /**
+     * @param list<mixed> $values
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function findManyByMetadataField(string $field, array $values): array
     {
         throw new \LogicException('PHPStan analysis-only stub; never called at runtime.');
     }

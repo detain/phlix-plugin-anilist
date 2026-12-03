@@ -35,6 +35,19 @@ parameters:
 			path: src/AniListPlugin.php
 
 		-
+			# Set-lookup seam probe (S-anilist-16): findManyByMetadataField() is
+			# the batch lookup REQUESTED of phlix-server — it does NOT exist on
+			# host master at all. The probe is deploy-matrix defense and the
+			# per-id fallback arm is the only live path on every current host;
+			# phpstan analyses against the mirror in tests/Stub/, so the probe
+			# "always" passes (same posture as the findByMetadataField and
+			# Timer::sleep entries above).
+			message: '#^Call to function method_exists\(\) with Phlix\\Media\\Library\\ItemRepository and ''findManyByMetadataF…'' will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/AniListPlugin.php
+
+		-
 			# Runtime version-drift guard (workerman hosts older than the
 			# v5.2.3 mirror behind tests/Stub/ lack Timer::sleep): phpstan
 			# analyses against the stub, so the probe "always" passes. The

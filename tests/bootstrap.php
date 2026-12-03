@@ -82,6 +82,9 @@ if (!class_exists(\Phlix\Media\Library\ItemRepository::class)) {
         /** @var list<array{field: string, value: mixed}> */
         public array $byMetadataCalls = [];
 
+        /** @var list<array{field: string, values: list<mixed>}> */
+        public array $byMetadataSetCalls = [];
+
         /** @var list<string> IDs whose update() should throw (simulated fault). */
         public array $failIds = [];
 
@@ -117,6 +120,40 @@ if (!class_exists(\Phlix\Media\Library\ItemRepository::class)) {
             }
 
             return null;
+        }
+
+        /**
+         * Set form of the metadata reverse lookup — the seam REQUESTED of
+         * phlix-server at S-anilist-16. It does NOT exist on host master
+         * today; the plugin only ever dials it behind a method_exists()
+         * probe (see AniListPlugin::hostSetLookupByMalIds()), so against the
+         * real host the walk takes its per-id fallback. The spy answers it so
+         * the batch arm is offline-verifiable.
+         *
+         * @param list<mixed> $values
+         *
+         * @return list<array<string, mixed>> every row whose metadata[$field]
+         *                                    strictly equals one of $values
+         */
+        public function findManyByMetadataField(string $field, array $values): array
+        {
+            $this->byMetadataSetCalls[] = ['field' => $field, 'values' => $values];
+
+            $found = [];
+            foreach ($this->rows as $row) {
+                $metadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
+                if (array_key_exists($field, $metadata) === true) {
+                    foreach ($values as $value) {
+                        if ($metadata[$field] === $value) {
+                            $found[] = $row;
+
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return $found;
         }
 
         /**

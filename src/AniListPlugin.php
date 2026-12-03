@@ -3549,6 +3549,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 return true;
             }
 
+            // Batch the local-id resolution for this page (S-anilist-16 /
+            // phlix-anilist-007): one resolve pass over the page's DISTINCT
+            // mal_ids replaces one host scan per entry — the single-value
+            // metadata lookup is an unindexed JSON_EXTRACT full scan, so a
+            // worst-case walk used to cost ~25k table scans per tick.
+            $pageMalIds = [];
+            foreach ($entries as $entry) {
+                $entryMedia = $entry['media'] ?? null;
+                if (is_array($entryMedia) === true && is_int($entryMedia['idMal'] ?? null) === true) {
+                    $pageMalIds[(int) $entryMedia['idMal']] = true;
+                }
+            }
+            $pageRows = $this->resolveMediaItemRowsByMalIds(array_keys($pageMalIds));
+
             foreach ($entries as $entry) {
                 $media = $entry['media'] ?? null;
                 if (!is_array($media)) {
@@ -3561,7 +3575,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 }
 
                 $anilistId = is_int($media['id'] ?? null) ? $media['id'] : null;
-                $this->updateWatchlistStatus($malId, $anilistId, $status, $entry);
+                $this->updateWatchlistStatus($malId, $anilistId, $status, $entry, $pageRows);
             }
 
             if (count($entries) < self::SYNC_PAGE_SIZE) {
@@ -3601,11 +3615,23 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * @param int|null $anilistId AniList ID
      * @param string $status AniList status
      * @param array<string, mixed> $entry Full list entry from AniList
+     * @param array<int, array<string, mixed>|null>|null $pageRows Batch-resolved
+     *        rows for the CURRENT walk page, keyed by mal_id: a hit is the row,
+     *        a null entry is a DEFINITIVE miss (dialled once per page, never a
+     *        skip reason) so an entry can be answered with zero further
+     *        queries. A present map suppresses per-entry resolution entirely
+     *        for its keys; an ABSENT map (plain 4-arg call) keeps the inline
+     *        one-per-call contract intact.
      *
      * @return void
      */
-    private function updateWatchlistStatus(int $malId, ?int $anilistId, string $status, array $entry): void
-    {
+    private function updateWatchlistStatus(
+        int $malId,
+        ?int $anilistId,
+        string $status,
+        array $entry,
+        ?array $pageRows = null
+    ): void {
         if ($this->itemRepository === null) {
             return;
         }
@@ -3638,8 +3664,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // it by id was the third DB round trip of an enriched entry. Every
         // skip reason (old-host degrade once-per-worker, genuine miss
         // per-entry) is logged inside resolveMediaItemRowByMalId() itself —
-        // release-matrix notes there (phlix-anilist-020).
-        $row = $this->resolveMediaItemRowByMalId($malId);
+        // release-matrix notes there (phlix-anilist-020). A walked page hands
+        // in its batch map (S-anilist-16): one set dial per page answers all
+        // of it, and a null entry there is a definitive miss, not a reason to
+        // dial again.
+        $row = $pageRows !== null && array_key_exists($malId, $pageRows)
+            ? $pageRows[$malId]
+            : $this->resolveMediaItemRowByMalId($malId);
         if ($row === null) {
             return;
         }
@@ -3719,6 +3750,157 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // The ROW is the answer (phlix-anilist-018); only a row without a
         // usable id counts as unresolvable.
         return is_string($id) === true && $id !== '' ? $row : null;
+    }
+
+    /**
+     * Resolve the local rows behind a WHOLE WALK PAGE of MyAnimeList IDs in
+     * one pass (S-anilist-16 / phlix-anilist-007).
+     *
+     * The single-value {@see resolveMediaItemRowByMalId()} is one host scan
+     * per dial — the host query behind it is an unindexed JSON_EXTRACT
+     * predicate, and the watchlist walk used to dial it once per entry, up
+     * to ~25k full-table scans for a worst-case tick (5 statuses x 100 pages
+     * x 50 entries). This resolver takes the page's DISTINCT ids and answers
+     * them through one set dial when the host exposes the requested seam
+     * ({@see hostSetLookupByMalIds()}), falling back to one dial per
+     * DISTINCT id through the existing API on every current host: a 50-entry
+     * page costs at most 50 dials instead of 50, and repeated ids within the
+     * page now cost zero. (The full reduction to one scan per page needs the
+     * host-side generated-column + index schema leg and the set-lookup seam
+     * itself, both REQUESTED of phlix-server and out of scope here; the
+     * per-scan cost reduction is only provable against a live host.)
+     *
+     * Every requested id carries an entry in the answer: a row when a local
+     * item matched with a usable id, null otherwise — a genuine miss, an
+     * unwired repository, a host predating the hook, or a row whose host id
+     * was unusable. Skip reasons log exactly where the single-id path logs
+     * them (once-per-worker degrade warning, per-id miss debug); the
+     * unwired-repo leg stays silent per the same law.
+     *
+     * @param list<int> $malIds Distinct MyAnimeList IDs, first-seen order
+     *
+     * @return array<int, array<string, mixed>|null> id => row|null, one entry
+     *                                                per requested id
+     */
+    private function resolveMediaItemRowsByMalIds(array $malIds): array
+    {
+        if ($malIds === []) {
+            return [];
+        }
+
+        if ($this->itemRepository === null) {
+            return array_fill_keys($malIds, null);
+        }
+
+        if ($this->hostHasMetadataLookup() === false) {
+            // Whole-feature degrade, not these entries' problem: one warning
+            // per worker covers the entire walk (phlix-anilist-020 law, the
+            // same latch the single-id path uses).
+            if ($this->metadataHookDegradeLogged === false) {
+                $this->metadataHookDegradeLogged = true;
+                $this->logger->warning(
+                    'AniList: host predates the metadata lookup hook (watchlist write-back needs '
+                    . 'a phlix-server release containing bfd4af98); status write-back skipped for '
+                    . 'every entry until the host is updated - enrichment and progress sync unaffected',
+                    ['mal_id' => $malIds[0]]
+                );
+            }
+
+            return array_fill_keys($malIds, null);
+        }
+
+        // Faults from either layer — a throwing seam implementation or a
+        // host call that explodes mid-dial — are caught HERE, at the call
+        // site, so both degrade on the same reported path.
+        try {
+            $set = $this->hostSetLookupByMalIds($malIds);
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                'AniList: host set metadata lookup faulted; falls back to per-id lookup',
+                ['error' => $e->getMessage(), 'count' => count($malIds)]
+            );
+            $set = null;
+        }
+        if ($set !== null) {
+            // First row wins per mal_id — mirrors the single-value lookup's
+            // LIMIT 1 semantics.
+            $rowsByMalId = [];
+            foreach ($set as $foundRow) {
+                $foundMetadata = is_array($foundRow['metadata'] ?? null) ? $foundRow['metadata'] : [];
+                $foundMalId = $foundMetadata['mal_id'] ?? null;
+                if (is_int($foundMalId) === false) {
+                    continue;
+                }
+
+                if (array_key_exists($foundMalId, $rowsByMalId) === false) {
+                    $rowsByMalId[$foundMalId] = $foundRow;
+                }
+            }
+
+            $resolved = [];
+            foreach ($malIds as $malId) {
+                $row = $rowsByMalId[$malId] ?? null;
+                $id = is_array($row) ? ($row['id'] ?? null) : null;
+                if (is_string($id) === true && $id !== '') {
+                    $resolved[$malId] = $row;
+
+                    continue;
+                }
+
+                if ($row !== null) {
+                    // Matched but unusable: same as the single-id path's
+                    // malformed-row leg — silent, the resolve's shape stands.
+                    $resolved[$malId] = null;
+
+                    continue;
+                }
+
+                $this->logger->debug(
+                    'AniList: no local item carries this MAL id; watchlist status skipped',
+                    ['mal_id' => $malId]
+                );
+                $resolved[$malId] = null;
+            }
+
+            return $resolved;
+        }
+
+        // Safe local batch through the existing API: per-DISTINCT-id dials,
+        // every skip/log semantic riding the single-id resolver unchanged.
+        $resolved = [];
+        foreach ($malIds as $malId) {
+            $resolved[$malId] = $this->resolveMediaItemRowByMalId($malId);
+        }
+
+        return $resolved;
+    }
+
+    /**
+     * Set form of the host metadata reverse lookup — the seam REQUESTED of
+     * phlix-server by S-anilist-16 (host master has only the single-value
+     * findByMetadataField()). Probed, never called blind: same release-matrix
+     * law as {@see hostHasMetadataLookup()} (phlix-anilist-002). A host that
+     * gains findManyByMetadataField() starts answering the whole page in one
+     * scan with no plugin change; a faulting seam is reported once per page
+     * and degrades to the per-id fallback.
+     *
+     * @param list<int> $malIds
+     *
+     * @return list<array<string, mixed>>|null Matching rows, or null when the
+     *                                         host lacks the seam or it
+     *                                         faulted (callers fall back)
+     */
+    protected function hostSetLookupByMalIds(array $malIds): ?array
+    {
+        if ($this->itemRepository === null) {
+            return null;
+        }
+
+        if (method_exists($this->itemRepository, 'findManyByMetadataField') === false) {
+            return null;
+        }
+
+        return $this->itemRepository->findManyByMetadataField('mal_id', $malIds);
     }
 
     /**

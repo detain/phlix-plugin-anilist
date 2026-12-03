@@ -14,7 +14,7 @@ parameters:
     # (tests/Stub/ has no psr-4 mapping) and are signature mirrors, not mocks;
     # drift between a stub and the host class is a bug in the stub. Posture
     # follows the phlix-plugin-anidb precedent: stubs cure, not suppressions —
-    # there are no inline suppressions in either analysed tree; the 3 entries
+    # there are no inline suppressions in either analysed tree; the 4 entries
     # in phpstan.baseline.neon are the whole allowance, each attributed to a
     # concrete site in that file (state re-checked after S-anilist-03).
     # The tests tree is analysed alongside src (S-anilist-03 / finding 045):
