@@ -458,7 +458,7 @@ final class AuthCircuitApi extends AniListApi
     /**
      * @return list<array<array-key, mixed>>
      */
-    public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
+    public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50, ?int $updatedAtGe = null): array
     {
         $this->dialCalls++;
 

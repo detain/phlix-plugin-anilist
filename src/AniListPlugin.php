@@ -3039,6 +3039,156 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * Path of this install's per-account walk-watermark file.
+     *
+     * Beside the election lock and the budget slot, in the same private
+     * 0700 per-UID directory, keyed by the same username hash under its
+     * own prefix: the watermark is walk bookkeeping, not a secret. Null
+     * when the account is not fully configured — no token or no username
+     * means there is no trusted delta history to keep, the same posture
+     * the budget ledger takes for the same reason.
+     */
+    protected function syncCursorPath(): ?string
+    {
+        if ($this->settings->username === '' || $this->settings->accessToken() === null) {
+            return null;
+        }
+
+        return $this->syncLockDir() . '/phlix-anilist-cursor-'
+            . hash('sha256', $this->settings->username) . '.json';
+    }
+
+    /**
+     * Identity fingerprint the walk watermark is bound to.
+     *
+     * Username plus bearer token: a re-auth, token rotation or account
+     * swap changes the fingerprint, the stored watermark stops
+     * authenticating, and the next walk starts from zero — full, not
+     * delta (phlix-anilist-019: a delta measured from another account's
+     * watermark would silently miss everything it never walked).
+     */
+    private function cursorIdentity(): ?string
+    {
+        if ($this->settings->username === '' || $this->settings->accessToken() === null) {
+            return null;
+        }
+
+        return hash(
+            'sha256',
+            'phlix-anilist-cursor-v1|' . $this->settings->username . '|' . $this->settings->accessToken()
+        );
+    }
+
+    /**
+     * Read the stored walk watermark for this account, if one can be
+     * trusted.
+     *
+     * Every doubt reads as "no watermark": missing file, unopenable file,
+     * wrong mode or foreign owner, unreadable JSON, a stale identity
+     * fingerprint, a non-positive stamp. The safe answer to each is the
+     * full walk — the pre-delta behavior — and a clean pass heals the
+     * file, so no doubt needs a log line to justify its own repair.
+     */
+    private function readSyncCursor(): ?int
+    {
+        $path = $this->syncCursorPath();
+        $identity = $this->cursorIdentity();
+        if ($path === null || $identity === null) {
+            return null;
+        }
+
+        $handle = @fopen($path, 'r');
+        if ($handle === false) {
+            return null;
+        }
+
+        try {
+            $stat = fstat($handle);
+            $mode = is_array($stat) ? ((int) $stat['mode'] & 0777) : -1;
+            $myUid = getmyuid();
+            $owned = $myUid === false || !is_array($stat) || (int) $stat['uid'] === $myUid;
+
+            if ($mode !== 0600 || !$owned) {
+                return null;
+            }
+
+            $raw = stream_get_contents($handle);
+        } finally {
+            fclose($handle);
+        }
+
+        if (!is_string($raw) || $raw === '') {
+            return null;
+        }
+
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            return null;
+        }
+
+        if (($decoded['identity'] ?? null) !== $identity) {
+            return null;
+        }
+
+        $stamp = $decoded['updated_at_ge'] ?? null;
+
+        return is_int($stamp) && $stamp >= 1 ? $stamp : null;
+    }
+
+    /**
+     * Store the walk watermark after a fully covered pass.
+     *
+     * Written at 0600 in the private election directory (umask-created,
+     * like the budget ledger). An unwritable store costs the next walk
+     * one full re-pass and nothing more, so every failure warns in place
+     * and returns false — it never throws into the tick.
+     */
+    protected function storeSyncCursor(int $watermark): bool
+    {
+        $path = $this->syncCursorPath();
+        $identity = $this->cursorIdentity();
+        if ($path === null || $identity === null) {
+            return false;
+        }
+
+        $dir = dirname($path);
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            $this->logger->warning('AniList: cursor store unwritable; the next walk repeats in full', [
+                'reason' => 'cannot create the election directory',
+            ]);
+
+            return false;
+        }
+
+        $payload = json_encode(['identity' => $identity, 'updated_at_ge' => $watermark]);
+        if (!is_string($payload)) {
+            return false;
+        }
+
+        $previous = umask(0077);
+        $handle = @fopen($path, 'c+');
+        umask($previous);
+        if ($handle === false) {
+            $this->logger->warning('AniList: cursor store unwritable; the next walk repeats in full', [
+                'reason' => 'cannot open the cursor file',
+            ]);
+
+            return false;
+        }
+
+        try {
+            ftruncate($handle, 0);
+            rewind($handle);
+            fwrite($handle, $payload);
+            fflush($handle);
+        } finally {
+            fclose($handle);
+        }
+
+        return true;
+    }
+
+    /**
      * Reserve the next dial slot for this account under the shared budget.
      *
      * Every dial family of every worker arrives here BEFORE touching the
@@ -3443,10 +3593,38 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         ]);
 
         $statuses = ['CURRENT', 'COMPLETED', 'PLANNING', 'PAUSED', 'DROPPED'];
-        foreach ($statuses as $status) {
-            if (!$this->syncStatusList($username, $status)) {
+
+        // Delta law (phlix-anilist-019): the watermark is taken BEFORE the
+        // first dial, so an entry changed while this walk runs sits at or
+        // above it and the next delta catches it — a walk-end clock would
+        // let mid-walk edits vanish. With no trusted cursor (first run,
+        // healed file, account swap) this is the full walk of old; with
+        // one, every page asks only for what changed since the stamp.
+        $watermark = time();
+        $cursor = $this->readSyncCursor();
+        $walkCovered = true;
+        foreach ($statuses as $index => $status) {
+            if ($index > 0) {
+                // Each status is its own userName+status query chain — pace
+                // the walk between statuses the way pages pace inside one.
+                $this->pageSleep(self::SYNC_PAGE_PACING_SEC);
+            }
+
+            $statusCovered = true;
+            if (!$this->syncStatusList($username, $status, $cursor, $statusCovered)) {
                 return; // gate closed mid-walk; partial abort already logged
             }
+
+            if ($statusCovered === false) {
+                $walkCovered = false;
+            }
+        }
+
+        if ($walkCovered === true) {
+            // Every status ended on a short page under this watermark's
+            // filter: the delta is complete up to the pre-walk stamp, so
+            // the cursor may advance. Partial walks hold it.
+            $this->storeSyncCursor($watermark);
         }
 
         $this->logger->info('AniList: watchlist sync completed', [
@@ -3477,15 +3655,34 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * @param string $username AniList username
      * @param string $status Status to sync
+     * @param int|null $updatedAtGe Walk watermark passed through to every
+     *                              page dial (delta walk); null dials the
+     *                              full list unchanged.
+     * @param bool|null $fullyCovered Out-param: true when this status ended
+     *                                on a short page, false when the API
+     *                                failed mid-list or the pagination cap
+     *                                was hit — the walk ended under its own
+     *                                rules either way, but it did not see
+     *                                everything, so the cursor must hold
+     *                                (phlix-anilist-019). Optional by-ref:
+     *                                the pacing pins keep invoking this
+     *                                with two args.
      *
      * @return bool False only when the walk aborted (the page checkpoint or a
      *              shared-budget pause);
      *              true when it ended under its own rules (short page, cap,
      *              or an API failure already logged in place).
+     *
+     * @param-out bool $fullyCovered
      */
-    private function syncStatusList(string $username, string $status): bool
-    {
+    private function syncStatusList(
+        string $username,
+        string $status,
+        ?int $updatedAtGe = null,
+        ?bool &$fullyCovered = null
+    ): bool {
         $api = $this->api;
+        $fullyCovered = true;
         if ($api === null) {
             return true;
         }
@@ -3535,9 +3732,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             }
 
             try {
-                $entries = $api->getUserAnimeList($username, $status, $page, self::SYNC_PAGE_SIZE);
+                $entries = $api->getUserAnimeList($username, $status, $page, self::SYNC_PAGE_SIZE, $updatedAtGe);
                 $this->noteApiSuccess();
             } catch (AniListApiException $e) {
+                // Ended under its own rules — but the list is not fully
+                // walked, and the watermark must not advance past an entry
+                // this dial never saw (phlix-anilist-019).
+                $fullyCovered = false;
                 $this->noteApiFailure($e);
                 $this->logger->warning('AniList: failed to sync status list', [
                     'username' => self::usernameForLog($username),
@@ -3583,6 +3784,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             }
         }
 
+        // Cap hit with a page still owing: remainder unseen, so the
+        // watermark holds even though the walk "completed" (019).
+        $fullyCovered = false;
         $this->logger->warning('AniList: status list hit the pagination cap; remainder not synced', [
             'username' => self::usernameForLog($username),
             'status' => $status,

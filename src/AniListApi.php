@@ -924,14 +924,28 @@ class AniListApi
      * @param string|null $status Filter by status (CURRENT, COMPLETED, PLANNING, PAUSED, DROPPED)
      * @param int $page Page number (values below 1 clamp to 1)
      * @param int $perPage Items per page (clamped to 1-50; values below 1 clamp to 1)
+     * @param int|null $updatedAtGe Walk watermark in unix seconds: when at
+     *                              least 1 the page asks for entries touched
+     *                              at or after it (updated_at_ge), turning a
+     *                              delta walk into changed-entries-only
+     *                              traffic; null or below 1 keeps the
+     *                              full-list wire byte-identical. Filter
+     *                              presence is offline fixture-pinned — the
+     *                              live updatedAt semantics need a real
+     *                              endpoint to confirm (phlix-anilist-019).
      *
      * @return list<array<array-key, mixed>> User's media list entries
      *
      * @throws AniListApiException
      * @throws \InvalidArgumentException When the username is neither "" nor settings-well-formed
      */
-    public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
-    {
+    public function getUserAnimeList(
+        string $username,
+        ?string $status = null,
+        int $page = 1,
+        int $perPage = 50,
+        ?int $updatedAtGe = null
+    ): array {
         self::assertUsableUsername($username);
 
         $variables = [
@@ -946,10 +960,18 @@ class AniListApi
             $typeFilter = 'type: ANIME, status: $status';
         }
 
+        $deltaDecl = '';
+        $deltaFilter = '';
+        if ($updatedAtGe !== null && $updatedAtGe >= 1) {
+            $variables['updatedAt'] = $updatedAtGe;
+            $deltaDecl = ', $updatedAt: Int';
+            $deltaFilter = ', updated_at_ge: $updatedAt';
+        }
+
         $query = <<<GRAPHQL
-        query GetUserAnimeList(\$userName: String, \$status: MediaListStatus, \$page: Int, \$perPage: Int) {
+        query GetUserAnimeList(\$userName: String, \$status: MediaListStatus, \$page: Int, \$perPage: Int{$deltaDecl}) {
             Page(page: \$page, perPage: \$perPage) {
-                mediaList(userName: \$userName, {$typeFilter}, sort: [MEDIA_ID]) {
+                mediaList(userName: \$userName, {$typeFilter}{$deltaFilter}, sort: [MEDIA_ID]) {
                     score
                     progress
                     user { mediaListOptions { scoreFormat } }

@@ -25,6 +25,7 @@ namespace Phlix\Tests\Unit\Plugins\Metadata\AniList;
 
 use Phlix\Media\Library\ItemRepository;
 use Phlix\Plugins\Metadata\AniList\AniListApi;
+use Phlix\Plugins\Metadata\AniList\AniListApiException;
 use Phlix\Plugins\Metadata\AniList\AniListPlugin;
 use Phlix\Plugins\Metadata\AniList\AniListSettings;
 use Phlix\Plugins\Metadata\AniList\HttpClientInterface;
@@ -645,6 +646,278 @@ final class AniListSyncElectionPacingTest extends TestCase
             );
         }
     }
+
+    // ===== S-anilist-17: updatedAt delta sync ================================
+    //
+    // [phlix-anilist-019] The elected walk must stop re-fetching the universe
+    // every tick. These pins hold the delta laws: the watermark filter reaches
+    // the wire ONLY from a trusted cursor, the cursor advances ONLY after a
+    // fully-covered walk, and any doubt at either end falls back to the full
+    // walk. The watermark vocabulary itself is fixture-pinned offline — live
+    // endpoint confirmation of updated_at_ge is the plan's deferred follow-up.
+
+    private function cursorPathOf(AniListPlugin $plugin): ?string
+    {
+        $value = (new \ReflectionMethod($plugin, 'syncCursorPath'))->invoke($plugin);
+
+        if ($value !== null && !is_string($value)) {
+            $this->fail('syncCursorPath() must return ?string, got ' . get_debug_type($value));
+        }
+
+        return $value;
+    }
+
+    private function readCursorOf(AniListPlugin $plugin): ?int
+    {
+        $value = (new \ReflectionMethod($plugin, 'readSyncCursor'))->invoke($plugin);
+
+        if ($value !== null && !is_int($value)) {
+            $this->fail('readSyncCursor() must return ?int, got ' . get_debug_type($value));
+        }
+
+        return $value;
+    }
+
+    private function storeCursor(AniListPlugin $plugin, int $watermark): bool
+    {
+        return (bool) (new \ReflectionMethod($plugin, 'storeSyncCursor'))->invoke($plugin, $watermark);
+    }
+
+    private function runTick(AniListPlugin $plugin): void
+    {
+        (new \ReflectionMethod($plugin, 'runScheduledSync'))->invoke($plugin);
+    }
+
+    private function setToken(AniListPlugin $plugin, ?string $token): void
+    {
+        (new \ReflectionProperty(AniListPlugin::class, 'settings'))->setValue(
+            $plugin,
+            new AniListSettings(accessToken: $token, username: 'elect-user', syncEnabled: true)
+        );
+    }
+
+    private function cursorIsFresh(?int $cursor): bool
+    {
+        return is_int($cursor) && $cursor >= time() - 1 && $cursor <= time() + 1;
+    }
+
+    public function test_full_walk_wire_shape_carries_no_watermark_filter(): void
+    {
+        $http = new S17WireHttp();
+        (new S17WireApi($http))->getUserAnimeList('elect-user', 'CURRENT', 1, 50);
+
+        $this->assertStringContainsString('type: ANIME, status: $status', $http->query);
+        $this->assertStringNotContainsString('updated_at_ge', $http->query);
+        $this->assertStringNotContainsString('$updatedAt', $http->query);
+        $this->assertSame(
+            ['userName' => 'elect-user', 'page' => 1, 'perPage' => 50, 'status' => 'CURRENT'],
+            $http->variables,
+            'without a watermark the wire must be byte-identical to the pre-delta query'
+        );
+    }
+
+    public function test_delta_walk_wire_adds_the_updated_at_ge_filter(): void
+    {
+        $http = new S17WireHttp();
+        (new S17WireApi($http))->getUserAnimeList('elect-user', 'CURRENT', 1, 50, 1700000000);
+
+        $this->assertStringContainsString('$updatedAt: Int', $http->query);
+        $this->assertStringContainsString('type: ANIME, status: $status, updated_at_ge: $updatedAt', $http->query);
+        $this->assertSame(1700000000, $http->variables['updatedAt']);
+    }
+
+    public function test_non_positive_watermarks_never_reach_the_wire(): void
+    {
+        foreach ([0, -5] as $watermark) {
+            $http = new S17WireHttp();
+            (new S17WireApi($http))->getUserAnimeList('elect-user', 'CURRENT', 1, 50, $watermark);
+
+            $this->assertStringNotContainsString(
+                'updated_at_ge',
+                $http->query,
+                'a watermark of ' . $watermark . ' says nothing about the data — that walk is a full walk'
+            );
+            $this->assertArrayNotHasKey('updatedAt', $http->variables);
+        }
+    }
+
+    public function test_cursor_round_trips_and_binds_to_the_account(): void
+    {
+        $dir = $this->newScratchDir();
+        $plugin = $this->plugin($this->api(0), null, $dir);
+
+        $this->assertNull($this->readCursorOf($plugin), 'a fresh install carries no watermark');
+        $this->assertSame($dir . '/phlix-anilist-cursor-' . hash('sha256', 'elect-user') . '.json', $this->cursorPathOf($plugin));
+
+        $this->assertTrue($this->storeCursor($plugin, 123));
+        $this->assertSame(123, $this->readCursorOf($plugin));
+
+        // An auth change is an identity change: neither direction may read or
+        // overwrite the other account's watermark.
+        $this->setToken($plugin, 'other-token');
+        $this->assertNull($this->readCursorOf($plugin), 'a cursor written under another identity is not ours');
+
+        $this->assertTrue($this->storeCursor($plugin, 456), 'the new identity stores under its own binding');
+        $this->assertSame(456, $this->readCursorOf($plugin));
+
+        $this->setToken($plugin, 'test-token');
+        $this->assertNull(
+            $this->readCursorOf($plugin),
+            '456 was paid for under other-token — returning to the old identity must NOT resurrect a '
+            . 'watermark this account has not covered'
+        );
+    }
+
+    public function test_clean_walks_advance_the_cursor_and_dial_in_delta(): void
+    {
+        $dir = $this->newScratchDir();
+
+        $firstApi = $this->api(0);
+        $first = $this->plugin($firstApi, null, $dir);
+        $before = time();
+        $this->runTick($first);
+        $this->assertNull($firstApi->lastUpdatedAtGe, 'with no cursor the first walk is a full walk');
+
+        $stored = $this->readCursorOf($first);
+        $this->assertIsInt($stored, 'a fully covered walk pays for its interval');
+        $this->assertGreaterThanOrEqual($before, $stored, 'the watermark is taken before the first dial');
+        $this->assertTrue($this->cursorIsFresh($stored));
+
+        $secondApi = $this->api(0);
+        $second = $this->plugin($secondApi, null, $dir);
+        $this->runTick($second);
+        $this->assertSame(
+            $stored,
+            $secondApi->lastUpdatedAtGe,
+            'the elected walk after a clean pass must dial with the stored watermark'
+        );
+        $this->assertGreaterThanOrEqual($stored, $this->readCursorOf($second), 'the watermark never moves backwards');
+    }
+
+    public function test_api_failure_completes_the_walk_but_holds_the_cursor(): void
+    {
+        $dir = $this->newScratchDir();
+        $seed = $this->plugin($this->api(0), null, $dir);
+        $this->storeCursor($seed, 4242);
+
+        $api = $this->api(3);
+        $api->failAtPage = 2;
+        $logger = $this->recorder();
+        $plugin = $this->plugin($api, $logger, $dir);
+        $this->runTick($plugin);
+
+        $messages = array_map(static fn (array $r): string => $r[1], $logger->records);
+        $this->assertContains('AniList: watchlist sync completed', $messages, 'an ended-under-its-own-rules status still completes the walk');
+        $this->assertSame(4242, $api->lastUpdatedAtGe, 'the failed walk still honoured the stored watermark');
+        $this->assertSame(
+            4242,
+            $this->readCursorOf($plugin),
+            'a walk that may have missed pages after its failure point must not pay for the interval'
+        );
+    }
+
+    public function test_pagination_cap_holds_the_cursor(): void
+    {
+        $dir = $this->newScratchDir();
+        $seed = $this->plugin($this->api(0), null, $dir);
+        $this->storeCursor($seed, 4242);
+
+        $logger = $this->recorder();
+        $plugin = $this->plugin($this->api(101), $logger, $dir);
+        $this->runTick($plugin);
+
+        $this->assertNotEmpty($this->warningsMatching($logger->records, 'pagination cap'));
+        $this->assertSame(
+            4242,
+            $this->readCursorOf($plugin),
+            'a status capped out is by definition not fully walked — the cursor must hold'
+        );
+    }
+
+    public function test_gate_abort_holds_the_cursor(): void
+    {
+        $dir = $this->newScratchDir();
+        $seed = $this->plugin($this->api(0), null, $dir);
+        $this->storeCursor($seed, 4242);
+
+        /** @var \Closure|null $kill */
+        $kill = null;
+        $api = $this->api(10, function (int $page) use (&$kill): void {
+            if ($page === 2 && $kill !== null) {
+                ($kill)();
+            }
+        });
+        $plugin = $this->plugin($api, null, $dir);
+        $kill = $this->closeMasterGate($plugin);
+
+        $this->runTick($plugin);
+
+        $this->assertSame(
+            4242,
+            $this->readCursorOf($plugin),
+            'an aborted walk is the one partial shape the cursor must never reward'
+        );
+    }
+
+    public function test_statuses_are_spaced_apart_like_pages_were(): void
+    {
+        $api = $this->api(0);
+        $plugin = $this->plugin($api, null, $this->newScratchDir());
+
+        $this->runTick($plugin);
+
+        $this->assertSame(5, $api->listCalls, 'five statuses, each ending on its first page');
+        $this->assertSame(
+            [0.7, 0.7, 0.7, 0.7],
+            $plugin->sleeps,
+            'four gaps between five dials — no sleep before the first dial and none after the last'
+        );
+    }
+
+    public function test_cursor_file_mode_is_private(): void
+    {
+        $dir = $this->newScratchDir();
+        $plugin = $this->plugin($this->api(0), null, $dir);
+
+        $this->assertTrue($this->storeCursor($plugin, 123));
+        $this->assertSame(0600, fileperms((string) $this->cursorPathOf($plugin)) & 0777, 'the cursor carries an account fingerprint');
+    }
+
+    public function test_untrusted_cursor_files_fall_back_to_the_full_walk(): void
+    {
+        $dir = $this->newScratchDir();
+        $plugin = $this->plugin($this->api(0), null, $dir);
+        $path = (string) $this->cursorPathOf($plugin);
+
+        $this->storeCursor($plugin, 123);
+
+        // The same valid bytes left world-readable are not ours to trust.
+        chmod($path, 0644);
+        $this->assertNull($this->readCursorOf($plugin), 'a mode-untrusted cursor reads as no cursor at all');
+        chmod($path, 0600);
+        $this->assertSame(123, $this->readCursorOf($plugin), 'proves the mode gate convicted, not the bytes');
+
+        // Corrupt bytes are the same story.
+        file_put_contents($path, '{');
+        $this->assertNull($this->readCursorOf($plugin), 'a cursor that fails to parse is no cursor at all');
+
+        // The walk then heals itself: full walk, fresh trusted cursor.
+        $api = $this->api(0);
+        $healed = $this->plugin($api, null, $dir);
+        $this->runTick($healed);
+        $this->assertNull($api->lastUpdatedAtGe, 'no trusted cursor means the safe full walk');
+        $this->assertTrue($this->cursorIsFresh($this->readCursorOf($healed)), 'and the clean pass re-buys the watermark');
+    }
+
+    public function test_account_without_a_token_has_no_cursor_and_walks_full(): void
+    {
+        $plugin = $this->plugin($this->api(0), null, $this->newScratchDir());
+        $this->setToken($plugin, null);
+
+        $this->assertNull($this->cursorPathOf($plugin), 'no token means no watermark can be bound — and no file to write');
+        $this->assertFalse($this->storeCursor($plugin, 123));
+        $this->assertNull($this->readCursorOf($plugin));
+    }
 }
 
 /**
@@ -678,6 +951,12 @@ final class ElectionListApi extends AniListApi
 
     private ?\Closure $onFetch;
 
+    /** Watermark handed to the most recent dial (phlix-anilist-019 pins). */
+    public ?int $lastUpdatedAtGe = null;
+
+    /** When >= 1, the dial for that page throws instead of answering. */
+    public int $failAtPage = 0;
+
     public function __construct(int $fullPages, ?\Closure $onFetch)
     {
         parent::__construct(new ElectionUnusedHttp(), 'test-token', new NullLogger());
@@ -697,9 +976,14 @@ final class ElectionListApi extends AniListApi
         return ['id' => 7, 'name' => 'elect-user'];
     }
 
-    public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
+    public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50, ?int $updatedAtGe = null): array
     {
         $this->listCalls++;
+        $this->lastUpdatedAtGe = $updatedAtGe;
+        if ($this->failAtPage !== 0 && $page >= $this->failAtPage) {
+            throw new AniListApiException('fixture dial failure');
+        }
+
         if ($this->onFetch !== null) {
             ($this->onFetch)($page);
         }
@@ -781,5 +1065,59 @@ final class ElectionLedgerSpyPlugin extends AniListPlugin
     protected function budgetNow(): float
     {
         return $this->fakeNow;
+    }
+}
+
+/**
+ * Captures the exact GraphQL envelope a getUserAnimeList call dispatches, so the
+ * pins can read the wire shape the delta filter rides on. Every dial answers with
+ * the empty list — enough to end a status on its first page.
+ */
+final class S17WireHttp implements HttpClientInterface
+{
+    /** @var string */
+    public string $query = '';
+
+    /** @var array<string, mixed> */
+    public array $variables = [];
+
+    /**
+     * @param array<string, mixed> $data
+     * @param array<string, string> $headers
+     *
+     * @return array<string, mixed>
+     */
+    public function post(string $url, array $data, array $headers = []): array
+    {
+        $query = $data['query'] ?? '';
+        $variables = $data['variables'] ?? [];
+
+        $this->query = is_string($query) ? $query : '';
+        $this->variables = is_array($variables) ? $variables : [];
+
+        return ['data' => ['Page' => ['mediaList' => []]]];
+    }
+
+    /**
+     * @param array<string, mixed>  $params
+     * @param array<string, string> $headers
+     *
+     * @return array<string, mixed>
+     */
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        throw new \LogicException('unused');
+    }
+}
+
+/**
+ * A real AniListApi behind a recording transport: the delta wire pins exercise
+ * production's own query construction, not a double's re-telling of it.
+ */
+final class S17WireApi extends AniListApi
+{
+    public function __construct(S17WireHttp $http)
+    {
+        parent::__construct($http, 'test-token', new NullLogger());
     }
 }
