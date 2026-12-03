@@ -733,24 +733,18 @@ final class SecurityAuditCheckTest extends TestCase
     // -----------------------------------------------------------------------
 
     /**
-     * Run the gate as a subprocess and capture its merged output and exit code.
-     *
-     * @param array<string, string> $env
-     *
-     * @return array{exit: int, output: string}
-     */
-    /**
      * Spawn the gate script as a real subprocess for ONE scenario.
      *
      * phlix-anilist-043 spawn-budget disclosure: the suite drives the gate
      * through 19 proc_open spawns. Each scenario differs in payload/lock
-     * CONTENT (payload()/lock() mint a fresh randomized path per call), so
-     * no two runs are dedupable, and every assertion rides a real
-     * end-to-end invocation — consolidating scenarios would swap measured
-     * behavior for a memoized guess. Measured cost is ~0.116s per spawn
-     * (~2.2s total, PHP-CLI startup dominated); the suite's real wall time
-     * lived in the usleeps, now on the fake clock. The S246/S440 guard law
-     * stays whole: the gate is exercised exactly as CI runs it.
+     * CONTENT, so no two runs are dedupable, and every assertion rides a
+     * real end-to-end invocation — consolidating scenarios would swap
+     * measured behavior for a memoized guess. Measured cost is ~0.116s
+     * per spawn (~2.2s total, pure PHP-CLI startup dominated: the gate's
+     * composer probe only runs on the no-payload branch); the suite's
+     * real wall time lived in the usleeps, now on the fake clock. The
+     * S246/S440 guard law stays whole: the gate is exercised exactly as
+     * CI runs it.
      *
      * @param array<string, string> $env
      *
