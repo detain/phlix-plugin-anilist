@@ -42,9 +42,13 @@ parameters:
 			# phpstan analyses against the mirror in tests/Stub/, so the probe
 			# "always" passes (same posture as the findByMetadataField and
 			# Timer::sleep entries above).
+			# S-anilist-37 added the second probe site — hostSetLookupByStatuses,
+			# the removal-convergence enumeration, same requested seam and same
+			# deploy-matrix posture — so the count was re-blessed 1 -> 2 from the
+			# measured ignore.count red, attributed to both concrete sites.
 			message: '#^Call to function method_exists\(\) with Phlix\\Media\\Library\\ItemRepository and ''findManyByMetadataF…'' will always evaluate to true\.$#'
 			identifier: function.alreadyNarrowedType
-			count: 1
+			count: 2
 			path: src/AniListPlugin.php
 
 		-

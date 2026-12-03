@@ -140,6 +140,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const SYNC_PAGE_SIZE = 50;
 
     /**
+     * The canonical set of statuses the watchlist walk syncs.
+     *
+     * One list, two consumers (S-anilist-37 / phlix-anilist-050): the walk
+     * dials each status in turn, and the removal sweep treats the same set
+     * as the COMPLETE upstream vocabulary — a stamp outside it is not a
+     * membership claim this plugin synced. REPEATING is deliberately not
+     * walked (it rides the progress path), so an entry moved there upstream
+     * loses its mirrored status like any absent entry: the mirror only ever
+     * asserts statuses it actually walks.
+     *
+     * @var list<string>
+     */
+    private const SYNC_STATUSES = ['CURRENT', 'COMPLETED', 'PLANNING', 'PAUSED', 'DROPPED'];
+
+    /**
      * Backstop on the watchlist page walk: 100 pages x 50 = 5000 entries per
      * status. Real AniList lists walk out well below this; the cap bounds the
      * request budget of one sync tick against a flood-prone or pathological
@@ -410,6 +425,38 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * later enable cycle re-reports if the runtime still cannot yield.
      */
     private bool $pacingDegradeLogged = false;
+
+    /**
+     * Latch for the removal-convergence degrade report (S-anilist-37 /
+     * phlix-anilist-050): set the first time the sweep cannot run in this
+     * enable cycle — host seam missing or the enumeration faulted — so the
+     * operator learns stale mirrors are NOT being converged exactly once
+     * instead of once per full walk. Cleared by {@see onDisable()} so a
+     * later enable cycle re-reports if the seam is still absent.
+     */
+    private bool $removalDegradeLogged = false;
+
+    /**
+     * mal_ids witnessed on the CURRENT watchlist walk (S-anilist-37).
+     *
+     * Reset at the top of every walk and filled page by page inside
+     * {@see syncStatusList()}; consulted ONLY by the full-walk removal
+     * sweep. A stamped row whose mal_id appears here is still upstream —
+     * its status (even a changed one) was authored by the walk itself.
+     *
+     * @var array<int, true>
+     */
+    private array $walkSeenMalIds = [];
+
+    /**
+     * AniList media ids witnessed on the CURRENT watchlist walk
+     * (S-anilist-37) — the second identity of the survivor check, for rows
+     * whose MAL binding drifted or never resolved while the list entry
+     * itself stayed present.
+     *
+     * @var array<int, true>
+     */
+    private array $walkSeenAnilistIds = [];
 
     /**
      * Count of consecutive refused-bearer answers observed at the dial
@@ -819,6 +866,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->itemRepository = null;
         $this->metadataHookDegradeLogged = false;
         $this->pacingDegradeLogged = false;
+        $this->removalDegradeLogged = false;
         $this->budgetLedgerDegradedWarned = false;
         // Latch lifecycle (phlix-anilist-022): the client carrying the
         // token-account confirmation is dropped, so the confirmation goes
@@ -2119,17 +2167,25 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *        resolved upstream (the drain walk, the watchlist resolve): its metadata
      *        IS the current state, so the re-fetch is skipped
      *        (phlix-anilist-018) — one less DB round trip per write.
+     * @param list<string> $clearKeys Keys to REMOVE from the stored blob after
+     *        the merge (S-anilist-37 removal convergence). Named keys are the
+     *        ONLY way this writer deletes anything: an absent or empty incoming
+     *        value never clears, so a routine write can never wipe a stamp by
+     *        accident.
      *
-     * @return void
+     * @return bool True only when the merged blob was actually written to the
+     *         host (no-op merges, missing rows and faults all answer false —
+     *         the removal sweep counts convergences on this, never assumes).
      */
     private function updateMediaItemMetadata(
         string $mediaItemId,
         array $metadata,
         bool $incomingWins = false,
-        ?array $carriedMetadata = null
-    ): void {
+        ?array $carriedMetadata = null,
+        array $clearKeys = []
+    ): bool {
         if ($this->itemRepository === null) {
-            return;
+            return false;
         }
 
         try {
@@ -2140,7 +2196,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             } else {
                 $row = $this->itemRepository->findById($mediaItemId);
                 if ($row === null) {
-                    return;
+                    return false;
                 }
 
                 // findById() hydrates the JSON blob into the `metadata` key.
@@ -2150,15 +2206,16 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // Merge under the caller's authority mode (gap-fill for enrichment,
             // overwrite for the watchlist's own fields); foreign namespaces
             // written by higher-priority sources (TMDB/IMDb) survive either way.
-            $mergedMetadata = $this->gapFillMerge($existingMetadata, $metadata, $incomingWins);
+            $mergedMetadata = $this->gapFillMerge($existingMetadata, $metadata, $incomingWins, $clearKeys);
             if ($mergedMetadata === $existingMetadata) {
-                return; // nothing new to contribute
+                return false; // nothing new to contribute
             }
 
             // The host ItemRepository::update() takes a column => value map; the
             // metadata blob lives in the `metadata_json` column (it is
             // json-encoded and the derived columns re-synced inside update()).
             $this->itemRepository->update($mediaItemId, ['metadata_json' => $mergedMetadata]);
+            return true;
         } catch (\Throwable $e) {
             // Now that the write actually reaches the DB, a failure is a real
             // fault — surface it at error level rather than swallowing it.
@@ -2166,6 +2223,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 'media_item_id' => $mediaItemId,
                 'error' => $e->getMessage(),
             ]);
+            return false;
         }
     }
 
@@ -2178,14 +2236,24 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * truth for their own namespace. Either way an EMPTY incoming value never
      * contributes and never clears, and keys the merge does not carry survive.
      *
+     * Removal law (S-anilist-37 / phlix-anilist-050): the ONLY way a merge
+     * deletes a stored key is an explicit name in `$clearKeys` — this is what
+     * lets the removal sweep retract a mirrored status without ever risking
+     * an accidental wipe through an empty payload.
+     *
      * @param array<string, mixed> $existing Current metadata blob
      * @param array<string, mixed> $incoming Candidate values from AniList
      * @param bool $incomingWins Overwrite existing keys with incoming values
+     * @param list<string> $clearKeys Keys to remove from the merged blob
      *
      * @return array<string, mixed> Merged metadata
      */
-    private function gapFillMerge(array $existing, array $incoming, bool $incomingWins = false): array
-    {
+    private function gapFillMerge(
+        array $existing,
+        array $incoming,
+        bool $incomingWins = false,
+        array $clearKeys = []
+    ): array {
         $merged = $existing;
 
         foreach ($incoming as $key => $value) {
@@ -2200,6 +2268,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 continue; // preserve the existing (higher-priority) value
             }
             $merged[$key] = $value;
+        }
+
+        foreach ($clearKeys as $key) {
+            unset($merged[$key]);
         }
 
         return $merged;
@@ -3623,7 +3695,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             'username' => $logUsername,
         ]);
 
-        $statuses = ['CURRENT', 'COMPLETED', 'PLANNING', 'PAUSED', 'DROPPED'];
+        $statuses = self::SYNC_STATUSES;
 
         // Delta law (phlix-anilist-019): the watermark is taken BEFORE the
         // first dial and pushed back by the skew margin, so an entry
@@ -3638,6 +3710,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // asks only for what changed since the stamp.
         $watermark = time() - self::WATERMARK_SKEW_MARGIN_SEC;
         $cursor = $this->readSyncCursor();
+
+        // Full-set trust law (S-anilist-37 / phlix-anilist-050): a delta walk
+        // answers CHANGES ONLY, so absence from its pages proves nothing.
+        // Only a walk that started with no trusted cursor pulled the complete
+        // upstream set — only that walk may treat an unseen stamp as a
+        // removal. The cursor law itself is untouched either way.
+        $fullSetTrusted = $cursor === null;
+
+        // Removal-convergence bookkeeping: the ids the walk witnesses are the
+        // surviving entries; {@see syncStatusList()} fills both sets page by
+        // page and the sweep below consults them only on a trusted full walk.
+        $this->walkSeenMalIds = [];
+        $this->walkSeenAnilistIds = [];
+
         $walkCovered = true;
         foreach ($statuses as $index => $status) {
             if ($index > 0) {
@@ -3661,6 +3747,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // filter: the delta is complete up to the pre-walk stamp, so
             // the cursor may advance. Partial walks hold it.
             $this->storeSyncCursor($watermark);
+
+            // Removal sweep (S-anilist-37 / phlix-anilist-050): ONLY a fully
+            // covered FULL walk has seen the complete upstream set, so only
+            // here may a stamp the walk never witnessed be retracted. Delta
+            // walks, capped walks and API-faulted walks must never sweep —
+            // their pages are not proof of absence. Runs AFTER the cursor
+            // store, owns its own fault handling, and never sleeps: the
+            // S-17 cursor and pacing laws are untouched.
+            if ($fullSetTrusted === true) {
+                $this->convergeRemovedEntries();
+            }
         }
 
         $this->logger->info('AniList: watchlist sync completed', [
@@ -3794,8 +3891,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             $pageMalIds = [];
             foreach ($entries as $entry) {
                 $entryMedia = $entry['media'] ?? null;
-                if (is_array($entryMedia) === true && is_int($entryMedia['idMal'] ?? null) === true) {
-                    $pageMalIds[(int) $entryMedia['idMal']] = true;
+                if (is_array($entryMedia) === true) {
+                    // Witness this entry as present upstream regardless of
+                    // whether it resolves locally — the full-walk removal
+                    // sweep (S-anilist-37) treats both identities as survival
+                    // proof, and a MAL binding may be absent while the list
+                    // entry itself is plainly there.
+                    if (is_int($entryMedia['idMal'] ?? null) === true) {
+                        $pageMalIds[(int) $entryMedia['idMal']] = true;
+                        $this->walkSeenMalIds[(int) $entryMedia['idMal']] = true;
+                    }
+                    if (is_int($entryMedia['id'] ?? null) === true) {
+                        $this->walkSeenAnilistIds[(int) $entryMedia['id']] = true;
+                    }
                 }
             }
             $pageRows = $this->resolveMediaItemRowsByMalIds(array_keys($pageMalIds));
@@ -4141,6 +4249,146 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         return $this->itemRepository->findManyByMetadataField('mal_id', $malIds);
+    }
+
+    /**
+     * Removal convergence for deleted upstream entries (S-anilist-37 /
+     * phlix-anilist-050).
+     *
+     * The walk only WRITES entries it meets; a list entry deleted upstream
+     * simply stops appearing, and the merge law (phlix-anilist-020 lineage)
+     * is that empty values never clear — so a cleared AniList list left the
+     * local mirror asserting a membership the plugin never syncs away. Dialed
+     * ONLY from a fully covered FULL walk (the caller owns the trust gate —
+     * delta pages prove nothing by absence): every row still stamped with a
+     * synced `anilist_status` whose mal_id AND anilist_id the walk never
+     * witnessed is gone upstream, and its mirrored status is retracted.
+     *
+     * Scope of the retraction is exactly `anilist_status`. The identity cache
+     * (`anilist_id`) and the value fields (score, score_format, progress)
+     * survive: the id is stable identity, not a membership claim, and
+     * re-adding upstream rewrites the rest authoritatively.
+     *
+     * Candidates come through the same probed host seam as the batch
+     * reverse-lookup ({@see hostSetLookupByMalIds()} posture). A host without
+     * it cannot enumerate stamps, so the sweep degrades behind a latched
+     * warning — today's phlix-server master is exactly such a host (the
+     * requested `findManyByMetadataField` seam is not in its release matrix
+     * yet); legacy stamps converge the moment it lands. A row carrying NEITHER
+     * id is unverifiable and stays untouched: absence of proof is not proof
+     * of absence. Never throws — the cursor store has already run, and this
+     * convergence is enhancement, not a crash surface for the tick.
+     *
+     * @return void
+     */
+    private function convergeRemovedEntries(): void
+    {
+        if ($this->itemRepository === null) {
+            return;
+        }
+
+        try {
+            $candidates = $this->hostSetLookupByStatuses(self::SYNC_STATUSES);
+            if ($candidates === null) {
+                if ($this->removalDegradeLogged === false) {
+                    $this->removalDegradeLogged = true;
+                    $this->logger->warning(
+                        'AniList: removed-entry convergence skipped; the host metadata set-lookup seam is unavailable'
+                    );
+                }
+
+                return;
+            }
+
+            $removed = 0;
+            // The seam's declared row shape is trusted (the same contract
+            // resolveMediaItemRowsByMalIds consumes); anything the seam
+            // materially gets wrong travels to the catch below.
+            foreach ($candidates as $candidate) {
+                $mediaItemId = $candidate['id'] ?? null;
+                if (!is_string($mediaItemId) || $mediaItemId === '') {
+                    continue;
+                }
+
+                $carried = is_array($candidate['metadata'] ?? null) ? $candidate['metadata'] : [];
+
+                $malId = is_int($carried['mal_id'] ?? null) ? $carried['mal_id'] : null;
+                $anilistId = is_int($carried['anilist_id'] ?? null) ? $carried['anilist_id'] : null;
+
+                if (
+                    ($malId !== null && isset($this->walkSeenMalIds[$malId]))
+                    || ($anilistId !== null && isset($this->walkSeenAnilistIds[$anilistId]))
+                ) {
+                    continue; // witnessed upstream this walk — it survives
+                }
+
+                if ($malId === null && $anilistId === null) {
+                    // No identity the walk could have matched: this stamp
+                    // cannot be proven absent, so it is left as found.
+                    $this->logger->debug('AniList: removed-entry convergence left an unverifiable stamped row', [
+                        'media_item_id' => $mediaItemId,
+                    ]);
+                    continue;
+                }
+
+                $retracted = $this->updateMediaItemMetadata(
+                    $mediaItemId,
+                    [],
+                    false,
+                    $carried,
+                    ['anilist_status']
+                );
+                if ($retracted === true) {
+                    $removed++;
+                    $this->logger->debug('AniList: mirrored watchlist status cleared for a removed upstream entry', [
+                        'media_item_id' => $mediaItemId,
+                        'mal_id' => $malId,
+                        'anilist_id' => $anilistId,
+                    ]);
+                }
+            }
+
+            if ($removed > 0) {
+                $this->logger->info('AniList: removed watchlist entries converged', [
+                    'count' => $removed,
+                ]);
+            }
+        } catch (\Throwable $e) {
+            // A faulted enumeration is a degrade, not a tick failure: report
+            // it once per enable cycle through the same latch.
+            if ($this->removalDegradeLogged === false) {
+                $this->removalDegradeLogged = true;
+                $this->logger->warning(
+                    'AniList: removed-entry convergence failed; mirrored statuses were not cleared',
+                    ['error' => $e->getMessage()]
+                );
+            }
+        }
+    }
+
+    /**
+     * Enumerate rows whose metadata carries any of the given synced statuses,
+     * through the probed host set-lookup seam (S-anilist-37). Mirrors
+     * {@see hostSetLookupByMalIds()} posture exactly: null when the wired
+     * repository lacks the seam (the caller degrades); faults travel to the
+     * caller's catch.
+     *
+     * @param list<string> $statuses
+     *
+     * @return list<array<string, mixed>>|null Matching rows, or null when the
+     *                                         host lacks the seam
+     */
+    protected function hostSetLookupByStatuses(array $statuses): ?array
+    {
+        if ($this->itemRepository === null) {
+            return null;
+        }
+
+        if (method_exists($this->itemRepository, 'findManyByMetadataField') === false) {
+            return null;
+        }
+
+        return $this->itemRepository->findManyByMetadataField('anilist_status', $statuses);
     }
 
     /**
