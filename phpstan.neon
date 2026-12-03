@@ -5,6 +5,7 @@ parameters:
     level: 9
     paths:
         - src
+        - tests
     # Host-supplied classes (the phlix-server library repo and the Workerman
     # runtime) are not in this plugin's vendor tree — they exist only inside a
     # host worker process. Analysis-only stubs under tests/Stub/ mirror their
@@ -13,6 +14,10 @@ parameters:
     # (tests/Stub/ has no psr-4 mapping) and are signature mirrors, not mocks;
     # drift between a stub and the host class is a bug in the stub. Posture
     # follows the phlix-plugin-anidb precedent: stubs cure, zero suppressions.
+    # The tests tree is analysed alongside src (S-anilist-03 / finding 045):
+    # a 15k-line suite that never sees a type-checker is where double/surface
+    # rot hides — the Stub mirror contract is policed at runtime by
+    # tests/Unit/AniListStubDriftTest and statically by this run.
     bootstrapFiles:
         - vendor/autoload.php
         - tests/Stub/MediaItem.php

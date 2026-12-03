@@ -42,10 +42,13 @@ jobs:
           coverage-reports: ./coverage.xml
 
       - name: Run PHPStan
-        run: vendor/bin/phpstan analyse src --level=9
+        run: vendor/bin/phpstan analyse src tests --level=9
 
       - name: Run PHPCS
         run: vendor/bin/phpcs src --standard=PSR12
+
+      - name: Run PHPCS (tests)
+        run: vendor/bin/phpcs tests --standard=phpcs-tests.xml
 
   # S246 — this repository had NO security audit gate at all. On 2026-08-06 a
   # HIGH advisory (CVE-2026-67434, OS command injection, GHSA-hmqg-cxww-wqhq)

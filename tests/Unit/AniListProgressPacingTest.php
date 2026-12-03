@@ -87,6 +87,23 @@ final class AniListProgressPacingTest extends TestCase
         return $prop->getValue($obj);
     }
 
+    /**
+     * Typed boundary for reflection reads that the test indexes or counts —
+     * narrowing happens with a real is_array check, never a phpdoc override.
+     *
+     * @return array<mixed, mixed>
+     */
+    private function getArrayProp(object $obj, string $name): array
+    {
+        $value = $this->getProp($obj, $name);
+
+        if (!is_array($value)) {
+            $this->fail(sprintf('reflected property %s must be an array, got %s', $name, get_debug_type($value)));
+        }
+
+        return $value;
+    }
+
     private function invokePrivate(object $obj, string $name, mixed ...$args): mixed
     {
         $method = new \ReflectionMethod(AniListPlugin::class, $name);
@@ -99,31 +116,9 @@ final class AniListProgressPacingTest extends TestCase
      * Plugin spy recording every one-shot arm through the protected seam;
      * addRepeatingTimer returns null so no periodic chain ever starts.
      */
-    private function makeArmedSpy(): AniListPlugin
+    private function makeArmedSpy(): ProgressArmedSpyPlugin
     {
-        return new class extends AniListPlugin {
-            /** @var list<callable> */
-            public array $oneShotArms = [];
-
-            public bool $armSucceeds = true;
-
-            protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
-            {
-                $this->oneShotArms[] = $callback;
-
-                return $this->armSucceeds;
-            }
-
-            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
-            {
-                return null;
-            }
-
-            protected function budgetSlotPath(): ?string
-            {
-                return null;
-            }
-        };
+        return new ProgressArmedSpyPlugin();
     }
 
     /**
@@ -131,67 +126,9 @@ final class AniListProgressPacingTest extends TestCase
      * HTTP — the transport double throws, so any accidental dial explodes
      * instead of silently passing.
      */
-    private function makeFakeApi(string $viewerName = 'user'): AniListApi
+    private function makeFakeApi(string $viewerName = 'user'): ProgressFakeApi
     {
-        $http = new class implements HttpClientInterface {
-            public function post(string $url, array $data, array $headers = []): array
-            {
-                throw new \LogicException('progress/pacing tests must never dial HTTP');
-            }
-
-            public function get(string $url, array $params = [], array $headers = []): array
-            {
-                throw new \LogicException('progress/pacing tests must never dial HTTP');
-            }
-        };
-
-        return new class ($http, $viewerName) extends AniListApi {
-            /** @var list<int> */
-            public array $saveOrder = [];
-            /** @var list<int> */
-            public array $saveEpisodes = [];
-
-            public int $viewerCalls = 0;
-            public int $probeCalls = 0;
-            public bool $throwOnProbe = false;
-
-            public ?int $probeResult = null;
-
-            public function __construct(HttpClientInterface $http, public string $viewerName = 'user')
-            {
-                parent::__construct($http);
-            }
-
-            public function viewer(): ?array
-            {
-                $this->viewerCalls++;
-
-                return ['id' => 7, 'name' => $this->viewerName];
-            }
-
-            public function getMediaListProgress(int $mediaId): ?int
-            {
-                $this->probeCalls++;
-
-                if ($this->throwOnProbe === true) {
-                    throw new \RuntimeException('probe exploded');
-                }
-
-                return $this->probeResult;
-            }
-
-            public function saveEpisodeProgress(
-                int $mediaId,
-                int $episode,
-                ?int $score = null,
-                ?string $status = null
-            ): array {
-                $this->saveOrder[] = $mediaId;
-                $this->saveEpisodes[] = $episode;
-
-                return ['id' => 1, 'mediaId' => $mediaId, 'progress' => $episode];
-            }
-        };
+        return new ProgressFakeApi(new ProgressPacingUnusedHttp(), $viewerName);
     }
 
     /**
@@ -199,6 +136,8 @@ final class AniListProgressPacingTest extends TestCase
      * viewer), enabled master flag, one-episode media row for the event path.
      *
      * @param array<string, mixed> $rowOverrides
+     *
+     * @return array{0: ProgressArmedSpyPlugin, 1: ProgressFakeApi, 2: RecordingAniListLogger, 3: ItemRepository}
      */
     private function makeWiredPlugin(array $rowOverrides = []): array
     {
@@ -367,8 +306,8 @@ final class AniListProgressPacingTest extends TestCase
 
         $this->invokePrivate($plugin, 'enqueueProgressSync', 101, 3);
 
-        $this->assertCount(100, $this->getProp($plugin, 'progressQueue'), 'cap holds');
-        $this->assertArrayNotHasKey(101, $this->getProp($plugin, 'progressQueue'));
+        $this->assertCount(100, $this->getArrayProp($plugin, 'progressQueue'), 'cap holds');
+        $this->assertArrayNotHasKey(101, $this->getArrayProp($plugin, 'progressQueue'));
         $this->assertTrue(
             $logger->hasRecord('warning', 'AniList: progress queue full, dropping write'),
             'the drop is loud'
@@ -378,7 +317,8 @@ final class AniListProgressPacingTest extends TestCase
         // it would lose the newest episode of a series already being tracked.
         $this->invokePrivate($plugin, 'enqueueProgressSync', 50, 9);
 
-        $this->assertSame(9, $this->getProp($plugin, 'progressQueue')[50]);
+        $queue = $this->getArrayProp($plugin, 'progressQueue');
+        $this->assertSame(9, $queue[50]);
         $this->assertSame([], $api->saveOrder);
     }
 
@@ -475,7 +415,7 @@ final class AniListProgressPacingTest extends TestCase
      * real clock), so a test can plant a future next-allowed and starve the
      * pairing check's claim — or let the first claim grant freely.
      *
-     * @return array{0: AniListPlugin, 1: AniListApi, 2: RecordingAniListLogger}
+     * @return array{0: ProgressLedgerSpyPlugin, 1: ProgressFakeApi, 2: RecordingAniListLogger}
      */
     private function makeLedgerSpyPlugin(string $viewerName = 'user'): array
     {
@@ -483,32 +423,7 @@ final class AniListProgressPacingTest extends TestCase
         $this->ledgerDirs[] = $dir;
         mkdir($dir, 0700, true);
 
-        $plugin = new class ($dir) extends AniListPlugin {
-            /** @var list<callable> */
-            public array $oneShotArms = [];
-
-            public function __construct(public string $ledgerDir)
-            {
-                parent::__construct();
-            }
-
-            protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
-            {
-                $this->oneShotArms[] = $callback;
-
-                return true;
-            }
-
-            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
-            {
-                return null;
-            }
-
-            protected function syncLockDir(): string
-            {
-                return $this->ledgerDir;
-            }
-        };
+        $plugin = new ProgressLedgerSpyPlugin($dir);
 
         $api = $this->makeFakeApi($viewerName);
         $logger = new RecordingAniListLogger();
@@ -696,38 +611,185 @@ final class AniListProgressPacingTest extends TestCase
      * Pacing spy: the two runtime questions (can we yield? / block n) sit
      * behind the protected seams added for phlix-anilist-040.
      */
-    private function makePacingSpy(bool $cooperative, LoggerInterface $logger): AniListPlugin
+    private function makePacingSpy(bool $cooperative, LoggerInterface $logger): ProgressPacingSpyPlugin
     {
-        return new class ($cooperative, $logger) extends AniListPlugin {
-            /** @var list<float> */
-            public array $coopArgs = [];
-            /** @var list<float> */
-            public array $microSleeps = [];
+        return new ProgressPacingSpyPlugin($cooperative, $logger);
+    }
+}
 
-            public function __construct(
-                private readonly bool $cooperative,
-                LoggerInterface $logger
-            ) {
-                parent::__construct(logger: $logger);
-            }
+/**
+ * Timer-seam spy recording every one-shot arm (phlix-anilist-006 posture);
+ * named so the widened phpstan run sees the recorded members statically.
+ */
+final class ProgressArmedSpyPlugin extends AniListPlugin
+{
+    /** @var list<callable> */
+    public array $oneShotArms = [];
 
-            /** Public shim so the test may drive the protected pageSleep(). */
-            public function pace(float $seconds): void
-            {
-                $this->pageSleep($seconds);
-            }
+    public bool $armSucceeds = true;
 
-            protected function cooperativeSleepAvailable(float $seconds): bool
-            {
-                $this->coopArgs[] = $seconds;
+    protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
+    {
+        $this->oneShotArms[] = $callback;
 
-                return $this->cooperative;
-            }
+        return $this->armSucceeds;
+    }
 
-            protected function microSleep(float $seconds): void
-            {
-                $this->microSleeps[] = $seconds;
-            }
-        };
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+    {
+        return null;
+    }
+
+    protected function budgetSlotPath(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * Transport double that explodes on any dial — the "event path performs zero
+ * outbound calls" law is only honest if HTTP is unreachable by construction.
+ */
+final class ProgressPacingUnusedHttp implements HttpClientInterface
+{
+    public function post(string $url, array $data, array $headers = []): array
+    {
+        throw new \LogicException('progress/pacing tests must never dial HTTP');
+    }
+
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        throw new \LogicException('progress/pacing tests must never dial HTTP');
+    }
+}
+
+/**
+ * API double whose three sync entry points count calls and never reach the
+ * transport. viewer() narrows its native return to non-null covariance: the
+ * double always answers with a viewer payload.
+ */
+final class ProgressFakeApi extends AniListApi
+{
+    /** @var list<int> */
+    public array $saveOrder = [];
+
+    /** @var list<int> */
+    public array $saveEpisodes = [];
+
+    public int $viewerCalls = 0;
+
+    public int $probeCalls = 0;
+
+    public bool $throwOnProbe = false;
+
+    public ?int $probeResult = null;
+
+    public function __construct(HttpClientInterface $http, public string $viewerName = 'user')
+    {
+        parent::__construct($http);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function viewer(): array
+    {
+        $this->viewerCalls++;
+
+        return ['id' => 7, 'name' => $this->viewerName];
+    }
+
+    public function getMediaListProgress(int $mediaId): ?int
+    {
+        $this->probeCalls++;
+
+        if ($this->throwOnProbe === true) {
+            throw new \RuntimeException('probe exploded');
+        }
+
+        return $this->probeResult;
+    }
+
+    public function saveEpisodeProgress(
+        int $mediaId,
+        int $episode,
+        ?int $score = null,
+        ?string $status = null
+    ): array {
+        $this->saveOrder[] = $mediaId;
+        $this->saveEpisodes[] = $episode;
+
+        return ['id' => 1, 'mediaId' => $mediaId, 'progress' => $episode];
+    }
+}
+
+/**
+ * Ledger-on spy: same timer-seam posture as ProgressArmedSpyPlugin, but the
+ * shared budget slot lives in a scratch directory so tests can plant a
+ * future next-allowed and starve claims.
+ */
+final class ProgressLedgerSpyPlugin extends AniListPlugin
+{
+    /** @var list<callable> */
+    public array $oneShotArms = [];
+
+    public function __construct(public string $ledgerDir)
+    {
+        parent::__construct();
+    }
+
+    protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
+    {
+        $this->oneShotArms[] = $callback;
+
+        return true;
+    }
+
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+    {
+        return null;
+    }
+
+    protected function syncLockDir(): string
+    {
+        return $this->ledgerDir;
+    }
+}
+
+/**
+ * Pacing spy: the two runtime questions (can we yield? / block n) sit behind
+ * the protected seams added for phlix-anilist-040.
+ */
+final class ProgressPacingSpyPlugin extends AniListPlugin
+{
+    /** @var list<float> */
+    public array $coopArgs = [];
+
+    /** @var list<float> */
+    public array $microSleeps = [];
+
+    public function __construct(
+        private readonly bool $cooperative,
+        LoggerInterface $logger
+    ) {
+        parent::__construct(logger: $logger);
+    }
+
+    /** Public shim so the test may drive the protected pageSleep(). */
+    public function pace(float $seconds): void
+    {
+        $this->pageSleep($seconds);
+    }
+
+    protected function cooperativeSleepAvailable(float $seconds): bool
+    {
+        $this->coopArgs[] = $seconds;
+
+        return $this->cooperative;
+    }
+
+    protected function microSleep(float $seconds): void
+    {
+        $this->microSleeps[] = $seconds;
     }
 }

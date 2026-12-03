@@ -94,50 +94,9 @@ final class AniListPeriodicSyncTest extends TestCase
      * finding #1's repro — with enabled=false the sync tick must never reach
      * it.
      */
-    private function countingApi(): AniListApi
+    private function countingApi(): PeriodicCountingApi
     {
-        return new class extends AniListApi {
-            public int $listCalls = 0;
-
-            public function __construct()
-            {
-                $http = new class implements HttpClientInterface {
-                    public function post(string $url, array $data, array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-
-                    public function get(string $url, array $params = [], array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-                };
-                parent::__construct($http, 'test-token', new NullLogger());
-            }
-
-            /**
-             * phlix-anilist-022 pairing check: the token owns the account
-             * these tests configure, so the walk is not refused by the guard.
-             *
-             * @return array<array-key, mixed>
-             */
-            public function viewer(): ?array
-            {
-                return ['id' => 7, 'name' => 'testuser'];
-            }
-
-            /**
-             * @param string|null $status
-             *
-             * @return list<array<string, mixed>>
-             */
-            public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
-            {
-                $this->listCalls++;
-
-                return [];
-            }
-        };
+        return new PeriodicCountingApi();
     }
 
     /**
@@ -289,8 +248,10 @@ final class AniListPeriodicSyncTest extends TestCase
         $this->assertNull($this->getProp($plugin, 'api'));
 
         $this->invoke($plugin, 'ensureApi');
-        $rebuilt = $this->getProp($plugin, 'api');
-        $this->assertNotNull($rebuilt, 'the next call must lazily rebuild on the new token');
+        $rebuilt = (new \ReflectionProperty(AniListPlugin::class, 'api'))->getValue($plugin);
+        if (!$rebuilt instanceof AniListApi) {
+            $this->fail('the next call must lazily rebuild on the new token');
+        }
 
         $token = new \ReflectionProperty(AniListApi::class, 'accessToken');
         $token->setAccessible(true);
@@ -351,6 +312,9 @@ final class AniListPeriodicSyncTest extends TestCase
 
         $this->assertCount(1, $repo->updateCalls);
         $written = $repo->updateCalls[0]['data']['metadata_json'];
+        if (!is_array($written)) {
+            $this->fail('the persisted metadata_json column must be an array');
+        }
 
         if ($expected === null) {
             // An unusable score contributes NOTHING — the merge law at
@@ -383,6 +347,10 @@ final class AniListPeriodicSyncTest extends TestCase
         ]);
 
         $written = $repo->updateCalls[0]['data']['metadata_json'];
+        if (!is_array($written)) {
+            $this->fail('the persisted metadata_json column must be an array');
+        }
+
         $this->assertSame(8.5, $written['anilist_score']);
         $this->assertSame('POINT_10_DECIMAL', $written['anilist_score_format']);
     }
@@ -398,6 +366,9 @@ final class AniListPeriodicSyncTest extends TestCase
 
         $entry = ['id' => 99, 'idMal' => 1, 'title' => ['romaji' => $dirtyTitle]];
         $http = new class ($entry) implements HttpClientInterface {
+            /**
+             * @param array<string, mixed> $entry
+             */
             public function __construct(private array $entry)
             {
             }
@@ -443,8 +414,16 @@ final class AniListPeriodicSyncTest extends TestCase
 
         // The stored copy keeps the full scrubbed text (not the log cap):
         $saved = $repo->updateCalls[0]['data']['metadata_json'];
-        $this->assertIsString($saved['title_romaji']);
-        $this->assertStringNotContainsString("\u{202E}", $saved['title_romaji']);
+        if (!is_array($saved)) {
+            $this->fail('the persisted metadata_json column must be an array');
+        }
+
+        $storedTitle = $saved['title_romaji'] ?? null;
+        if (!is_string($storedTitle)) {
+            $this->fail('the stored title column must be a string');
+        }
+
+        $this->assertStringNotContainsString("\u{202E}", $storedTitle);
     }
 
     public function test_progress_sync_log_bounds_the_remote_result(): void
@@ -471,7 +450,7 @@ final class AniListPeriodicSyncTest extends TestCase
              *
              * @return array<array-key, mixed>
              */
-            public function viewer(): ?array
+            public function viewer(): array
             {
                 return ['id' => 7, 'name' => 'testuser'];
             }
@@ -549,32 +528,9 @@ final class AniListPeriodicSyncTest extends TestCase
      * $this, so the override observes arming and removal in a test process
      * where the real Workerman\Timer class does not exist.
      */
-    private function makeTimerSpyPlugin(bool $enabled): object
+    private function makeTimerSpyPlugin(bool $enabled): PeriodicTimerSpyPlugin
     {
-        $plugin = new class extends AniListPlugin {
-            /** @var list<int> */
-            public array $arms = [];
-
-            protected function budgetSlotPath(): ?string
-            {
-                return null; // ledger-off venue
-            }
-
-            /** @var list<int> */
-            public array $removals = [];
-
-            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
-            {
-                $this->arms[] = $intervalSeconds;
-
-                return 777;
-            }
-
-            protected function removeRepeatingTimer(int $timerId): void
-            {
-                $this->removals[] = $timerId;
-            }
-        };
+        $plugin = new PeriodicTimerSpyPlugin();
 
         $this->setProp($plugin, 'settings', new AniListSettings(
             accessToken: 'test-token',
@@ -668,5 +624,88 @@ final class AniListPeriodicSyncTest extends TestCase
         $this->assertTrue($ref->getMethod('addRepeatingTimer')->isProtected());
         $this->assertTrue($ref->hasMethod('removeRepeatingTimer'));
         $this->assertTrue($ref->getMethod('removeRepeatingTimer')->isProtected());
+    }
+}
+
+/**
+ * Transport double that explodes on any dial — the periodic tests observe
+ * API-level counters, never HTTP.
+ */
+final class PeriodicUnusedHttp implements HttpClientInterface
+{
+    public function post(string $url, array $data, array $headers = []): array
+    {
+        throw new \LogicException('unused double');
+    }
+
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        throw new \LogicException('unused double');
+    }
+}
+
+/**
+ * AniList API double counting list fetches (finding #1 repro control).
+ * viewer() narrows its native return to non-null covariance: the token owns
+ * the configured account (phlix-anilist-022 pairing), so the walk is
+ * exercised past the guard, not by refusing at it.
+ */
+final class PeriodicCountingApi extends AniListApi
+{
+    public int $listCalls = 0;
+
+    public function __construct()
+    {
+        parent::__construct(new PeriodicUnusedHttp(), 'test-token', new NullLogger());
+    }
+
+    /**
+     * @return array<array-key, mixed>
+     */
+    public function viewer(): array
+    {
+        return ['id' => 7, 'name' => 'testuser'];
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
+    {
+        $this->listCalls++;
+
+        return [];
+    }
+}
+
+/**
+ * Plugin subclass whose Workerman timer operations are replaced with
+ * recorders. The parent class's private code path calls the seams through
+ * $this, so the override observes arming and removal in a test process
+ * where the real Workerman\Timer class does not exist.
+ */
+final class PeriodicTimerSpyPlugin extends AniListPlugin
+{
+    /** @var list<int> */
+    public array $arms = [];
+
+    /** @var list<int> */
+    public array $removals = [];
+
+    protected function budgetSlotPath(): ?string
+    {
+        return null; // ledger-off venue
+    }
+
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): int
+    {
+        $this->arms[] = $intervalSeconds;
+
+        return 777;
+    }
+
+    protected function removeRepeatingTimer(int $timerId): void
+    {
+        $this->removals[] = $timerId;
     }
 }

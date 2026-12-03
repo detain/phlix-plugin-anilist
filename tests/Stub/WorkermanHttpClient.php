@@ -27,9 +27,13 @@ namespace Workerman\Http;
 class Client
 {
     /**
+     * The vendor Client retains its constructor options (they seed every
+     * request); the mirror promotes them so the parameter is genuinely
+     * used rather than discarded.
+     *
      * @param array<string, mixed> $options
      */
-    public function __construct(array $options = [])
+    public function __construct(public array $options = [])
     {
         throw new \LogicException('PHPStan analysis-only stub; never called at runtime.');
     }

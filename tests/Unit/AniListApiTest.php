@@ -36,15 +36,15 @@ final class AniListApiTest extends TestCase
         ];
 
         $http = new MockHttpClient([
-            ['data' => ['Page' => ['media' => $expectedMedia]]]],
-        );
+            ['data' => ['Page' => ['media' => $expectedMedia]]]],);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         $result = $api->searchAnime('Cowboy Bebop');
 
         $this->assertCount(1, $result);
         $this->assertSame(1, $result[0]['id']);
-        $this->assertSame('Cowboy Bebop', $result[0]['title']['romaji']);
+        $title = $this->titleMap($result[0]['title'] ?? null);
+        $this->assertSame('Cowboy Bebop', $title['romaji'] ?? null);
     }
 
     public function testSearchAnimeIncludesAuthHeader(): void
@@ -81,8 +81,7 @@ final class AniListApiTest extends TestCase
         ];
 
         $http = new MockHttpClient([
-            ['data' => ['Page' => ['media' => $expectedMedia]]]],
-        );
+            ['data' => ['Page' => ['media' => $expectedMedia]]]],);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         $result = $api->searchManga('Berserk');
@@ -102,15 +101,15 @@ final class AniListApiTest extends TestCase
         ];
 
         $http = new MockHttpClient([
-            ['data' => ['Media' => $expectedEntry]]],
-        );
+            ['data' => ['Media' => $expectedEntry]]],);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         $result = $api->getMediaById(1);
 
         $this->assertNotNull($result);
         $this->assertSame(1, $result['id']);
-        $this->assertSame('Cowboy Bebop', $result['title']['romaji']);
+        $title = $this->titleMap($result['title'] ?? null);
+        $this->assertSame('Cowboy Bebop', $title['romaji'] ?? null);
     }
 
     public function testGetMediaByIdReturnsNullWhenNotFound(): void
@@ -133,8 +132,7 @@ final class AniListApiTest extends TestCase
         ];
 
         $http = new MockHttpClient([
-            ['data' => ['Media' => $expectedEntry]]],
-        );
+            ['data' => ['Media' => $expectedEntry]]],);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         $result = $api->getMediaByMalId(1);
@@ -161,8 +159,7 @@ final class AniListApiTest extends TestCase
         ];
 
         $http = new MockHttpClient([
-            ['data' => ['Page' => ['mediaList' => $expectedList]]]],
-        );
+            ['data' => ['Page' => ['mediaList' => $expectedList]]]],);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         $result = $api->getUserAnimeList('testuser', 'CURRENT');
@@ -183,8 +180,7 @@ final class AniListApiTest extends TestCase
         ];
 
         $http = new MockHttpClient([
-            ['data' => ['SaveMediaListEntry' => $expectedResponse]]],
-        );
+            ['data' => ['SaveMediaListEntry' => $expectedResponse]]],);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         $result = $api->saveEpisodeProgress(1, 5);
@@ -237,8 +233,7 @@ final class AniListApiTest extends TestCase
         ];
 
         $http = new MockHttpClient([
-            ['data' => ['Page' => ['mediaList' => $expectedList]]]],
-        );
+            ['data' => ['Page' => ['mediaList' => $expectedList]]]],);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         $result = $api->getUserMangaList('testuser', 'COMPLETED');
@@ -264,8 +259,7 @@ final class AniListApiTest extends TestCase
         ];
 
         $http = new MockHttpClient([
-            ['data' => ['Page' => ['mediaList' => $expectedList]]]],
-        );
+            ['data' => ['Page' => ['mediaList' => $expectedList]]]],);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         $result = $api->getUserMangaList('testuser');
@@ -280,8 +274,7 @@ final class AniListApiTest extends TestCase
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
         $api->toggleFavorite(42, 'ANIME');
 
-        /** @var string $mutation */
-        $mutation = (string) $http->lastData['query'];
+        $mutation = $this->queryOf($http);
         $operation = self::parseMutationOperation($mutation);
         $types = self::recordedSchemaTypes();
         $anchor = self::recordedToggleFavourite($types);
@@ -506,8 +499,9 @@ final class AniListApiTest extends TestCase
         $this->assertSame('COMPLETED', $result['status']);
 
         // Verify the mutation includes the optional variables
-        $this->assertSame(90, $http->lastData['variables']['score']);
-        $this->assertSame('COMPLETED', $http->lastData['variables']['status']);
+        $sentVariables = $this->variablesOf($http);
+        $this->assertSame(90, $sentVariables['score'] ?? null);
+        $this->assertSame('COMPLETED', $sentVariables['status'] ?? null);
     }
 
     public function testAniListApiExceptionCanBeThrownAndCaught(): void
@@ -678,7 +672,7 @@ final class AniListApiTest extends TestCase
 
         $api->getUserMangaList('testuser');
 
-        $query = (string) ($http->lastData['query'] ?? '');
+        $query = $this->queryOf($http);
         $this->assertStringContainsString('mediaList(userName: $userName', $query);
         $this->assertStringContainsString('sort: [MEDIA_ID]', $query);
     }
@@ -691,7 +685,10 @@ final class AniListApiTest extends TestCase
      */
     public function testMediaSelectionCarriesNoDeadTypeMeanScoreOrRelations(): void
     {
-        $selection = (string) (new \ReflectionClass(AniListApi::class))->getConstant('MEDIA_FIELDS');
+        $selection = (new \ReflectionClass(AniListApi::class))->getConstant('MEDIA_FIELDS');
+        if (!is_string($selection)) {
+            $this->fail('MEDIA_FIELDS must be a string constant');
+        }
 
         $this->assertDoesNotMatchRegularExpression(
             '/\b(type|meanScore|relations|relationType)\b/',
@@ -707,7 +704,7 @@ final class AniListApiTest extends TestCase
         // And the pruned names must not ride a dispatched query either.
         $http = new MockHttpClient([['data' => ['Media' => []]]]);
         (new AniListApi($http, self::ACCESS_TOKEN, new NullLogger()))->getMediaById(1);
-        $query = (string) ($http->lastData['query'] ?? '');
+        $query = $this->queryOf($http);
         $this->assertDoesNotMatchRegularExpression('/\b(meanScore|relations|relationType)\b/', $query);
         $this->assertDoesNotMatchRegularExpression('/\btype\b/', $query);
         $this->assertStringContainsString('nextAiringEpisode { episode airingAt }', $query);
@@ -723,7 +720,6 @@ final class AniListApiTest extends TestCase
      */
     public function testUserListSelectionsCarryOnlyTheFieldsTheWalkConsumes(): void
     {
-        /** @var array<string, \Closure(AniListApi): array> $twins */
         $twins = [
             'getUserAnimeList' => static fn (AniListApi $api): array => $api->getUserAnimeList('testuser'),
             'getUserMangaList' => static fn (AniListApi $api): array => $api->getUserMangaList('testuser'),
@@ -732,7 +728,7 @@ final class AniListApiTest extends TestCase
         foreach ($twins as $name => $call) {
             $http = new MockHttpClient([['data' => ['Page' => ['mediaList' => []]]]]);
             $call(new AniListApi($http, self::ACCESS_TOKEN, new NullLogger()));
-            $query = (string) ($http->lastData['query'] ?? '');
+            $query = $this->queryOf($http);
 
             $this->assertDoesNotMatchRegularExpression(
                 '/\b(repeat|notes|startedAt|completedAt|progressVolumes)\b/',
@@ -840,7 +836,6 @@ final class AniListApiTest extends TestCase
         $http = new MockHttpClient([['data' => ['Page' => ['media' => [], 'mediaList' => []]]]]);
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
-        /** @var array<string, \Closure(int, int): void> $sites */
         $sites = [
             'searchAnime' => static fn (int $page, int $perPage) => $api->searchAnime('Test', $page, $perPage),
             'searchManga' => static fn (int $page, int $perPage) => $api->searchManga('Test', $page, $perPage),
@@ -884,12 +879,14 @@ final class AniListApiTest extends TestCase
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         $api->searchAnime('Test');
-        $this->assertSame(1, $http->lastData['variables']['page']);
-        $this->assertSame(25, $http->lastData['variables']['perPage']);
+        $searched = $this->variablesOf($http);
+        $this->assertSame(1, $searched['page'] ?? null);
+        $this->assertSame(25, $searched['perPage'] ?? null);
 
         $api->getUserAnimeList('testuser');
-        $this->assertSame(1, $http->lastData['variables']['page']);
-        $this->assertSame(50, $http->lastData['variables']['perPage']);
+        $listed = $this->variablesOf($http);
+        $this->assertSame(1, $listed['page'] ?? null);
+        $this->assertSame(50, $listed['perPage'] ?? null);
     }
 
     // ---------------------------------------------------------------
@@ -1011,6 +1008,49 @@ final class AniListApiTest extends TestCase
     }
 
     /**
+     * Boundary read of the query text carried by the dispatched payload.
+     */
+    private function queryOf(MockHttpClient $http): string
+    {
+        $query = $http->lastData['query'] ?? null;
+        if (!is_string($query)) {
+            $this->fail('the dispatched payload must carry a string query, got ' . get_debug_type($query));
+        }
+
+        return $query;
+    }
+
+    /**
+     * Boundary read of the variables map carried by the dispatched payload.
+     *
+     * @return array<mixed, mixed>
+     */
+    private function variablesOf(MockHttpClient $http): array
+    {
+        $variables = $http->lastData['variables'] ?? null;
+        if (!is_array($variables)) {
+            $this->fail('the dispatched payload must carry a variables map, got ' . get_debug_type($variables));
+        }
+
+        return $variables;
+    }
+
+    /**
+     * Boundary read of a projected media title: the wire shape is untyped
+     * JSON, so the title map is narrowed through here (fail loud on drift).
+     *
+     * @return array<mixed, mixed>
+     */
+    private function titleMap(mixed $node): array
+    {
+        if (!is_array($node)) {
+            $this->fail('a projected media entry must carry a title map, got ' . get_debug_type($node));
+        }
+
+        return $node;
+    }
+
+    /**
      * Parse the emitted operation: named `mutation Op($v: T, ...) { Field(a:
      * $v, ...) { field-only selection } }`.
      *
@@ -1020,35 +1060,31 @@ final class AniListApiTest extends TestCase
     private static function parseMutationOperation(string $mutation): array
     {
         $source = trim($mutation);
-        self::assertSame(
-            1,
-            preg_match('/^mutation\s+([A-Za-z0-9_]*)\s*\((.*?)\)\s*\{\s*(.*)$/s', $source, $header),
-            'emitted operation is not a `mutation Name($var: Type, ...) { ... }` the anchor can parse'
-        );
+        if (preg_match('/^mutation\s+([A-Za-z0-9_]*)\s*\((.*?)\)\s*\{\s*(.*)$/s', $source, $header) !== 1) {
+            self::fail('emitted operation is not a `mutation Name($var: Type, ...) { ... }` the anchor can parse');
+        }
 
         $variables = [];
-        foreach (array_filter(array_map('trim', explode(',', $header[2])), 'strlen') as $declaration) {
-            self::assertSame(
-                1,
-                preg_match('/^\$([A-Za-z0-9_]+):\s*([A-Za-z0-9_!]+)$/', $declaration, $match),
-                'variable declaration outside the anchor grammar: ' . $declaration
-            );
+        $declarations = array_filter(array_map('trim', explode(',', $header[2])), static fn (string $line): bool => $line !== '');
+        foreach ($declarations as $declaration) {
+            if (preg_match('/^\$([A-Za-z0-9_]+):\s*([A-Za-z0-9_!]+)$/', $declaration, $match) !== 1) {
+                self::fail('variable declaration outside the anchor grammar: ' . $declaration);
+            }
+
             $variables[$match[1]] = rtrim($match[2], '!');
         }
 
-        self::assertSame(
-            1,
-            preg_match('/\A([A-Za-z0-9_]+)\((.*?)\)\s*\{/s', $header[3], $root),
-            'emitted operation must carry exactly one root field with inline $-variable arguments'
-        );
+        if (preg_match('/\A([A-Za-z0-9_]+)\((.*?)\)\s*\{/s', $header[3], $root) !== 1) {
+            self::fail('emitted operation must carry exactly one root field with inline $-variable arguments');
+        }
 
         $rootArgs = [];
-        foreach (array_filter(array_map('trim', explode(',', $root[2])), 'strlen') as $argument) {
-            self::assertSame(
-                1,
-                preg_match('/\A([A-Za-z0-9_]+):\s*\$([A-Za-z0-9_]+)\z/', $argument, $match),
-                'root-field argument outside the anchor grammar (literal arguments are not checked): ' . $argument
-            );
+        $arguments = array_filter(array_map('trim', explode(',', $root[2])), static fn (string $line): bool => $line !== '');
+        foreach ($arguments as $argument) {
+            if (preg_match('/\A([A-Za-z0-9_]+):\s*\$([A-Za-z0-9_]+)\z/', $argument, $match) !== 1) {
+                self::fail('root-field argument outside the anchor grammar (literal arguments are not checked): ' . $argument);
+            }
+
             $rootArgs[$match[1]] = $match[2];
         }
 
@@ -1062,8 +1098,12 @@ final class AniListApiTest extends TestCase
         );
         $inner = rtrim(substr($rootSelection, 0, -1));
 
-        /** @var list<string> $tokens */
-        $tokens = preg_split('/\s+/', str_replace(['{', '}'], [' { ', ' } '], $inner), -1, PREG_SPLIT_NO_EMPTY) ?? [];
+        $split = preg_split('/\s+/', str_replace(['{', '}'], [' { ', ' } '], $inner), -1, PREG_SPLIT_NO_EMPTY);
+        if (!is_array($split)) {
+            self::fail('tokenising the root selection failed');
+        }
+
+        $tokens = $split;
 
         return [
             'rootField' => $root[1],
@@ -1178,15 +1218,20 @@ final class MockHttpClient implements HttpClientInterface
 {
     public string $lastMethod = '';
     public string $lastUrl = '';
+
+    /** @var array<string, mixed> */
     public array $lastData = [];
+
+    /** @var array<string, string> */
     public array $lastHeaders = [];
 
-    /** @var array<array> */
+    /** @var list<array<string, mixed>> */
     private array $responses;
+
     private int $responseIndex = 0;
 
     /**
-     * @param array<array> $responses Queue of responses to return
+     * @param list<array<string, mixed>> $responses Queue of responses to return
      */
     public function __construct(array $responses = [])
     {
@@ -1216,6 +1261,9 @@ final class MockHttpClient implements HttpClientInterface
         return $this->getNextResponse();
     }
 
+    /**
+     * @return array<string, mixed>
+     */
     private function getNextResponse(): array
     {
         if ($this->responseIndex >= count($this->responses)) {

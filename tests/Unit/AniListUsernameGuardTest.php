@@ -159,7 +159,7 @@ final class AniListUsernameGuardTest extends TestCase
             $http->dispatched = false;
             $api->getUserMangaList($username);
             $this->assertTrue($http->dispatched, "clean username '{$username}' must be dispatched");
-            $this->assertSame($username, $http->lastVariables['userName'] ?? null);
+            $this->assertSame($username, $http->lastVariables['userName']);
         }
     }
 
@@ -262,16 +262,19 @@ final class AniListUsernameGuardTest extends TestCase
         // drifts this shape, this pin reddens before the guard can silently
         // misread the response.
         $viewerField = $this->field($this->typeFields($fixture, 'Query'), 'Viewer');
-        $this->assertSame('OBJECT', $viewerField['type']['kind'] ?? null, 'Query.Viewer must stay the User OBJECT');
-        $this->assertSame('User', $viewerField['type']['name'] ?? null);
+        $viewerType = $this->shape($viewerField['type'] ?? null, 'Query.Viewer type node');
+        $this->assertSame('OBJECT', $viewerType['kind'] ?? null, 'Query.Viewer must stay the User OBJECT');
+        $this->assertSame('User', $viewerType['name'] ?? null);
         foreach (['id' => 'Int', 'name' => 'String'] as $member => $scalar) {
             $userField = $this->field($this->typeFields($fixture, 'User'), $member);
+            $userType = $this->shape($userField['type'] ?? null, "User.{$member} type node");
             $this->assertSame(
                 'NON_NULL',
-                $userField['type']['kind'] ?? null,
+                $userType['kind'] ?? null,
                 "User.{$member} must stay non-null for the guard to read it"
             );
-            $this->assertSame($scalar, $userField['type']['ofType']['name'] ?? null);
+            $ofType = $this->shape($userType['ofType'] ?? null, "User.{$member} ofType node");
+            $this->assertSame($scalar, $ofType['name'] ?? null);
         }
 
         $userFields = $this->fieldNames($this->typeFields($fixture, 'User'));
@@ -288,11 +291,9 @@ final class AniListUsernameGuardTest extends TestCase
             'the Viewer answer follows the token; there is no username variable to spoof'
         );
         $this->assertSame('Bearer tok', $http->lastHeaders['Authorization'] ?? null);
-        $this->assertSame(
-            1,
-            preg_match('/\bquery\s+Viewer\s*\{\s*Viewer\s*\{\s*([^{}]*)\}\s*\}/', $http->lastQuery, $match),
-            'the client must keep selecting exactly Viewer { id name }'
-        );
+        $matched = preg_match('/\bquery\s+Viewer\s*\{\s*Viewer\s*\{\s*([^{}]*)\}\s*\}/', $http->lastQuery, $match);
+        $this->assertSame(1, $matched, 'the client must keep selecting exactly Viewer { id name }');
+
         $selected = preg_split('/\s+/', trim($match[1])) ?: [];
         foreach ($selected as $member) {
             $this->assertContains(
@@ -401,7 +402,12 @@ final class AniListUsernameGuardTest extends TestCase
         $refusal = $this->recordWith($logger, 'token-account check could not run');
         $this->assertNotNull($refusal);
         $this->assertSame('warning', $refusal['level']);
-        $this->assertStringContainsString('token-account check failed', $refusal['context']['error']);
+        $error = $refusal['context']['error'] ?? null;
+        if (!is_string($error)) {
+            $this->fail('the refusal context must carry a string error');
+        }
+
+        $this->assertStringContainsString('token-account check failed', $error);
     }
 
     public function test_watchlist_sync_refuses_an_unauthenticated_token(): void
@@ -475,14 +481,38 @@ final class AniListUsernameGuardTest extends TestCase
     private function typeFields(mixed $fixture, string $typeName): array
     {
         $this->assertIsArray($fixture);
-        /** @var array<array-key, mixed> $data */
-        $data = is_array($fixture['data'] ?? null) === true ? $fixture['data'] : [];
+        $data = $fixture['data'] ?? null;
+        if (!is_array($data)) {
+            return [];
+        }
 
-        return is_array($data[$typeName]['fields'] ?? null) === true ? $data[$typeName]['fields'] : [];
+        $entry = $data[$typeName] ?? null;
+        if (!is_array($entry)) {
+            return [];
+        }
+
+        $fields = $entry['fields'] ?? null;
+
+        return is_array($fields) ? $fields : [];
     }
 
     /**
-     * @param array<array-key, mixed> $fields
+     * Boundary read of one introspection node: the fixture is untyped JSON,
+     * so every nested map is narrowed through here (fail loud on shape drift).
+     *
+     * @return array<mixed, mixed>
+     */
+    private function shape(mixed $node, string $label): array
+    {
+        if (!is_array($node)) {
+            $this->fail($label . ' must be an array, got ' . get_debug_type($node));
+        }
+
+        return $node;
+    }
+
+    /**
+     * @param array<mixed, mixed> $fields
      * @return list<string>
      */
     private function fieldNames(array $fields): array
@@ -498,8 +528,8 @@ final class AniListUsernameGuardTest extends TestCase
     }
 
     /**
-     * @param array<array-key, mixed> $fields
-     * @return array<array-key, mixed>
+     * @param array<mixed, mixed> $fields
+     * @return array<mixed, mixed>
      */
     private function field(array $fields, string $name): array
     {
@@ -590,118 +620,17 @@ final class AniListUsernameGuardTest extends TestCase
         bool $fullPages = false,
         string|null $viewerName = 'animefan',
         bool $viewerThrows = false,
-    ): AniListApi {
-        return new class ($fail, $fullPages, $viewerName, $viewerThrows) extends AniListApi {
-            public int $viewerCalls = 0;
-
-            public int $listCalls = 0;
-
-            public function __construct(
-                private bool $fail,
-                private bool $fullPages,
-                private string|null $viewerName,
-                private bool $viewerThrows,
-            ) {
-                $http = new class implements HttpClientInterface {
-                    public function post(string $url, array $data, array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-
-                    public function get(string $url, array $params = [], array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-                };
-                parent::__construct($http, 'tok', new NullLogger());
-            }
-
-            public function viewer(): ?array
-            {
-                $this->viewerCalls++;
-
-                if ($this->viewerThrows) {
-                    throw new AniListApiException('token-account check failed');
-                }
-
-                return $this->viewerName === null ? null : ['id' => 7, 'name' => $this->viewerName];
-            }
-
-            /**
-             * @return list<array<string, mixed>>
-             */
-            public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
-            {
-                $this->listCalls++;
-
-                if ($this->fail) {
-                    throw new AniListApiException('list fetch failed');
-                }
-
-                // A full page of media-less entries keeps the walk going
-                // until the page cap without touching the repository.
-                return $this->fullPages ? array_fill(0, $perPage, ['media' => null]) : [];
-            }
-        };
+    ): UsernameGuardListApi {
+        return new UsernameGuardListApi($fail, $fullPages, $viewerName, $viewerThrows);
     }
 
     /**
      * Write-back-side client double for the mirror half of the split-brain
      * law: progress paths must never probe or save on a mismatched pairing.
      */
-    private function progressApi(string|null $viewerName = 'animefan'): AniListApi
+    private function progressApi(string|null $viewerName = 'animefan'): UsernameGuardProgressApi
     {
-        return new class ($viewerName) extends AniListApi {
-            public int $viewerCalls = 0;
-
-            public int $probeCalls = 0;
-
-            public int $saveCalls = 0;
-
-            public function __construct(private string|null $viewerName)
-            {
-                $http = new class implements HttpClientInterface {
-                    public function post(string $url, array $data, array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-
-                    public function get(string $url, array $params = [], array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-                };
-                parent::__construct($http, 'tok', new NullLogger());
-            }
-
-            public function viewer(): ?array
-            {
-                $this->viewerCalls++;
-
-                return $this->viewerName === null ? null : ['id' => 7, 'name' => $this->viewerName];
-            }
-
-            public function getMediaListProgress(int $mediaId): ?int
-            {
-                $this->probeCalls++;
-
-                return null;
-            }
-
-            /**
-             * @return array<array-key, mixed>
-             */
-            public function saveEpisodeProgress(
-                int $mediaId,
-                int $episode,
-                ?int $score = null,
-                ?string $status = null
-            ): array {
-                $this->saveCalls++;
-
-                return ['saved' => true];
-            }
-        };
+        return new UsernameGuardProgressApi($viewerName);
     }
 
     private function setProp(object $obj, string $name, mixed $value): void
@@ -740,7 +669,9 @@ final class UsernameGuardRecordingLogger extends AbstractLogger
     public function log($level, $message, array $context = []): void
     {
         $this->records[] = [
-            'level' => (string) $level,
+            'level' => is_string($level)
+                ? $level
+                : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
             'message' => (string) $message,
             'context' => $context,
         ];
@@ -821,5 +752,116 @@ final class UsernameGuardRespondingHttp implements HttpClientInterface
     public function post(string $url, array $data, array $headers = []): array
     {
         return $this->response;
+    }
+}
+
+/**
+ * Transport double that hard-refuses any dial: the username-guard suites
+ * prove request shapes through the capturing double and behaviour through
+ * the responding one; an unexpected third dial must explode, not mutate.
+ */
+final class UsernameGuardUnusedHttp implements HttpClientInterface
+{
+    public function post(string $url, array $data, array $headers = []): array
+    {
+        throw new \LogicException('unused double');
+    }
+
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        throw new \LogicException('unused double');
+    }
+}
+
+/**
+ * Walk-side client double (named so the widened phpstan run sees the
+ * counters): the Law-4 guard dials viewer() before any list page, so the
+ * stub answers it: $viewerName is the account the token really owns
+ * (null = unauthenticated arm), $viewerThrows the transport-failure arm.
+ * Default 'animefan' pairs with makePlugin's conventional username so the
+ * Law-2 walk tests keep walking.
+ */
+final class UsernameGuardListApi extends AniListApi
+{
+    public int $viewerCalls = 0;
+
+    public int $listCalls = 0;
+
+    public function __construct(
+        private bool $fail,
+        private bool $fullPages,
+        private string|null $viewerName,
+        private bool $viewerThrows,
+    ) {
+        parent::__construct(new UsernameGuardUnusedHttp(), 'tok', new NullLogger());
+    }
+
+    public function viewer(): ?array
+    {
+        $this->viewerCalls++;
+
+        if ($this->viewerThrows) {
+            throw new AniListApiException('token-account check failed');
+        }
+
+        return $this->viewerName === null ? null : ['id' => 7, 'name' => $this->viewerName];
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
+    {
+        $this->listCalls++;
+
+        if ($this->fail) {
+            throw new AniListApiException('list fetch failed');
+        }
+
+        // A full page of media-less entries keeps the walk going
+        // until the page cap without touching the repository.
+        return $this->fullPages ? array_fill(0, $perPage, ['media' => null]) : [];
+    }
+}
+
+/**
+ * Write-back-side client double for the mirror half of the split-brain
+ * law: progress paths must never probe or save on a mismatched pairing.
+ */
+final class UsernameGuardProgressApi extends AniListApi
+{
+    public int $viewerCalls = 0;
+
+    public int $probeCalls = 0;
+
+    public int $saveCalls = 0;
+
+    public function __construct(private string|null $viewerName)
+    {
+        parent::__construct(new UsernameGuardUnusedHttp(), 'tok', new NullLogger());
+    }
+
+    public function viewer(): ?array
+    {
+        $this->viewerCalls++;
+
+        return $this->viewerName === null ? null : ['id' => 7, 'name' => $this->viewerName];
+    }
+
+    public function getMediaListProgress(int $mediaId): ?int
+    {
+        $this->probeCalls++;
+
+        return null;
+    }
+
+    /**
+     * @return array<array-key, mixed>
+     */
+    public function saveEpisodeProgress(int $mediaId, int $episode, ?int $score = null, ?string $status = null): array
+    {
+        $this->saveCalls++;
+
+        return ['saved' => true];
     }
 }

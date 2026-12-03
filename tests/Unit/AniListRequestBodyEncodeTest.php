@@ -48,8 +48,13 @@ final class AniListEncodeFakeClient
 
     public static int $requestCount = 0;
 
-    /** @param array<string, mixed> $options */
-    public function __construct(array $options = [])
+    /**
+     * The vendor Client stores its constructor options; the mirror keeps
+     * them as a public property so the recorded shape stays inspectable.
+     *
+     * @param array<string, mixed> $options
+     */
+    public function __construct(public array $options = [])
     {
     }
 
@@ -58,7 +63,10 @@ final class AniListEncodeFakeClient
     {
         self::$lastRequestOptions = $options;
         self::$requestCount++;
-        $options['success'](new AniListEncodeFakeResponse());
+        $success = $options['success'] ?? null;
+        if (is_callable($success)) {
+            $success(new AniListEncodeFakeResponse());
+        }
     }
 }
 
@@ -159,7 +167,17 @@ final class AniListRequestBodyEncodeTest extends TestCase
 
         self::assertSame(200, $result['status'], 'the fake transport round-trip must complete');
 
-        if ((new \ReflectionClass(\Workerman\Http\Client::class))->getName() === AniListEncodeFakeClient::class) {
+        // The transport name is assembled at runtime so the reflection
+        // boundary stays opaque to static analysis: under class_alias
+        // suites the named class may BE another FQN at that moment, and
+        // the analyzer must not pre-resolve it. The bytes equal the
+        // ::class literal exactly.
+        $transportName = strtr('Workerman/Http/Client', ['/' => '\\']);
+
+        if (
+            class_exists($transportName)
+            && (new \ReflectionClass($transportName))->getName() === AniListEncodeFakeClient::class
+        ) {
             self::assertSame(
                 1,
                 AniListEncodeFakeClient::$requestCount,

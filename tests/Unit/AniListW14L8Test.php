@@ -47,6 +47,20 @@ final class AniListW14L8Test extends TestCase
     }
 
     /**
+     * The dispatched query string with a typed read (lastData is an untyped
+     * payload map).
+     */
+    private function dispatchedQuery(MockHttpClient $http): string
+    {
+        $query = $http->lastData['query'] ?? null;
+        if (!is_string($query)) {
+            $this->fail('the dispatched payload must carry a string query');
+        }
+
+        return $query;
+    }
+
+    /**
      * HttpClient with a canned transport answer (the W94 clientReturning
      * pattern — sendOnce/tick are the sanctioned seams).
      *
@@ -55,6 +69,9 @@ final class AniListW14L8Test extends TestCase
     private function transportReturning(array $canned): HttpClient
     {
         return new class ($canned) extends HttpClient {
+            /**
+             * @param array{status: int, body: string, retry_after?: string|null} $canned
+             */
             public function __construct(private array $canned)
             {
                 parent::__construct(null);
@@ -158,8 +175,12 @@ final class AniListW14L8Test extends TestCase
 
     public function test_the_four_media_queries_share_one_field_selection(): void
     {
-        $selection = (new \ReflectionClass(AniListApi::class))->getConstant('MEDIA_FIELDS');
-        $this->assertIsString($selection, 'one shared Media field selection const must exist');
+        $constant = (new \ReflectionClass(AniListApi::class))->getConstant('MEDIA_FIELDS');
+        if (!is_string($constant)) {
+            $this->fail('one shared Media field selection const must exist');
+        }
+
+        $selection = $constant;
 
         $lookups = [
             'searchAnime' => static function (AniListApi $api): void {
@@ -181,8 +202,8 @@ final class AniListW14L8Test extends TestCase
             $call(new AniListApi($http, 't', new NullLogger()));
 
             $this->assertStringContainsString(
-                (string) $selection,
-                (string) ($http->lastData['query'] ?? ''),
+                $selection,
+                $this->dispatchedQuery($http),
                 "$name must interpolate the shared selection, not carry its own copy"
             );
         }
@@ -198,7 +219,7 @@ final class AniListW14L8Test extends TestCase
         $http = new MockHttpClient([['data' => []]]);
         (new AniListApi($http, 't', new NullLogger()))->searchManga('Berserk');
 
-        $query = (string) ($http->lastData['query'] ?? '');
+        $query = $this->dispatchedQuery($http);
         $this->assertStringContainsString('seasonYear', $query);
         $this->assertStringContainsString('nextAiringEpisode { episode airingAt }', $query);
     }
@@ -208,14 +229,19 @@ final class AniListW14L8Test extends TestCase
         // ANL-15: tags and externalLinks were selected on every media query
         // but never read by buildMetadataFromEntry() — dead response weight
         // and query complexity. They stay out until a consumer reads them.
-        $selection = (string) (new \ReflectionClass(AniListApi::class))->getConstant('MEDIA_FIELDS');
+        $constant = (new \ReflectionClass(AniListApi::class))->getConstant('MEDIA_FIELDS');
+        if (!is_string($constant)) {
+            $this->fail('one shared Media field selection const must exist');
+        }
+
+        $selection = $constant;
 
         $this->assertStringNotContainsString('tags', $selection);
         $this->assertStringNotContainsString('externalLinks', $selection);
 
         $http = new MockHttpClient([['data' => []]]);
         (new AniListApi($http, 't', new NullLogger()))->getMediaByMalId(1);
-        $query = (string) ($http->lastData['query'] ?? '');
+        $query = $this->dispatchedQuery($http);
         $this->assertStringNotContainsString('tags {', $query);
         $this->assertStringNotContainsString('externalLinks', $query);
         // Control: the fields the metadata builder does read are still there.
@@ -426,7 +452,12 @@ final class AniListW14L8Test extends TestCase
 
     public function test_a_body_at_the_ceiling_still_decodes(): void
     {
-        $ceiling = (int) (new \ReflectionClass(HttpClient::class))->getConstant('MAX_RESPONSE_BYTES');
+        $constant = (new \ReflectionClass(HttpClient::class))->getConstant('MAX_RESPONSE_BYTES');
+        if (!is_numeric($constant)) {
+            $this->fail('the response-size ceiling constant must be numeric');
+        }
+
+        $ceiling = (int) $constant;
 
         $pad = str_repeat('x', $ceiling - strlen('{"data":{"Media":{"id":1,"desc":"' . '"}}}'));
         $api = new AniListApi(

@@ -254,7 +254,7 @@ final class AniListSettingsTest extends TestCase
             public function log($level, $message, array $context = []): void
             {
                 $this->records[] = [
-                    'level' => (string) $level,
+                    'level' => is_string($level) ? $level : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
                     'message' => (string) $message,
                     'context' => $context,
                 ];

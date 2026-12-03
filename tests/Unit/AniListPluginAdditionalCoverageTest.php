@@ -191,14 +191,12 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
             new class implements HttpClientInterface {
                 public function post(string $url, array $data, array $headers = []): array
                 {
-                    $this->fail('API should not be called when sync is disabled');
-                    return [];
+                    throw new \LogicException('API should not be called when sync is disabled');
                 }
 
                 public function get(string $url, array $params = [], array $headers = []): array
                 {
-                    $this->fail('API should not be called when sync is disabled');
-                    return [];
+                    throw new \LogicException('API should not be called when sync is disabled');
                 }
             },
             'token',
@@ -237,7 +235,8 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
             ],
         ];
 
-        $http = new class($entries) implements HttpClientInterface {
+        $http = new class ($entries) implements HttpClientInterface {
+            /** @param list<array<string, mixed>> $entries */
             public function __construct(private array $entries)
             {
             }
@@ -284,7 +283,10 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
 
         $this->invoke($plugin, 'schedulePeriodicSync');
 
-        $this->assertTrue(true, 'Should complete without throwing even when timer fails');
+        $this->assertNull(
+            $this->getProp($plugin, 'periodicTimerId'),
+            'a failed timer arm must leave no periodic timer seated'
+        );
     }
 
     public function testSyncWatchlistFromAniListLogsCompletionAfterIterations(): void
@@ -503,6 +505,10 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
         $plugin->onMediaItemAdded(new MediaItemAdded('m1', 'lib', '/x.mkv', 'episode'));
 
         $queue = $this->getProp($plugin, 'enrichQueue');
+        if (!is_array($queue)) {
+            $this->fail('the enrich queue must be an array');
+        }
+
         $this->assertArrayHasKey('m1', $queue);
     }
 
@@ -519,6 +525,7 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
 
         $entry = ['id' => 99, 'idMal' => 1, 'title' => ['romaji' => 'Test']];
         $http = new class ($entry) implements HttpClientInterface {
+            /** @param array<string, mixed>|null $entry */
             public function __construct(private ?array $entry)
             {
             }

@@ -69,29 +69,9 @@ final class AniListProgressMalFallbackTest extends TestCase
      * Plugin spy recording every one-shot arm through the protected seam;
      * addRepeatingTimer returns null so no periodic chain ever starts.
      */
-    private function makeArmedSpy(): AniListPlugin
+    private function makeArmedSpy(): ProgressMalArmedSpyPlugin
     {
-        return new class extends AniListPlugin {
-            /** @var list<callable> */
-            public array $oneShotArms = [];
-
-            protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
-            {
-                $this->oneShotArms[] = $callback;
-
-                return true;
-            }
-
-            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
-            {
-                return null;
-            }
-
-            protected function budgetSlotPath(): ?string
-            {
-                return null;
-            }
-        };
+        return new ProgressMalArmedSpyPlugin();
     }
 
     /**
@@ -100,47 +80,14 @@ final class AniListProgressMalFallbackTest extends TestCase
      * passing (the phlix-anilist-006 posture of the pacing tests). HTTP
      * itself is a thrower too, so no other entry point can leak a request.
      */
-    private function makeNoDialApi(): AniListApi
+    private function makeNoDialApi(): ProgressMalNoDialApi
     {
-        $http = new class implements HttpClientInterface {
-            public function post(string $url, array $data, array $headers = []): array
-            {
-                throw new \LogicException('fallback tests must never dial HTTP');
-            }
-
-            public function get(string $url, array $params = [], array $headers = []): array
-            {
-                throw new \LogicException('fallback tests must never dial HTTP');
-            }
-        };
-
-        return new class ($http) extends AniListApi {
-            public int $malIdCalls = 0;
-
-            public function getMediaByMalId(int $malId): ?array
-            {
-                $this->malIdCalls++;
-
-                throw new \LogicException('the stop path must resolve from the memo only, never dial');
-            }
-        };
+        return new ProgressMalNoDialApi(new ProgressMalNoDialHttp());
     }
 
-    private function makeRecordingLogger(): AbstractLogger
+    private function makeRecordingLogger(): ProgressMalRecordingLogger
     {
-        return new class extends AbstractLogger {
-            /** @var list<array{level: string, message: string, context: array<string, mixed>}> */
-            public array $records = [];
-
-            public function log($level, $message, array $context = []): void
-            {
-                $this->records[] = [
-                    'level' => (string) $level,
-                    'message' => (string) $message,
-                    'context' => $context,
-                ];
-            }
-        };
+        return new ProgressMalRecordingLogger();
     }
 
     /**
@@ -150,6 +97,8 @@ final class AniListProgressMalFallbackTest extends TestCase
      *
      * @param array<string, mixed> $rowOverrides
      * @param array<int, array<string, mixed>|null> $memo pre-seeded lookup memo
+     *
+     * @return array{0: ProgressMalArmedSpyPlugin, 1: ProgressMalNoDialApi, 2: ProgressMalRecordingLogger, 3: ItemRepository}
      */
     private function makeWiredPlugin(array $rowOverrides = [], array $memo = []): array
     {
@@ -195,10 +144,11 @@ final class AniListProgressMalFallbackTest extends TestCase
      * context subset; returns the record for any extra assertions.
      *
      * @param array<string, mixed> $expectedContext
+     *
+     * @return array{level: string, message: string, context: array<string, mixed>}
      */
-    private function assertOneWarning(object $logger, string $message, array $expectedContext): array
+    private function assertOneWarning(ProgressMalRecordingLogger $logger, string $message, array $expectedContext): array
     {
-        /** @var list<array{level: string, message: string, context: array<string, mixed>}> $records */
         $records = $logger->records;
         $this->assertCount(1, $records, 'exactly one log line per stop event outcome');
         $this->assertSame('warning', $records[0]['level'], 'proceed-or-skip outcome must be loud');
@@ -311,5 +261,88 @@ final class AniListProgressMalFallbackTest extends TestCase
         $this->assertSame(0, $api->malIdCalls);
         $this->assertSame([], $this->getProp($plugin, 'progressQueue'));
         $this->assertCount(0, $plugin->oneShotArms);
+    }
+}
+
+/**
+ * Named in-file doubles (the widened phpstan run polices the members the
+ * tests read through the factories).
+ */
+final class ProgressMalArmedSpyPlugin extends AniListPlugin
+{
+    /** @var list<callable> */
+    public array $oneShotArms = [];
+
+    protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
+    {
+        $this->oneShotArms[] = $callback;
+
+        return true;
+    }
+
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+    {
+        return null;
+    }
+
+    protected function budgetSlotPath(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * HTTP double for the memo-only walk: every entry point explodes loudly.
+ */
+final class ProgressMalNoDialHttp implements HttpClientInterface
+{
+    public function post(string $url, array $data, array $headers = []): array
+    {
+        throw new \LogicException('fallback tests must never dial HTTP');
+    }
+
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        throw new \LogicException('fallback tests must never dial HTTP');
+    }
+}
+
+/**
+ * API double that COUNTS getMediaByMalId() calls and then explodes: any
+ * dial from the event path fails the test loudly instead of silently
+ * passing (the phlix-anilist-006 posture of the pacing tests).
+ */
+final class ProgressMalNoDialApi extends AniListApi
+{
+    public int $malIdCalls = 0;
+
+    public function getMediaByMalId(int $malId): ?array
+    {
+        $this->malIdCalls++;
+
+        throw new \LogicException('the stop path must resolve from the memo only, never dial');
+    }
+}
+
+/**
+ * Minimal PSR-3 recording logger.
+ */
+final class ProgressMalRecordingLogger extends AbstractLogger
+{
+    /** @var list<array{level: string, message: string, context: array<string, mixed>}> */
+    public array $records = [];
+
+    /**
+     * @param mixed $level
+     * @param string|\Stringable $message
+     * @param array<string, mixed> $context
+     */
+    public function log($level, $message, array $context = []): void
+    {
+        $this->records[] = [
+            'level' => is_string($level) ? $level : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
+            'message' => (string) $message,
+            'context' => $context,
+        ];
     }
 }

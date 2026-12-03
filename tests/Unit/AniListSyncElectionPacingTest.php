@@ -83,51 +83,9 @@ final class AniListSyncElectionPacingTest extends TestCase
         return $dir;
     }
 
-    private function api(int $fullPages, ?\Closure $onFetch = null): AniListApi
+    private function api(int $fullPages, ?\Closure $onFetch = null): ElectionListApi
     {
-        return new class($fullPages, $onFetch) extends AniListApi {
-            public int $listCalls = 0;
-
-            public function __construct(private int $fullPages, private ?\Closure $onFetch)
-            {
-                parent::__construct(new class implements HttpClientInterface {
-                    public function post(string $url, array $data, array $headers = []): array
-                    {
-                        throw new \LogicException('unused');
-                    }
-
-                    public function get(string $url, array $params = [], array $headers = []): array
-                    {
-                        throw new \LogicException('unused');
-                    }
-                }, 'test-token', new NullLogger());
-            }
-
-            /**
-             * phlix-anilist-022 pairing: the token owns the account these
-             * walk-law tests configure ('elect-user'), so the pacing law is
-             * exercised past the guard, not by refusing at it.
-             *
-             * @return array<array-key, mixed>
-             */
-            public function viewer(): ?array
-            {
-                return ['id' => 7, 'name' => 'elect-user'];
-            }
-
-            public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
-            {
-                $this->listCalls++;
-                if ($this->onFetch !== null) {
-                    ($this->onFetch)($page);
-                }
-                if ($status !== 'CURRENT' || $page > $this->fullPages) {
-                    return [];
-                }
-
-                return array_fill(0, $perPage, ['media' => ['id' => 1]]);
-            }
-        };
+        return new ElectionListApi($fullPages, $onFetch);
     }
 
     /**
@@ -180,47 +138,14 @@ final class AniListSyncElectionPacingTest extends TestCase
      * real election dir, used only by the pure path-derivation pins which
      * create nothing).
      */
+    /**
+     * @return ElectionPlainSpyPlugin|ElectionScratchSpyPlugin
+     */
     private function plugin(AniListApi $api, ?object $logger = null, ?string $lockDir = null): AniListPlugin
     {
         $plugin = $lockDir === null
-            ? new class extends AniListPlugin {
-                /** @var list<float> */
-                public array $sleeps = [];
-
-                protected function pageSleep(float $seconds): void
-                {
-                    $this->sleeps[] = $seconds;
-                }
-
-                protected function budgetSlotPath(): ?string
-                {
-                    return null;
-                }
-            }
-            : new class($lockDir) extends AniListPlugin {
-                /** @var list<float> */
-                public array $sleeps = [];
-
-                public function __construct(private string $electedDir)
-                {
-                    parent::__construct();
-                }
-
-                protected function pageSleep(float $seconds): void
-                {
-                    $this->sleeps[] = $seconds;
-                }
-
-                protected function syncLockDir(): string
-                {
-                    return $this->electedDir;
-                }
-
-                protected function budgetSlotPath(): ?string
-                {
-                    return null;
-                }
-            };
+            ? new ElectionPlainSpyPlugin()
+            : new ElectionScratchSpyPlugin($lockDir);
         $set = function (string $n, mixed $v) use ($plugin): void {
             $r = new \ReflectionProperty(AniListPlugin::class, $n);
             $r->setValue($plugin, $v);
@@ -236,7 +161,30 @@ final class AniListSyncElectionPacingTest extends TestCase
 
     private function lockPath(AniListPlugin $plugin): string
     {
-        return (new \ReflectionMethod($plugin, 'syncLockPath'))->invoke($plugin);
+        $path = (new \ReflectionMethod($plugin, 'syncLockPath'))->invoke($plugin);
+
+        if (!is_string($path)) {
+            $this->fail(sprintf('syncLockPath() must return a string, got %s', get_debug_type($path)));
+        }
+
+        return $path;
+    }
+
+    /**
+     * Typed boundary for reflection string reads consumed by the assertString*
+     * family — narrowing happens with a real is_string check.
+     *
+     * @return non-empty-string
+     */
+    private function invokeString(AniListPlugin $plugin, string $method): string
+    {
+        $value = (new \ReflectionMethod($plugin, $method))->invoke($plugin);
+
+        if (!is_string($value) || $value === '') {
+            $this->fail(sprintf('%s() must return a non-empty string, got %s', $method, get_debug_type($value)));
+        }
+
+        return $value;
     }
 
     /**
@@ -317,6 +265,7 @@ final class AniListSyncElectionPacingTest extends TestCase
     public function test_in_flight_walk_aborts_before_the_next_page_when_the_master_gate_closes(): void
     {
         $logger = $this->recorder();
+        /** @var \Closure|null $kill */
         $kill = null;
         $api = $this->api(10, function (int $page) use (&$kill): void {
             if ($page === 2 && $kill !== null) {
@@ -351,6 +300,7 @@ final class AniListSyncElectionPacingTest extends TestCase
     public function test_in_flight_walk_aborts_when_the_token_is_cleared_mid_walk(): void
     {
         $logger = $this->recorder();
+        /** @var \Closure|null $kill */
         $kill = null;
         $api = $this->api(10, function (int $page) use (&$kill): void {
             if ($page === 1 && $kill !== null) {
@@ -534,7 +484,7 @@ final class AniListSyncElectionPacingTest extends TestCase
         // they create nothing, so the shared temp namespace is untouched.
         $plain = $this->plugin($this->api(0));
 
-        $dir = (new \ReflectionMethod($plain, 'syncLockDir'))->invoke($plain);
+        $dir = $this->invokeString($plain, 'syncLockDir');
         $uid = getmyuid();
         $this->assertStringContainsString(
             $uid === false ? 'phlix-anilist-shared' : 'phlix-anilist-' . $uid,
@@ -546,14 +496,14 @@ final class AniListSyncElectionPacingTest extends TestCase
         $this->assertNotSame($legacyShape, $this->lockPath($plain), 'the lock no longer sits in world-visible /tmp under a username-derived name');
 
         putenv(self::SALT_ENV . '=scout-7' . bin2hex(random_bytes(4)));
-        $salted = (new \ReflectionMethod($plain, 'syncLockDir'))->invoke($plain);
+        $salted = $this->invokeString($plain, 'syncLockDir');
         $expected = substr(hash('sha256', (string) getenv(self::SALT_ENV)), 0, 16);
         $this->assertStringContainsString('-' . $expected, $salted, 'the salt rides into the path as a digest segment');
         $this->assertStringStartsWith($dir, $salted, 'salt only extends the per-UID dir');
         $this->assertStringNotContainsString('scout-7', $salted, 'the raw salt value never appears in the path');
 
         putenv(self::SALT_ENV);
-        $unsalted = (new \ReflectionMethod($plain, 'syncLockDir'))->invoke($plain);
+        $unsalted = $this->invokeString($plain, 'syncLockDir');
         $this->assertSame($dir, $unsalted, 'unset salt restores the unsegmented per-UID dir');
     }
 
@@ -562,33 +512,9 @@ final class AniListSyncElectionPacingTest extends TestCase
      * election dir under a fake clock, so walk pacing is pinned by the
      * shared-account arithmetic, not by wall-clock sleeps.
      */
-    private function ledgerPlugin(AniListApi $api, object $logger, string $lockDir): AniListPlugin
+    private function ledgerPlugin(AniListApi $api, object $logger, string $lockDir): ElectionLedgerSpyPlugin
     {
-        $plugin = new class($lockDir) extends AniListPlugin {
-            /** @var list<float> */
-            public array $sleeps = [];
-            public float $fakeNow = 1000.0;
-
-            public function __construct(private string $electedDir)
-            {
-                parent::__construct();
-            }
-
-            protected function pageSleep(float $seconds): void
-            {
-                $this->sleeps[] = $seconds;
-            }
-
-            protected function syncLockDir(): string
-            {
-                return $this->electedDir;
-            }
-
-            protected function budgetNow(): float
-            {
-                return $this->fakeNow;
-            }
-        };
+        $plugin = new ElectionLedgerSpyPlugin($lockDir);
         $set = function (string $n, mixed $v) use ($plugin): void {
             $r = new \ReflectionProperty(AniListPlugin::class, $n);
             $r->setValue($plugin, $v);
@@ -692,9 +618,14 @@ final class AniListSyncElectionPacingTest extends TestCase
         $granted = [];
         for ($tick = 0; $tick < 6; $tick++) {
             $plugin->fakeNow = 1000.0 + 0.5 * $tick;
+            $claimed = $claim->invoke($plugin);
+            if (!is_float($claimed)) {
+                $this->fail('claimBudgetSlot() is declared to return float');
+            }
+
             $this->assertGreaterThanOrEqual(
                 0.0,
-                (float) $claim->invoke($plugin),
+                $claimed,
                 'a claim never grants in the past'
             );
             $granted[] = (float) file_get_contents(
@@ -713,5 +644,142 @@ final class AniListSyncElectionPacingTest extends TestCase
                 'successive reservations are one spacing apart across all chains'
             );
         }
+    }
+}
+
+/**
+ * Transport double that explodes on any dial — the walk-law tests observe the
+ * API's own counters, never HTTP.
+ */
+final class ElectionUnusedHttp implements HttpClientInterface
+{
+    public function post(string $url, array $data, array $headers = []): array
+    {
+        throw new \LogicException('unused');
+    }
+
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        throw new \LogicException('unused');
+    }
+}
+
+/**
+ * Paged list-walk double: counts getUserAnimeList() dials, serves $fullPages
+ * CURRENT pages of a fixed fan-out, and can fire a gate-killer hook at a
+ * fetch boundary. viewer() narrows its native return to non-null covariance:
+ * the double always answers with the paired account.
+ */
+final class ElectionListApi extends AniListApi
+{
+    public int $listCalls = 0;
+
+    private int $fullPages;
+
+    private ?\Closure $onFetch;
+
+    public function __construct(int $fullPages, ?\Closure $onFetch)
+    {
+        parent::__construct(new ElectionUnusedHttp(), 'test-token', new NullLogger());
+        $this->fullPages = $fullPages;
+        $this->onFetch = $onFetch;
+    }
+
+    /**
+     * phlix-anilist-022 pairing: the token owns the account these
+     * walk-law tests configure ('elect-user'), so the pacing law is
+     * exercised past the guard, not by refusing at it.
+     *
+     * @return array<array-key, mixed>
+     */
+    public function viewer(): array
+    {
+        return ['id' => 7, 'name' => 'elect-user'];
+    }
+
+    public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
+    {
+        $this->listCalls++;
+        if ($this->onFetch !== null) {
+            ($this->onFetch)($page);
+        }
+        if ($status !== 'CURRENT' || $page > $this->fullPages) {
+            return [];
+        }
+
+        return array_fill(0, $perPage, ['media' => ['id' => 1]]);
+    }
+}
+
+/** Timer-seam spy on the default election seam; records every pageSleep(). */
+final class ElectionPlainSpyPlugin extends AniListPlugin
+{
+    /** @var list<float> */
+    public array $sleeps = [];
+
+    protected function pageSleep(float $seconds): void
+    {
+        $this->sleeps[] = $seconds;
+    }
+
+    protected function budgetSlotPath(): ?string
+    {
+        return null;
+    }
+}
+
+/** Timer-seam spy whose election lives in a scratch temp-fs seam. */
+final class ElectionScratchSpyPlugin extends AniListPlugin
+{
+    /** @var list<float> */
+    public array $sleeps = [];
+
+    public function __construct(private string $electedDir)
+    {
+        parent::__construct();
+    }
+
+    protected function pageSleep(float $seconds): void
+    {
+        $this->sleeps[] = $seconds;
+    }
+
+    protected function syncLockDir(): string
+    {
+        return $this->electedDir;
+    }
+
+    protected function budgetSlotPath(): ?string
+    {
+        return null;
+    }
+}
+
+/** Ledger-on twin: budget slot in the scratch dir under a fake clock. */
+final class ElectionLedgerSpyPlugin extends AniListPlugin
+{
+    /** @var list<float> */
+    public array $sleeps = [];
+
+    public float $fakeNow = 1000.0;
+
+    public function __construct(private string $electedDir)
+    {
+        parent::__construct();
+    }
+
+    protected function pageSleep(float $seconds): void
+    {
+        $this->sleeps[] = $seconds;
+    }
+
+    protected function syncLockDir(): string
+    {
+        return $this->electedDir;
+    }
+
+    protected function budgetNow(): float
+    {
+        return $this->fakeNow;
     }
 }

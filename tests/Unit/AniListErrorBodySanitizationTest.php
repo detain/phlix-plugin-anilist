@@ -47,6 +47,9 @@ final class AniListErrorBodySanitizationTest extends TestCase
     private function clientReturning(array $response): HttpClient
     {
         return new class ($response) extends HttpClient {
+            /**
+             * @param array{status: int, body: string, retry_after?: string|null} $canned
+             */
             public function __construct(private array $canned)
             {
                 parent::__construct(null);
@@ -168,7 +171,7 @@ final class AniListErrorBodySanitizationTest extends TestCase
      * Build a plugin whose status fetch is served by canned pages.
      *
      * @param array<int, list<array<string, mixed>>> $pages page number => entries
-     * @return array{0: AniListPlugin, 1: object{pagesRequested: list<int>}}
+     * @return array{0: AniListPlugin, 1: object{pagesRequested: list<int>, queries: list<string>}}
      */
     private function pluginWithPages(array $pages, ?RecordingAniListLogger $logger = null): array
     {
@@ -180,17 +183,24 @@ final class AniListErrorBodySanitizationTest extends TestCase
             public array $queries = [];
 
             /**
-             * @param array<int, list<array<string, mixed>>> $pages
+             * @param array<int, list<array<array-key, mixed>>> $pages
              */
             public function __construct(private array $pages)
             {
             }
 
+            /**
+             * @param array<string, mixed> $data
+             * @param array<string, string> $headers
+             */
             public function post(string $url, array $data, array $headers = []): array
             {
-                $page = (int) ($data['variables']['page'] ?? 0);
+                $variables = $data['variables'] ?? null;
+                $rawPage = is_array($variables) ? ($variables['page'] ?? null) : null;
+                $page = is_numeric($rawPage) ? (int) $rawPage : 0;
                 $this->pagesRequested[] = $page;
-                $this->queries[] = (string) ($data['query'] ?? '');
+                $query = $data['query'] ?? null;
+                $this->queries[] = is_string($query) ? $query : '';
 
                 return ['data' => ['Page' => ['mediaList' => $this->pages[$page] ?? []]]];
             }
@@ -276,7 +286,12 @@ final class AniListErrorBodySanitizationTest extends TestCase
     public function testSyncStatusListCapsPaginationAndWarnsLoudly(): void
     {
         $ref = new \ReflectionClass(AniListPlugin::class);
-        $cap = (int) $ref->getConstant('MAX_SYNC_PAGES');
+        $constant = $ref->getConstant('MAX_SYNC_PAGES');
+        if (!is_numeric($constant)) {
+            $this->fail('MAX_SYNC_PAGES must be a numeric literal');
+        }
+
+        $cap = (int) $constant;
         $this->assertGreaterThan(0, $cap);
 
         $pages = [];
@@ -337,7 +352,7 @@ final class AniListErrorBodySanitizationTest extends TestCase
         $repo->findFailIds = ['m1'];
 
         $logger = new RecordingAniListLogger();
-        $plugin = new class(
+        $plugin = new class (
             new AniListSettings(accessToken: 'token', username: 'user', syncEnabled: true),
             $logger,
         ) extends AniListPlugin {

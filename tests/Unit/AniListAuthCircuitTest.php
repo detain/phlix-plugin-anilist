@@ -85,75 +85,26 @@ final class AniListAuthCircuitTest extends TestCase
      * selects the answered-success default. Every dial counts, so the
      * suppression assertions observe "no network" as "no calls".
      *
-     * @param ?\Closure(): mixed $onViewer
-     * @param ?\Closure(): mixed $onList
+     * @param ?\Closure(): (array<array-key, mixed>|null) $onViewer
+     * @param ?\Closure(): list<array<array-key, mixed>> $onList
      */
-    private function circuitApi(?\Closure $onViewer = null, ?\Closure $onList = null): AniListApi
+    private function circuitApi(?\Closure $onViewer = null, ?\Closure $onList = null): AuthCircuitApi
     {
-        return new class ($onViewer, $onList) extends AniListApi {
-            public int $dialCalls = 0;
-
-            /** @param ?\Closure(): mixed $onViewer @param ?\Closure(): mixed $onList */
-            public function __construct(
-                private ?\Closure $onViewer,
-                private ?\Closure $onList,
-            ) {
-                $http = new class implements HttpClientInterface {
-                    public function post(string $url, array $data, array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-
-                    public function get(string $url, array $params = [], array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-                };
-                parent::__construct($http, 'test-token', new NullLogger());
-            }
-
-            /**
-             * @return array<array-key, mixed>|null
-             */
-            public function viewer(): ?array
-            {
-                $this->dialCalls++;
-
-                if ($this->onViewer !== null) {
-                    return ($this->onViewer)();
-                }
-
-                return ['id' => 7, 'name' => 'testuser'];
-            }
-
-            /**
-             * @return list<array<string, mixed>>
-             */
-            public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
-            {
-                $this->dialCalls++;
-
-                if ($this->onList !== null) {
-                    return ($this->onList)();
-                }
-
-                return [];
-            }
-        };
+        return new AuthCircuitApi($onViewer, $onList);
     }
 
-    /** @return \Closure(): mixed */
+    /** @return \Closure(): never */
     private function throwAuthFailure(int $status = 401): \Closure
     {
-        return static function () use ($status): mixed {
+        return static function () use ($status): never {
             throw new AniListApiException('AniList HTTP error: ' . $status, $status);
         };
     }
 
-    /** @return \Closure(): mixed */
+    /** @return \Closure(): never */
     private function throwOther(): \Closure
     {
-        return static function (): mixed {
+        return static function (): never {
             throw new \RuntimeException('boom');
         };
     }
@@ -202,6 +153,9 @@ final class AniListAuthCircuitTest extends TestCase
      * Trip the circuit deterministically: three periodic ticks, each of
      * which lands exactly one answered 401 (the pairing-check dial is the
      * walk's first request; a refusal aborts the walk before any list page).
+     */
+    /**
+     * @return array{0: AniListPlugin, 1: AuthCircuitApi}
      */
     private function trippedPlugin(?CircuitRecordingLogger $logger = null): array
     {
@@ -317,10 +271,10 @@ final class AniListAuthCircuitTest extends TestCase
         $i = 0;
         $api = $this->circuitApi(
             null,
-            function () use (&$i, $script): mixed {
+            function () use (&$i, $script): never {
                 $behavior = $script[$i++] ?? $this->throwAuthFailure(500);
 
-                return $behavior();
+                $behavior();
             },
         );
         $plugin = $this->makePlugin($api);
@@ -338,10 +292,10 @@ final class AniListAuthCircuitTest extends TestCase
     public function test_answered_success_between_refusals_resets_the_streak(): void
     {
         $auth = $this->throwAuthFailure();
-        $ok = static fn (): array => [];
+        $ok = /** @return list<array<array-key, mixed>> */ static fn (): array => [];
         $script = [$auth, $auth, $ok, $auth, $auth];
         $i = 0;
-        $api = $this->circuitApi(null, function () use (&$i, $script, $auth): mixed {
+        $api = $this->circuitApi(null, /** @return list<array<array-key, mixed>> */ function () use (&$i, $script, $auth): array {
             $behavior = $script[$i++] ?? $auth;
 
             return $behavior();
@@ -450,9 +404,68 @@ final class CircuitRecordingLogger extends AbstractLogger
     public function log($level, $message, array $context = []): void
     {
         $this->records[] = [
-            'level' => (string) $level,
+            'level' => is_string($level) ? $level : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
             'message' => (string) $message,
             'context' => $context,
         ];
+    }
+}
+
+/**
+ * Named dial-counting circuit double (statically visible to the widened
+ * phpstan run; see the S-anilist-03 in-file named-class convention).
+ */
+final class AuthCircuitApi extends AniListApi
+{
+    public int $dialCalls = 0;
+
+    /**
+     * @param ?\Closure(): (array<array-key, mixed>|null) $onViewer
+     * @param ?\Closure(): list<array<array-key, mixed>> $onList
+     */
+    public function __construct(
+        private ?\Closure $onViewer,
+        private ?\Closure $onList,
+    ) {
+        $http = new class implements HttpClientInterface {
+            public function post(string $url, array $data, array $headers = []): array
+            {
+                throw new \LogicException('unused double');
+            }
+
+            public function get(string $url, array $params = [], array $headers = []): array
+            {
+                throw new \LogicException('unused double');
+            }
+        };
+        parent::__construct($http, 'test-token', new NullLogger());
+    }
+
+    /**
+     * @return array<array-key, mixed>|null
+     */
+    public function viewer(): ?array
+    {
+        $this->dialCalls++;
+
+        if ($this->onViewer !== null) {
+            return ($this->onViewer)();
+        }
+
+        return ['id' => 7, 'name' => 'testuser'];
+    }
+
+    /**
+     * @return list<array<array-key, mixed>>
+     */
+    public function getUserAnimeList(string $username, ?string $status = null, int $page = 1, int $perPage = 50): array
+    {
+        $this->dialCalls++;
+
+        if ($this->onList !== null) {
+            return ($this->onList)();
+        }
+
+        return [];
     }
 }

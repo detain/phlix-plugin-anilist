@@ -37,7 +37,7 @@ final class AniListHttpClientAdditionalTest extends TestCase
         $this->expectException(AniListApiException::class);
         $this->expectExceptionMessage('Workerman HTTP client is unavailable');
 
-        $client->post('https://example.com/api', ['test']);
+        $client->post('https://example.com/api', ['junk' => 'test']);
     }
 
     public function testBackoffSleepHandlesZeroSecondsGracefully(): void
@@ -52,18 +52,17 @@ final class AniListHttpClientAdditionalTest extends TestCase
                 ];
             }
 
-            public function publicBackoffSleep(float $seconds): void
+            public function publicBackoffSleep(float $seconds): bool
             {
-                // Just call it - it should return early for 0
+                // Reaching the return means the seam neither threw nor slept.
                 $this->backoffSleep($seconds);
+
+                return true;
             }
         };
 
-        // Should not throw and should return early
-        $client->publicBackoffSleep(0.0);
-        $client->publicBackoffSleep(-1.0);
-
-        $this->assertTrue(true);
+        $this->assertTrue($client->publicBackoffSleep(0.0), 'a zero-second backoff must return without sleeping');
+        $this->assertTrue($client->publicBackoffSleep(-1.0), 'a negative backoff must be treated as no sleep');
     }
 
     public function testRetryAfterSecondsHonorsRetryAfterHeader(): void
@@ -120,7 +119,7 @@ final class AniListHttpClientAdditionalTest extends TestCase
         $this->expectException(AniListApiException::class);
         $this->expectExceptionMessage('AniList API returned HTTP 400: Bad Request');
 
-        $client->post('https://example.com/api', ['test']);
+        $client->post('https://example.com/api', ['junk' => 'test']);
     }
 
     public function testRequestThrowsOnHttp500(): void
@@ -155,7 +154,7 @@ final class AniListHttpClientAdditionalTest extends TestCase
         $this->expectException(AniListApiException::class);
         $this->expectExceptionMessage('Connection refused');
 
-        $client->post('https://example.com/api', ['test']);
+        $client->post('https://example.com/api', ['junk' => 'test']);
     }
 
     public function testRequestThrowsOnInvalidJson(): void

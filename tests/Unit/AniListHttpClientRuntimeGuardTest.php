@@ -207,7 +207,7 @@ final class AniListHttpClientRuntimeGuardTest extends TestCase
         // admit the cooperative wait — the 1ms tick would hard-block the
         // resident worker for the whole budget.
         $degraded = new class extends HttpClient {
-            protected function swooleHookFlags(): ?int
+            protected function swooleHookFlags(): int
             {
                 return 0;
             }
@@ -243,7 +243,7 @@ final class AniListHttpClientRuntimeGuardTest extends TestCase
                     parent::__construct();
                 }
 
-                protected function swooleHookFlags(): ?int
+                protected function swooleHookFlags(): int
                 {
                     return $this->flags;
                 }

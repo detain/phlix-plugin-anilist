@@ -249,7 +249,12 @@ final class AniListPersistenceTest extends TestCase
 
         $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'the item must be popped');
         $this->assertCount(1, $repo->updateCalls, 'draining must persist the enrichment');
-        $this->assertSame(99, $repo->updateCalls[0]['data']['metadata_json']['anilist_id']);
+        $metadata = $repo->updateCalls[0]['data']['metadata_json'];
+        if (!is_array($metadata)) {
+            $this->fail('the persisted metadata_json column must be an array');
+        }
+
+        $this->assertSame(99, $metadata['anilist_id']);
     }
 }
 
@@ -269,7 +274,7 @@ final class RecordingAniListLogger extends AbstractLogger
     public function log($level, $message, array $context = []): void
     {
         $this->records[] = [
-            'level' => (string) $level,
+            'level' => is_string($level) ? $level : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
             'message' => (string) $message,
             'context' => $context,
         ];

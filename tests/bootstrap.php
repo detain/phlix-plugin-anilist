@@ -26,6 +26,9 @@ require_once __DIR__ . '/../vendor/autoload.php';
 if (!class_exists(\Phlix\Media\Library\MediaItem::class)) {
     final class MediaItemStubForAniList
     {
+        /**
+         * @param array<string, mixed> $metadata
+         */
         public function __construct(
             public string $id,
             public string $name,
@@ -35,6 +38,9 @@ if (!class_exists(\Phlix\Media\Library\MediaItem::class)) {
         ) {
         }
 
+        /**
+         * @param array<string, mixed> $row
+         */
         public static function fromRow(array $row): self
         {
             $metadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
@@ -82,6 +88,9 @@ if (!class_exists(\Phlix\Media\Library\ItemRepository::class)) {
         /** @var list<string> IDs whose findById() should throw (host PDO fault). */
         public array $findFailIds = [];
 
+        /**
+         * @return array<string, mixed>|null
+         */
         public function findById(string $id): ?array
         {
             if (in_array($id, $this->findFailIds, true)) {

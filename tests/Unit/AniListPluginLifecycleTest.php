@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Tests\Unit\Plugins\Metadata\AniList;
 
 use Phlix\Media\Library\ItemRepository;
+use Phlix\Media\Library\MediaItem;
 use Phlix\Plugins\Metadata\AniList\AniListApi;
 use Phlix\Plugins\Metadata\AniList\AniListPlugin;
 use Phlix\Plugins\Metadata\AniList\AniListSettings;
@@ -96,12 +97,65 @@ final class AniListPluginLifecycleTest extends TestCase
         return $prop->getValue($obj);
     }
 
+    /**
+     * getProp() narrowed for array-valued private state.
+     *
+     * @return array<mixed, mixed>
+     */
+    private function getArrayProp(object $obj, string $name): array
+    {
+        $value = $this->getProp($obj, $name);
+        if (!is_array($value)) {
+            $this->fail(sprintf('property %s must be an array, %s found', $name, get_debug_type($value)));
+        }
+
+        return $value;
+    }
+
     private function invoke(object $obj, string $method, mixed ...$args): mixed
     {
         $m = new \ReflectionMethod($obj, $method);
         $m->setAccessible(true);
 
         return $m->invoke($obj, ...$args);
+    }
+
+    /**
+     * Reflection invoke for private seams that return an array
+     * (buildMetadataFromEntry, gapFillMerge, ...). The array<mixed,mixed>
+     * return keeps call-site offsets analysable — invoke() alone hands back
+     * mixed, which PHPStan cannot let anyone index at level 9.
+     *
+     * @return array<mixed, mixed>
+     */
+    private function invokeArray(object $obj, string $method, mixed ...$args): array
+    {
+        $result = $this->invoke($obj, $method, ...$args);
+        if (!is_array($result)) {
+            $this->fail(sprintf('%s::%s() must return an array, %s returned', $obj::class, $method, get_debug_type($result)));
+        }
+
+        return $result;
+    }
+
+    /**
+     * Reflection invoke for private seams that return an object on the
+     * success path; the class contract is asserted at the boundary so the
+     * caller sees T instead of mixed.
+     *
+     * @template T of object
+     * @param class-string<T> $class
+     *
+     * @return T
+     */
+    private function invokeObject(object $obj, string $method, string $class, mixed ...$args): object
+    {
+        $result = $this->invoke($obj, $method, ...$args);
+        if (!$result instanceof $class) {
+            $this->fail(sprintf('%s::%s() must return %s, %s returned', $obj::class, $method, $class, get_debug_type($result)));
+        }
+
+        return $result;
     }
 
     public function testGetSettingsReturnsSettingsObject(): void
@@ -181,7 +235,6 @@ final class AniListPluginLifecycleTest extends TestCase
 
         $events = $plugin->subscribedEvents();
 
-        $this->assertIsArray($events);
         $this->assertCount(2, $events);
         $this->assertArrayHasKey(\Phlix\Shared\Events\Library\MediaItemAdded::class, $events);
         $this->assertArrayHasKey(\Phlix\Shared\Events\Playback\PlaybackStopped::class, $events);
@@ -198,8 +251,8 @@ final class AniListPluginLifecycleTest extends TestCase
         $event = new PlaybackStopped('session-1', 'user-1', 'm1', 'device-1', 0, true);
         $plugin->onPlaybackStopped($event);
 
-        // No exception means the early return worked
-        $this->assertTrue(true);
+        // Observable no-op: an early return must persist nothing.
+        $this->assertSame([], $repo->updateCalls);
     }
 
     public function testOnPlaybackStoppedSkipsWhenSyncDisabled(): void
@@ -215,7 +268,8 @@ final class AniListPluginLifecycleTest extends TestCase
         $event = new PlaybackStopped('session-1', 'user-1', 'm1', 'device-1', 0, true);
         $plugin->onPlaybackStopped($event);
 
-        $this->assertTrue(true);
+        // Observable no-op: an early return must persist nothing.
+        $this->assertSame([], $repo->updateCalls);
     }
 
     public function testOnPlaybackStoppedSkipsWhenNotReachedEnd(): void
@@ -231,7 +285,8 @@ final class AniListPluginLifecycleTest extends TestCase
         $event = new PlaybackStopped('session-1', 'user-1', 'm1', 'device-1', 0, false);
         $plugin->onPlaybackStopped($event);
 
-        $this->assertTrue(true);
+        // Observable no-op: an early return must persist nothing.
+        $this->assertSame([], $repo->updateCalls);
     }
 
     public function testOnPlaybackStoppedSkipsWhenMediaItemNotFound(): void
@@ -262,7 +317,8 @@ final class AniListPluginLifecycleTest extends TestCase
         $event = new PlaybackStopped('session-1', 'user-1', 'nonexistent', 'device-1', 0, true);
         $plugin->onPlaybackStopped($event);
 
-        $this->assertTrue(true);
+        // Observable no-op: an early return must persist nothing.
+        $this->assertSame([], $repo->updateCalls);
     }
 
     public function testOnPlaybackStoppedSkipsWhenNotEpisode(): void
@@ -289,7 +345,8 @@ final class AniListPluginLifecycleTest extends TestCase
         $event = new PlaybackStopped('session-1', 'user-1', 'm1', 'device-1', 0, true);
         $plugin->onPlaybackStopped($event);
 
-        $this->assertTrue(true);
+        // Observable no-op: an early return must persist nothing.
+        $this->assertSame([], $repo->updateCalls);
     }
 
     public function testOnPlaybackStoppedSkipsWhenNoEpisodeNumber(): void
@@ -317,7 +374,8 @@ final class AniListPluginLifecycleTest extends TestCase
         $event = new PlaybackStopped('session-1', 'user-1', 'm1', 'device-1', 0, true);
         $plugin->onPlaybackStopped($event);
 
-        $this->assertTrue(true);
+        // Observable no-op: an early return must persist nothing.
+        $this->assertSame([], $repo->updateCalls);
     }
 
     public function testOnPlaybackStoppedSkipsWhenNoAniListId(): void
@@ -345,7 +403,8 @@ final class AniListPluginLifecycleTest extends TestCase
         $event = new PlaybackStopped('session-1', 'user-1', 'm1', 'device-1', 0, true);
         $plugin->onPlaybackStopped($event);
 
-        $this->assertTrue(true);
+        // Observable no-op: an early return must persist nothing.
+        $this->assertSame([], $repo->updateCalls);
     }
 
     public function testOnPlaybackStoppedSyncsProgressWhenAllConditionsMet(): void
@@ -451,6 +510,7 @@ final class AniListPluginLifecycleTest extends TestCase
         $entry = ['id' => 99, 'idMal' => 1, 'title' => ['romaji' => 'Test']];
 
         $http = new class ($entry) implements HttpClientInterface {
+            /** @param array<string, mixed>|null $entry */
             public function __construct(private ?array $entry)
             {
             }
@@ -488,6 +548,7 @@ final class AniListPluginLifecycleTest extends TestCase
 
         $entry = ['id' => 99, 'idMal' => 1, 'title' => ['romaji' => 'Test']];
         $http = new class ($entry) implements HttpClientInterface {
+            /** @param array<string, mixed>|null $entry */
             public function __construct(private ?array $entry)
             {
             }
@@ -523,6 +584,7 @@ final class AniListPluginLifecycleTest extends TestCase
         ];
 
         $http = new class (null) implements HttpClientInterface {
+            /** @param array<string, mixed>|null $entry */
             public function __construct(private ?array $entry)
             {
             }
@@ -565,10 +627,10 @@ final class AniListPluginLifecycleTest extends TestCase
         $this->setProp($plugin, 'itemRepository', null);
         $this->setProp($plugin, 'logger', new NullLogger());
 
-        // This should not throw
+        // The void seam must complete without building a client behind a null repo.
         $this->invoke($plugin, 'updateMediaItemMetadata', 'm1', ['foo' => 'bar']);
 
-        $this->assertTrue(true);
+        $this->assertNull($this->getProp($plugin, 'api'));
     }
 
     public function testBuildMetadataFromEntryScrubsEnumBackedStringFields(): void
@@ -578,7 +640,7 @@ final class AniListPluginLifecycleTest extends TestCase
         // they pass the same control/bidi scrub as titles.
         $plugin = $this->makePlugin(new ItemRepository());
 
-        $result = $this->invoke($plugin, 'buildMetadataFromEntry', [
+        $result = $this->invokeArray($plugin, 'buildMetadataFromEntry', [
             'format' => "TV\u{202E}",
             'status' => "FINISHED\x00",
             'season' => "\u{200F}WINTER",
@@ -627,7 +689,7 @@ final class AniListPluginLifecycleTest extends TestCase
             'nextAiringEpisode' => ['episode' => 5, 'airingAt' => 1700000000],
         ];
 
-        $result = $this->invoke($plugin, 'buildMetadataFromEntry', $entry);
+        $result = $this->invokeArray($plugin, 'buildMetadataFromEntry', $entry);
 
         $this->assertSame(1, $result['anilist_id']);
         $this->assertSame(2, $result['mal_id']);
@@ -665,7 +727,7 @@ final class AniListPluginLifecycleTest extends TestCase
             // most fields missing
         ];
 
-        $result = $this->invoke($plugin, 'buildMetadataFromEntry', $entry);
+        $result = $this->invokeArray($plugin, 'buildMetadataFromEntry', $entry);
 
         // id is set so anilist_id should be 1, but mal_id should be null (no idMal)
         $this->assertSame(1, $result['anilist_id']);
@@ -685,7 +747,7 @@ final class AniListPluginLifecycleTest extends TestCase
             'description' => null,
         ];
 
-        $result = $this->invoke($plugin, 'buildMetadataFromEntry', $entry);
+        $result = $this->invokeArray($plugin, 'buildMetadataFromEntry', $entry);
 
         $this->assertNull($result['description']);
     }
@@ -707,7 +769,7 @@ final class AniListPluginLifecycleTest extends TestCase
             'anilist_id' => 99,
         ];
 
-        $result = $this->invoke($plugin, 'gapFillMerge', $existing, $incoming);
+        $result = $this->invokeArray($plugin, 'gapFillMerge', $existing, $incoming);
 
         $this->assertSame('Existing Title', $result['title_romaji']);
         $this->assertSame(1, $result['mal_id']);
@@ -730,7 +792,7 @@ final class AniListPluginLifecycleTest extends TestCase
             'anilist_id' => 99,
         ];
 
-        $result = $this->invoke($plugin, 'gapFillMerge', $existing, $incoming);
+        $result = $this->invokeArray($plugin, 'gapFillMerge', $existing, $incoming);
 
         $this->assertSame('New Title', $result['title_romaji']);
         $this->assertSame(1, $result['mal_id']);
@@ -752,7 +814,7 @@ final class AniListPluginLifecycleTest extends TestCase
             'new_field' => 'value',
         ];
 
-        $result = $this->invoke($plugin, 'gapFillMerge', $existing, $incoming);
+        $result = $this->invokeArray($plugin, 'gapFillMerge', $existing, $incoming);
 
         // Existing non-empty value is preserved
         $this->assertSame(5, $result['anilist_id']);
@@ -847,6 +909,7 @@ final class AniListPluginLifecycleTest extends TestCase
 
         $entry = ['id' => 123, 'title' => ['romaji' => 'Test']];
         $http = new class ($entry) implements HttpClientInterface {
+            /** @param array<string, mixed>|null $entry */
             public function __construct(private ?array $entry)
             {
             }
@@ -865,9 +928,8 @@ final class AniListPluginLifecycleTest extends TestCase
         $api = new AniListApi($http, 'token', new NullLogger());
         $plugin = $this->makePlugin($repo, $api, $settings);
 
-        $result = $this->invoke($plugin, 'lookupAniListEntry', 1);
+        $result = $this->invokeArray($plugin, 'lookupAniListEntry', 1);
 
-        $this->assertNotNull($result);
         $this->assertSame(123, $result['id']);
     }
 
@@ -896,17 +958,9 @@ final class AniListPluginLifecycleTest extends TestCase
         $this->assertNull($result);
     }
 
-    private function recordingLogger(): \Psr\Log\AbstractLogger
+    private function recordingLogger(): LifecycleRecordingLogger
     {
-        return new class extends \Psr\Log\AbstractLogger {
-            /** @var list<array{string, string}> */
-            public array $records = [];
-
-            public function log($level, string|\Stringable $message, array $context = []): void
-            {
-                $this->records[] = [(string) $level, (string) $message];
-            }
-        };
+        return new LifecycleRecordingLogger();
     }
 
     public function testLookupAniListEntryLogsRenamedWarningOnApiException(): void
@@ -1039,11 +1093,10 @@ final class AniListPluginLifecycleTest extends TestCase
 
         $plugin = $this->makePlugin($repo);
 
-        $result = $this->invoke($plugin, 'findMediaItem', 'm1');
+        $item = $this->invokeObject($plugin, 'findMediaItem', MediaItem::class, 'm1');
 
-        $this->assertNotNull($result);
-        $this->assertSame('m1', $result->id);
-        $this->assertSame('Test Anime', $result->name);
+        $this->assertSame('m1', $item->id);
+        $this->assertSame('Test Anime', $item->name);
     }
 
     public function testEnqueueForEnrichmentDropsItemWhenQueueFull(): void
@@ -1063,7 +1116,7 @@ final class AniListPluginLifecycleTest extends TestCase
         $plugin->onMediaItemAdded(new \Phlix\Shared\Events\Library\MediaItemAdded('overflow_item', 'lib', '/x.mkv', 'episode'));
 
         // Queue should still be full (not grow beyond MAX_ENRICH_QUEUE)
-        $queue = $this->getProp($plugin, 'enrichQueue');
+        $queue = $this->getArrayProp($plugin, 'enrichQueue');
         $this->assertCount($maxQueue, $queue);
         $this->assertArrayNotHasKey('overflow_item', $queue);
     }
@@ -1081,33 +1134,9 @@ final class AniListPluginLifecycleTest extends TestCase
     // class does not exist in a test process.
     // ------------------------------------------------------------------
 
-    private function makeDisarmSpyPlugin(bool $disarmFails): object
+    private function makeDisarmSpyPlugin(bool $disarmFails): LifecycleDisarmSpyPlugin
     {
-        $plugin = new class extends AniListPlugin {
-            /** @var list<int> */
-            public array $arms = [];
-
-            /** @var list<int> */
-            public array $removals = [];
-
-            public bool $disarmFails = false;
-
-            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
-            {
-                $this->arms[] = $intervalSeconds;
-
-                return 777;
-            }
-
-            protected function removeRepeatingTimer(int $timerId): void
-            {
-                if ($this->disarmFails) {
-                    throw new \Error('simulated: no Workerman runtime');
-                }
-
-                $this->removals[] = $timerId;
-            }
-        };
+        $plugin = new LifecycleDisarmSpyPlugin();
 
         $plugin->disarmFails = $disarmFails;
 
@@ -1194,6 +1223,10 @@ final class AniListPluginLifecycleTest extends TestCase
         $this->assertFalse($this->invoke($plugin, 'isConfigured'));
 
         $logger = $this->getSpyProp($plugin, 'logger');
+        if (!$logger instanceof RecordingAniListLogger) {
+            $this->fail('the disarm spy must carry the recording logger double');
+        }
+
         $warnings = array_values(array_filter(
             $logger->records,
             static fn (array $r): bool => $r['level'] === 'warning'
@@ -1221,5 +1254,66 @@ final class AniListPluginLifecycleTest extends TestCase
             $this->getSpyProp($plugin, 'api'),
             'the gated tick must not rebuild the bearer-token client behind a disabled plugin'
         );
+    }
+}
+
+/**
+ * PSR-3 double recording [level, message] tuples (lifecycle tests).
+ *
+ * Named (not anonymous) so the recording factory can advertise the exact
+ * type — anonymous subclasses lose their members through the base-class
+ * return type and every `$logger->records` read fails static analysis.
+ */
+final class LifecycleRecordingLogger extends \Psr\Log\AbstractLogger
+{
+    /** @var list<array{string, string}> */
+    public array $records = [];
+
+    /**
+     * psr/log 3.0.2 LoggerTrait dispatches the string LogLevel constants,
+     * so a non-string level here means the double was driven off-contract —
+     * fail loudly rather than launder mixed through a (string) cast.
+     *
+     * @param mixed $level
+     */
+    public function log($level, string|\Stringable $message, array $context = []): void
+    {
+        $this->records[] = [
+            is_string($level) ? $level : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
+            (string) $message,
+        ];
+    }
+}
+
+/**
+ * Timer-seam spy for the phlix-anilist-002 disarm law (lifecycle tests).
+ *
+ * addRepeatingTimer() narrows its return to int: this spy always arms
+ * successfully, so `?int` would claim a null lane it can never take.
+ */
+final class LifecycleDisarmSpyPlugin extends AniListPlugin
+{
+    /** @var list<int> */
+    public array $arms = [];
+
+    /** @var list<int> */
+    public array $removals = [];
+
+    public bool $disarmFails = false;
+
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): int
+    {
+        $this->arms[] = $intervalSeconds;
+
+        return 777;
+    }
+
+    protected function removeRepeatingTimer(int $timerId): void
+    {
+        if ($this->disarmFails) {
+            throw new \Error('simulated: no Workerman runtime');
+        }
+
+        $this->removals[] = $timerId;
     }
 }

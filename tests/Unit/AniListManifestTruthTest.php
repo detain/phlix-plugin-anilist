@@ -58,7 +58,10 @@ final class AniListManifestTruthTest extends TestCase
 
     public function testMbstringIsDeclaredForTheLiveMbSubstrCall(): void
     {
-        $require = $this->composerJson()['require'];
+        $require = $this->composerJson()['require'] ?? null;
+        if (!is_array($require)) {
+            $this->fail('the composer manifest must carry a require section');
+        }
 
         $this->assertArrayHasKey('ext-mbstring', $require);
         $this->assertStringContainsString('mb_substr(', (string) file_get_contents(dirname(__DIR__, 2) . '/src/AniListPlugin.php'));
@@ -68,26 +71,55 @@ final class AniListManifestTruthTest extends TestCase
     {
         $manifest = $this->composerJson();
 
-        $this->assertArrayHasKey('workerman/http-client', $manifest['suggest'] ?? [], 'the host-supplied transport must be declared');
+        $suggest = $manifest['suggest'] ?? null;
+        if (!is_array($suggest)) {
+            $this->fail('the host-supplied transport must be declared via suggest');
+        }
+
+        $this->assertArrayHasKey('workerman/http-client', $suggest);
 
         foreach (['require', 'require-dev'] as $section) {
-            $keys = implode(array_keys($manifest[$section] ?? []));
-            $this->assertStringNotContainsString('workerman', $keys, "$section must not require the host-supplied transport — standalone installs/CI resolve it from the phlix host only");
+            $sectionMap = $manifest[$section] ?? null;
+            if (!is_array($sectionMap)) {
+                $this->fail("the composer manifest must carry a {$section} section");
+            }
+
+            $keys = [];
+            foreach ($sectionMap as $key => $constraint) {
+                $keys[] = (string) $key;
+            }
+
+            $this->assertStringNotContainsString('workerman', implode('', $keys), "$section must not require the host-supplied transport — standalone installs/CI resolve it from the phlix host only");
         }
     }
 
     public function testTheSharedConstraintLeftTheCaret021Trap(): void
     {
-        $require = $this->composerJson()['require'];
+        $require = $this->composerJson()['require'] ?? null;
+        if (!is_array($require)) {
+            $this->fail('the composer manifest must carry a require section');
+        }
 
         $this->assertArrayHasKey('detain/phlix-shared', $require);
-        $this->assertNotSame('^0.21.0', $require['detain/phlix-shared']);
+        $this->assertNotSame('^0.21.0', $require['detain/phlix-shared'] ?? null);
 
         $lock = json_decode((string) file_get_contents(dirname(__DIR__, 2) . '/composer.lock'), true);
-        $this->assertIsArray($lock);
-        foreach ($lock['packages'] as $package) {
-            if ($package['name'] === 'detain/phlix-shared') {
-                $this->assertSame('v0.54.0', $package['version'], 'the tracked lock must carry the estate-current shared era');
+        if (!is_array($lock)) {
+            $this->fail('composer.lock must decode to an array');
+        }
+
+        $packages = $lock['packages'] ?? null;
+        if (!is_array($packages)) {
+            $this->fail('composer.lock must carry a packages section');
+        }
+
+        foreach ($packages as $package) {
+            if (!is_array($package)) {
+                $this->fail('each locked package entry must be an array');
+            }
+
+            if (($package['name'] ?? null) === 'detain/phlix-shared') {
+                $this->assertSame('v0.54.0', $package['version'] ?? null, 'the tracked lock must carry the estate-current shared era');
             }
         }
     }

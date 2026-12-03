@@ -35,7 +35,7 @@ final class AniListLogScrubTest extends TestCase
      */
     public function testRemoteJsonProjectionStripsTheDelByteThatJsonEncodeLetsThrough(): void
     {
-        $projected = self::invokeStatic('remoteJsonForLog', ['x' => "a\x7Fb"]);
+        $projected = self::invokeString('remoteJsonForLog', ['x' => "a\x7Fb"]);
 
         self::assertStringNotContainsString("\x7F", $projected, 'raw DEL must never reach the log stream');
         self::assertStringContainsString('"x"', $projected, 'the JSON projection shape must survive the scrub');
@@ -50,7 +50,7 @@ final class AniListLogScrubTest extends TestCase
      */
     public function testRemoteJsonProjectionKeepsTheUnicodeEscapeTextIntact(): void
     {
-        $projected = self::invokeStatic('remoteJsonForLog', ['x' => "a\x1bb"]);
+        $projected = self::invokeString('remoteJsonForLog', ['x' => "a\x1bb"]);
 
         self::assertStringContainsString('\u001b', $projected, 'escaped control text is the safe log form — keep it');
         self::assertStringNotContainsString("\x1B", $projected, 'the raw ESC byte must not be present');
@@ -62,7 +62,7 @@ final class AniListLogScrubTest extends TestCase
      */
     public function testRemoteJsonProjectionNamesUnserializableValues(): void
     {
-        self::assertSame('(unserializable)', self::invokeStatic('remoteJsonForLog', ['x' => INF]));
+        self::assertSame('(unserializable)', self::invokeString('remoteJsonForLog', ['x' => INF]));
     }
 
     /**
@@ -71,7 +71,7 @@ final class AniListLogScrubTest extends TestCase
      */
     public function testRemoteJsonProjectionCapsTheBoundedLength(): void
     {
-        $projected = self::invokeStatic('remoteJsonForLog', ['x' => str_repeat('a', 300)]);
+        $projected = self::invokeString('remoteJsonForLog', ['x' => str_repeat('a', 300)]);
 
         self::assertSame(211, mb_strlen($projected), '200-char ceiling + the 11-char truncation marker');
         self::assertStringEndsWith('[truncated]', $projected);
@@ -129,15 +129,14 @@ final class AniListLogScrubTest extends TestCase
     {
         $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/AniListPlugin.php');
 
-        self::assertSame(
-            1,
-            preg_match(
-                '/private static function remoteJsonForLog\(array \$value\): string\s*\{(.*?)\n    \}/s',
-                $source,
-                $match
-            ),
-            'the projection method body must be locatable'
+        $located = preg_match(
+            '/private static function remoteJsonForLog\(array \$value\): string\s*\{(.*?)\n    \}/s',
+            $source,
+            $match
         );
+        if ($located !== 1) {
+            self::fail('the projection method body must be locatable');
+        }
         self::assertStringContainsString('self::printableForLog(', $match[1]);
         self::assertStringNotContainsString('self::boundedForLog(', $match[1]);
     }
@@ -155,5 +154,19 @@ final class AniListLogScrubTest extends TestCase
         $ref->setAccessible(true);
 
         return $ref->invoke(null, ...$args);
+    }
+
+    /**
+     * Reflection seam for projections that are declared to return a string:
+     * fail loudly when the seam is pointed at the wrong shape.
+     */
+    private static function invokeString(string $method, mixed ...$args): string
+    {
+        $value = self::invokeStatic($method, ...$args);
+        if (!is_string($value)) {
+            self::fail(sprintf('%s() must return a string, got %s', $method, get_debug_type($value)));
+        }
+
+        return $value;
     }
 }

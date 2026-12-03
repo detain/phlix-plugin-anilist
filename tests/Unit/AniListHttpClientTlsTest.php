@@ -77,7 +77,10 @@ final class FakeWorkermanHttpClientForTls
             return;
         }
 
-        $options['success'](new FakeWorkermanHttpResponseForTls());
+        $success = $options['success'] ?? null;
+        if (is_callable($success)) {
+            $success(new FakeWorkermanHttpResponseForTls());
+        }
     }
 }
 
@@ -420,7 +423,8 @@ final class AniListHttpClientTlsTest extends TestCase
             {
                 if (++$this->ticks > 1_000) {
                     // Runaway guard (see docblock): resolve so the wait ends.
-                    $success = FakeWorkermanHttpClientForTls::$heldOptions['success'];
+                    $held = FakeWorkermanHttpClientForTls::$heldOptions;
+                    $success = is_array($held) ? ($held['success'] ?? null) : null;
                     if (is_callable($success)) {
                         $success(new FakeWorkermanHttpResponseForTls());
                     }
@@ -485,7 +489,8 @@ final class AniListHttpClientTlsTest extends TestCase
         $client = new class extends HttpClient {
             protected function tick(): void
             {
-                $success = FakeWorkermanHttpClientForTls::$heldOptions['success'];
+                $held = FakeWorkermanHttpClientForTls::$heldOptions;
+                $success = is_array($held) ? ($held['success'] ?? null) : null;
                 if (is_callable($success)) {
                     $success(new FakeWorkermanHttpResponseForTls());
                 }

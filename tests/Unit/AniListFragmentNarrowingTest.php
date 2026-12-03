@@ -180,11 +180,19 @@ final class AniListFragmentNarrowingTest extends TestCase
         $meta = $this->buildMetadata(['id' => 1, 'genres' => $genres]);
 
         $stored = $meta['genres'];
+        if (!is_array($stored)) {
+            $this->fail('the stored genres column must be an array');
+        }
+
         $this->assertCount(30, $stored);
         $this->assertSame('Action', $stored[0]);
         $this->assertSame(str_repeat('G', 100), $stored[1]);
         $this->assertSame('g28', $stored[29]);
         foreach ($stored as $genre) {
+            if (!is_string($genre)) {
+                $this->fail('stored genres must be strings');
+            }
+
             $this->assertLessThanOrEqual(100, mb_strlen($genre));
         }
     }

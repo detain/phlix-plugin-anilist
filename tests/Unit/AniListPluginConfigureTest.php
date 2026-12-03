@@ -53,61 +53,21 @@ final class AniListPluginConfigureTest extends TestCase
     // reconcile.
     // ------------------------------------------------------------------
 
-    private function makeReconcileSpy(): object
+    private function makeReconcileSpy(): ConfigureReconcileSpyPlugin
     {
-        return new class extends AniListPlugin {
-            /** @var list<int> */
-            public array $arms = [];
-
-            /** @var list<int> */
-            public array $removals = [];
-
-            public bool $disarmFails = false;
-
-            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
-            {
-                $this->arms[] = $intervalSeconds;
-
-                return 777 + count($this->arms);
-            }
-
-            protected function removeRepeatingTimer(int $timerId): void
-            {
-                if ($this->disarmFails) {
-                    throw new \Error('simulated: no Workerman runtime');
-                }
-
-                $this->removals[] = $timerId;
-            }
-        };
+        return new ConfigureReconcileSpyPlugin();
     }
 
     /**
-     * PSR-3 recording logger as an anonymous class: the suite's
+     * PSR-3 recording logger as a named in-file class: the suite's
      * RecordingAniListLogger lives inside another test FILE, so it is not
-     * loaded when this file runs targeted — an inline anon logger has no
-     * cross-file dependency and no name-collision risk in the full battery.
+     * loaded when this file runs targeted — an in-file named class has no
+     * cross-file dependency (and, unlike the previous anonymous form, its
+     * $records surface is statically visible to the widened phpstan run).
      */
-    private function makeRecordingLogger(): AbstractLogger
+    private function makeRecordingLogger(): ConfigureRecordingLogger
     {
-        return new class extends AbstractLogger {
-            /** @var list<array{level: string, message: string, context: array<mixed>}> */
-            public array $records = [];
-
-            /**
-             * @param mixed $level
-             * @param string|\Stringable $message
-             * @param array<mixed> $context
-             */
-            public function log($level, $message, array $context = []): void
-            {
-                $this->records[] = [
-                    'level' => (string) $level,
-                    'message' => (string) $message,
-                    'context' => $context,
-                ];
-            }
-        };
+        return new ConfigureRecordingLogger();
     }
 
     /**
@@ -138,6 +98,9 @@ final class AniListPluginConfigureTest extends TestCase
         return $this->spyProperty($obj, $name)->getValue($obj);
     }
 
+    /**
+     * @return array<string, mixed>
+     */
     private function gatewaySettings(int $minutes = 60): array
     {
         return [
@@ -341,5 +304,63 @@ final class AniListPluginConfigureTest extends TestCase
 
         $this->assertSame([3600], $plugin->arms, 'onEnable after an armed configure() must refuse the twin arm');
         $this->assertSame([], $plugin->removals);
+    }
+}
+
+/**
+ * Timer-reconcile spy (phlix-anilist-045: named so configure()/onEnable() and
+ * the recording surface are statically visible to the widened phpstan run).
+ * addRepeatingTimer() always returns a fresh id, so the override narrows the
+ * base seam's nullable return.
+ */
+final class ConfigureReconcileSpyPlugin extends AniListPlugin
+{
+    /** @var list<int> */
+    public array $arms = [];
+
+    /** @var list<int> */
+    public array $removals = [];
+
+    public bool $disarmFails = false;
+
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): int
+    {
+        $this->arms[] = $intervalSeconds;
+
+        return 777 + count($this->arms);
+    }
+
+    protected function removeRepeatingTimer(int $timerId): void
+    {
+        if ($this->disarmFails) {
+            throw new \Error('simulated: no Workerman runtime');
+        }
+
+        $this->removals[] = $timerId;
+    }
+}
+
+/**
+ * PSR-3 recording logger with the level string-guard (phlix-anilist-045):
+ * psr/log 3.0.2 LoggerTrait dispatches the string LogLevel constants, so a
+ * non-string level means the double was driven off-contract — fail loudly
+ * rather than launder mixed through a (string) cast.
+ */
+final class ConfigureRecordingLogger extends AbstractLogger
+{
+    /** @var list<array{level: string, message: string, context: array<mixed>}> */
+    public array $records = [];
+
+    /**
+     * @param mixed $level
+     * @param array<mixed> $context
+     */
+    public function log($level, string|\Stringable $message, array $context = []): void
+    {
+        $this->records[] = [
+            'level' => is_string($level) ? $level : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
+            'message' => (string) $message,
+            'context' => $context,
+        ];
     }
 }

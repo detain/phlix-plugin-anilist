@@ -184,7 +184,12 @@ final class AniListMutationNarrowingTest extends TestCase
         foreach ([0, -1, -100, PHP_INT_MIN] as $bogus) {
             $api->saveEpisodeProgress(1, $bogus);
 
-            $this->assertSame(1, $http->lastData['variables']['episode'], sprintf(
+            $variables = $http->lastData['variables'] ?? null;
+            if (!is_array($variables)) {
+                $this->fail('the dispatched payload must carry a variables map');
+            }
+
+            $this->assertSame(1, $variables['episode'], sprintf(
                 'episode %s on the wire must clamp to 1 (the mutation persists whatever it receives)',
                 var_export($bogus, true)
             ));
@@ -192,6 +197,11 @@ final class AniListMutationNarrowingTest extends TestCase
 
         // Positive control: a real episode travels untouched.
         $api->saveEpisodeProgress(1, 5);
-        $this->assertSame(5, $http->lastData['variables']['episode']);
+        $variables = $http->lastData['variables'] ?? null;
+        if (!is_array($variables)) {
+            $this->fail('the dispatched payload must carry a variables map');
+        }
+
+        $this->assertSame(5, $variables['episode']);
     }
 }

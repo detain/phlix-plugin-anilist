@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    PHPCS ruleset for tests/ (S-anilist-03, finding phlix-anilist-045).
+
+    The CI gate runs the strict `src` PSR-12 leg strictly and this ruleset
+    for the `tests` leg using this ruleset. Measured over the whole
+    tests/ tree (phpcs tests with the strict PSR-12 standard) before adoption: 240 sniff
+    violations in 6 sources, classified as:
+
+      137  PSR1.Methods.CamelCapsMethodName   (test_* / provide_* snake_case
+                                               house convention, same as
+                                               phlix-shared and phlix-anidb)
+       52  Generic.Files.LineLength           (warnings only — the long
+                                               behaviour-claim assertion
+                                               messages are kept readable)
+       47  PSR1.Classes.ClassDeclaration.MultipleClasses
+                                             (in-file named test doubles are
+                                               the house pattern: each spy
+                                               lives beside the test that
+                                               shapes it, PSR-4 silent)
+        2  PSR1.Classes.ClassDeclaration.MissingNamespace
+                                             (tests/bootstrap.php only: its
+                                               stub classes are global by
+                                               design for class_alias)
+        1  PSR1.Files.SideEffects             (tests/bootstrap.php only:
+                                               defining + aliasing is the
+                                               file's purpose)
+      The remaining source (1 violation, PSR12 control-structure spacing)
+      was a genuine violation and was FIXED in code, not excluded.
+
+    Excluding the two repo-wide conventions above (and scoping the two
+    bootstrap-only sniffs to that one file) leaves the full PSR-12 surface
+    enforced over tests/: every other sniff, including the whole PSR2/PSR12
+    method, namespace, use, and control-structure families, still reddens
+    the build. Warnings are reported but do not flip the gate exit code.
+-->
+<ruleset name="PhlixAniListTests">
+    <description>PSR-12 for the AniList tests tree, minus the two house conventions (snake_case test methods, in-file named doubles); bootstrap class/definition sniffs scoped to tests/bootstrap.php.</description>
+
+    <rule ref="PSR12"/>
+
+    <!-- Test methods are snake_case house-wide (phlix-shared/anidb precedent). -->
+    <rule ref="PSR1.Methods.CamelCapsMethodName">
+        <exclude-pattern>tests/*</exclude-pattern>
+    </rule>
+
+    <!-- Named in-file test doubles: one file, several shaped classes. -->
+    <rule ref="PSR1.Classes.ClassDeclaration.MultipleClasses">
+        <exclude-pattern>tests/*</exclude-pattern>
+    </rule>
+
+    <!-- tests/bootstrap.php declares global runtime stubs on purpose. -->
+    <rule ref="PSR1.Classes.ClassDeclaration.MissingNamespace">
+        <exclude-pattern>tests/bootstrap.php</exclude-pattern>
+    </rule>
+    <rule ref="PSR1.Files.SideEffects">
+        <exclude-pattern>tests/bootstrap.php</exclude-pattern>
+    </rule>
+
+    <!-- LineLength surfaces as warnings; keep them visible, do not gate on them. -->
+    <config name="ignore_warnings_on_exit" value="true"/>
+</ruleset>

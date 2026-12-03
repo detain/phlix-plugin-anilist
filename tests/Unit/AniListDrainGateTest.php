@@ -58,29 +58,9 @@ final class AniListDrainGateTest extends TestCase
      * Plugin subclass whose one-shot drain timer is a recorder: each arm is
      * appended to $drainArms and the callback is kept for manual firing.
      */
-    private function makeDrainSpyPlugin(bool $enabled = true): AniListPlugin
+    private function makeDrainSpyPlugin(bool $enabled = true): DrainGateSpyPlugin
     {
-        $plugin = new class extends AniListPlugin {
-            /** @var list<callable> */
-            public array $drainArms = [];
-
-            protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
-            {
-                $this->drainArms[] = $callback;
-
-                return true;
-            }
-
-            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
-            {
-                return null;
-            }
-
-            protected function budgetSlotPath(): ?string
-            {
-                return null;
-            }
-        };
+        $plugin = new DrainGateSpyPlugin();
 
         $this->setProp($plugin, 'settings', new AniListSettings(
             accessToken: 'test-token',
@@ -113,37 +93,9 @@ final class AniListDrainGateTest extends TestCase
     /**
      * AniList double counting MAL lookups — a lookup is the dial.
      */
-    private function countingApi(): AniListApi
+    private function countingApi(): DrainGateCountingApi
     {
-        return new class extends AniListApi {
-            public int $lookups = 0;
-
-            public function __construct()
-            {
-                $http = new class implements HttpClientInterface {
-                    public function post(string $url, array $data, array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-
-                    public function get(string $url, array $params = [], array $headers = []): array
-                    {
-                        throw new \LogicException('unused double');
-                    }
-                };
-                parent::__construct($http, 'test-token', new NullLogger());
-            }
-
-            /**
-             * @return array<string, mixed>|null
-             */
-            public function getMediaByMalId(int $malId): ?array
-            {
-                $this->lookups++;
-
-                return ['id' => 100 + $malId, 'idMal' => $malId, 'title' => ['romaji' => 'T' . $malId]];
-            }
-        };
+        return new DrainGateCountingApi();
     }
 
     private function enqueue(AniListPlugin $plugin, string $id): void
@@ -175,6 +127,20 @@ final class AniListDrainGateTest extends TestCase
     private function getProp(object $obj, string $name): mixed
     {
         return $this->prop($obj, $name)->getValue($obj);
+    }
+
+    /**
+     * Typed read of an int-typed private seam: narrows the mixed reflection
+     * value at the boundary so arithmetic on it is honest (phlix-anilist-045).
+     */
+    private function intProp(object $obj, string $name): int
+    {
+        $value = $this->getProp($obj, $name);
+        if (!is_int($value)) {
+            $this->fail(sprintf('Seam %s::%s() must hold an int, got %s', $obj::class, $name, get_debug_type($value)));
+        }
+
+        return $value;
     }
 
     /**
@@ -211,14 +177,14 @@ final class AniListDrainGateTest extends TestCase
         $this->enqueue($plugin, 'm1');
         $this->enqueue($plugin, 'm2');
         $this->assertTrue($this->getProp($plugin, 'drainArmed'));
-        $generation = $this->getProp($plugin, 'drainGeneration');
+        $generation = $this->intProp($plugin, 'drainGeneration');
 
         $plugin->onDisable();
 
         $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'the backlog must not survive disable');
         $this->assertSame([], $this->getProp($plugin, 'lookupMemo'), 'the lookup memo must not survive disable');
         $this->assertFalse($this->getProp($plugin, 'drainArmed'), 'the outstanding tick is stale: the flag says so');
-        $this->assertSame($generation + 1, $this->getProp($plugin, 'drainGeneration'));
+        $this->assertSame($generation + 1, $this->intProp($plugin, 'drainGeneration'));
     }
 
     public function test_stale_tick_after_disable_never_rebuilds_the_client(): void
@@ -399,40 +365,9 @@ final class AniListDrainGateTest extends TestCase
      * dir and the clock is a public fake, so pacing arithmetic is pinned
      * without wall-clock sleeps (phlix-anilist-011).
      */
-    private function makeLedgerPlugin(string $ledgerDir, RecordingAniListLogger $logger): AniListPlugin
+    private function makeLedgerPlugin(string $ledgerDir, RecordingAniListLogger $logger): DrainGateLedgerPlugin
     {
-        $plugin = new class($ledgerDir) extends AniListPlugin {
-            /** @var list<callable> */
-            public array $drainArms = [];
-            public float $fakeNow = 1000.0;
-
-            public function __construct(public string $ledgerDir)
-            {
-                parent::__construct();
-            }
-
-            protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
-            {
-                $this->drainArms[] = $callback;
-
-                return true;
-            }
-
-            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
-            {
-                return null;
-            }
-
-            protected function syncLockDir(): string
-            {
-                return $this->ledgerDir;
-            }
-
-            protected function budgetNow(): float
-            {
-                return $this->fakeNow;
-            }
-        };
+        $plugin = new DrainGateLedgerPlugin($ledgerDir);
 
         $this->setProp($plugin, 'settings', new AniListSettings(
             accessToken: 'test-token',
@@ -468,7 +403,12 @@ final class AniListDrainGateTest extends TestCase
 
     private function claimBudget(AniListPlugin $plugin): float
     {
-        return (float) $this->invokePrivate($plugin, 'claimBudgetSlot');
+        $claimed = $this->invokePrivate($plugin, 'claimBudgetSlot');
+        if (!is_float($claimed)) {
+            $this->fail('claimBudgetSlot() is declared to return float');
+        }
+
+        return $claimed;
     }
 
     public function test_budget_ledger_grants_at_the_shared_spacing_and_advances_the_slot(): void
@@ -669,7 +609,13 @@ final class AniListDrainGateTest extends TestCase
         // cost zero dials and zero metadata rewrites, yet still pop so the
         // backlog moves forward (phlix-anilist-047/048).
         $repo = $this->repo();
-        $repo->rows['m1']['metadata']['anilist_id'] = 777;
+        $seedMetadata = $repo->rows['m1']['metadata'];
+        if (!is_array($seedMetadata)) {
+            $this->fail('the repo fixture seed must carry an array metadata column');
+        }
+
+        $seedMetadata['anilist_id'] = 777;
+        $repo->rows['m1']['metadata'] = $seedMetadata;
         $this->setProp($plugin, 'itemRepository', $repo);
         $this->setProp($plugin, 'enrichQueue', ['m1' => true]);
 
@@ -682,5 +628,114 @@ final class AniListDrainGateTest extends TestCase
             $logger->hasRecord('debug', 'already enriched, skipping dial'),
             'the skipped dial is visible at debug'
         );
+    }
+}
+
+/**
+ * Plugin double whose one-shot drain timer records each arm (phlix-anilist-045:
+ * named so the recording surface is statically visible to the widened
+ * phpstan run that analyses tests/).
+ */
+final class DrainGateSpyPlugin extends AniListPlugin
+{
+    /** @var list<callable> */
+    public array $drainArms = [];
+
+    protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
+    {
+        $this->drainArms[] = $callback;
+
+        return true;
+    }
+
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+    {
+        return null;
+    }
+
+    protected function budgetSlotPath(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * Transport double for DrainGateCountingApi: every real dial path is sealed
+ * off, so a nonzero lookup count can only come from the tested code.
+ */
+final class DrainGateUnusedHttp implements HttpClientInterface
+{
+    public function post(string $url, array $data, array $headers = []): array
+    {
+        throw new \LogicException('unused double');
+    }
+
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        throw new \LogicException('unused double');
+    }
+}
+
+/**
+ * AniList double counting MAL lookups — a lookup is the dial. The stubbed
+ * entry always resolves, so the override's phpdoc drops the never-taken null.
+ */
+final class DrainGateCountingApi extends AniListApi
+{
+    public int $lookups = 0;
+
+    public function __construct()
+    {
+        parent::__construct(new DrainGateUnusedHttp(), 'test-token', new NullLogger());
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getMediaByMalId(int $malId): array
+    {
+        $this->lookups++;
+
+        return ['id' => 100 + $malId, 'idMal' => $malId, 'title' => ['romaji' => 'T' . $malId]];
+    }
+}
+
+/**
+ * Plugin double with the SHARED BUDGET LEDGER ON: the slot lives in a scratch
+ * dir and the clock is a public fake, so pacing arithmetic is pinned without
+ * wall-clock sleeps (phlix-anilist-011).
+ */
+final class DrainGateLedgerPlugin extends AniListPlugin
+{
+    /** @var list<callable> */
+    public array $drainArms = [];
+
+    public float $fakeNow = 1000.0;
+
+    public function __construct(public string $ledgerDir)
+    {
+        parent::__construct();
+    }
+
+    protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
+    {
+        $this->drainArms[] = $callback;
+
+        return true;
+    }
+
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+    {
+        return null;
+    }
+
+    protected function syncLockDir(): string
+    {
+        return $this->ledgerDir;
+    }
+
+    protected function budgetNow(): float
+    {
+        return $this->fakeNow;
     }
 }

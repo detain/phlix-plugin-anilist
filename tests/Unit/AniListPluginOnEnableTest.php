@@ -327,6 +327,10 @@ final class AniListPluginOnEnableTest extends TestCase
 
         $this->assertCount(1, $repo->updateCalls, 'the watchlist tick must persist now that resolution works');
         $written = $repo->updateCalls[0]['data']['metadata_json'];
+        if (!is_array($written)) {
+            $this->fail('the persisted metadata_json column must be an array');
+        }
+
         $this->assertSame('COMPLETED', $written['anilist_status'], 'status is authoritative, not gap-filled');
         $this->assertSame(99, $written['anilist_id']);
         $this->assertSame(9, $written['anilist_score']);
@@ -341,10 +345,13 @@ final class AniListPluginOnEnableTest extends TestCase
         $plugin = $this->makePlugin();
         $this->setProp($plugin, 'api', null);
 
-        // Should not throw
         $this->invoke($plugin, 'syncWatchlistFromAniList');
 
-        $this->assertTrue(true);
+        // Observable no-op: the api-less walk must not invent a repository.
+        $this->assertNull(
+            $this->getProp($plugin, 'itemRepository'),
+            'the api-less walk must not seat a repository'
+        );
     }
 
     public function testSyncWatchlistFromAniListSkipsWhenUsernameEmpty(): void
@@ -371,10 +378,13 @@ final class AniListPluginOnEnableTest extends TestCase
 
         $plugin = $this->makePlugin($settings, new NullLogger(), $api);
 
-        // Should not throw
         $this->invoke($plugin, 'syncWatchlistFromAniList');
 
-        $this->assertTrue(true);
+        // Observable no-op: the empty-page walk must not invent a repository.
+        $this->assertNull(
+            $this->getProp($plugin, 'itemRepository'),
+            'the empty-page walk must not seat a repository'
+        );
     }
 
     public function testSyncStatusListSkipsWhenApiNull(): void
@@ -383,10 +393,11 @@ final class AniListPluginOnEnableTest extends TestCase
         $plugin = $this->makePlugin();
         $this->setProp($plugin, 'api', null);
 
-        // Should not throw
-        $this->invoke($plugin, 'syncStatusList', 'testuser', 'CURRENT');
-
-        $this->assertTrue(true);
+        $this->assertSame(
+            true,
+            $this->invoke($plugin, 'syncStatusList', 'testuser', 'CURRENT'),
+            'an api-less sync reports vacuous completion'
+        );
     }
 
     public function testSyncStatusListHandlesApiException(): void
@@ -441,6 +452,7 @@ final class AniListPluginOnEnableTest extends TestCase
         ];
 
         $http = new class ($entry) implements HttpClientInterface {
+            /** @param array<string, mixed> $entry */
             public function __construct(private array $entry)
             {
             }
@@ -459,10 +471,11 @@ final class AniListPluginOnEnableTest extends TestCase
 
         $plugin = $this->makePlugin($settings, new NullLogger(), $api);
 
-        // Should not throw - skips entry with no malId
-        $this->invoke($plugin, 'syncStatusList', 'testuser', 'CURRENT');
-
-        $this->assertTrue(true);
+        $this->assertSame(
+            true,
+            $this->invoke($plugin, 'syncStatusList', 'testuser', 'CURRENT'),
+            'the malId-less entry must be skipped without aborting the page walk'
+        );
     }
 
     public function testUpdateWatchlistStatusSkipsWhenItemRepositoryNull(): void
@@ -470,13 +483,16 @@ final class AniListPluginOnEnableTest extends TestCase
         $plugin = $this->makePlugin();
         $this->setProp($plugin, 'itemRepository', null);
 
-        // Should not throw
         $this->invoke($plugin, 'updateWatchlistStatus', 12345, 99, 'CURRENT', [
             'score' => 85,
             'progress' => 5,
         ]);
 
-        $this->assertTrue(true);
+        // Observable no-op: the skip must not seat a repository.
+        $this->assertNull(
+            $this->getProp($plugin, 'itemRepository'),
+            'the skip must not seat a repository'
+        );
     }
 
     public function testUpdateWatchlistStatusSkipsWhenMalIdNotResolved(): void
@@ -516,10 +532,10 @@ final class AniListPluginOnEnableTest extends TestCase
         $plugin = $this->makePlugin($settings);
         $this->setProp($plugin, 'itemRepository', $repo);
 
-        // Should not throw
         $this->invoke($plugin, 'runScheduledSync');
 
-        $this->assertTrue(true);
+        // Observable no-op: the unconfigured skip must persist nothing.
+        $this->assertSame([], $repo->updateCalls, 'the unconfigured skip must persist nothing');
     }
 
     public function testSchedulePeriodicSyncSkipsWhenNotConfigured(): void
@@ -532,10 +548,13 @@ final class AniListPluginOnEnableTest extends TestCase
 
         $plugin = $this->makePlugin($settings);
 
-        // Should not throw - catches timer exception
         $this->invoke($plugin, 'schedulePeriodicSync');
 
-        $this->assertTrue(true);
+        // Observable no-op: an unconfigured schedule must seat no timer.
+        $this->assertNull(
+            $this->getProp($plugin, 'periodicTimerId'),
+            'an unconfigured schedule must seat no timer'
+        );
     }
 
     public function testSchedulePeriodicSyncCatchesTimerException(): void
@@ -549,10 +568,13 @@ final class AniListPluginOnEnableTest extends TestCase
         $logger = new RecordingAniListLogger();
         $plugin = $this->makePlugin($settings, $logger);
 
-        // Should not throw even though timer would fail outside workerman
         $this->invoke($plugin, 'schedulePeriodicSync');
 
-        $this->assertTrue(true);
+        // Observable no-op: a failed arm must leave no timer id seated.
+        $this->assertNull(
+            $this->getProp($plugin, 'periodicTimerId'),
+            'a failed arm must leave no timer id seated'
+        );
     }
 
     // ------------------------------------------------------------------

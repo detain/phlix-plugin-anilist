@@ -33,10 +33,10 @@ final class SyncProgressTransportRecorder implements HttpClientInterface
     /** @var array<string, mixed> */
     public array $lastData = [];
 
-    /** @var list<array<string, mixed>|Throwable> */
+    /** @var list<array<string, mixed>|\Throwable> */
     private array $queue;
 
-    /** @param list<array<string, mixed>|Throwable> $queue */
+    /** @param list<array<string, mixed>|\Throwable> $queue */
     public function __construct(array $queue = [])
     {
         $this->queue = $queue;
@@ -137,8 +137,19 @@ final class AniListSyncProgressTest extends TestCase
     {
         $settings = new AniListSettings(accessToken: 's3cret', username: 'joe');
 
-        $this->assertStringNotContainsString('s3cret', json_encode($settings), 'json_encode of settings must not carry the token');
-        $this->assertStringNotContainsString('s3cret', json_encode($settings->toSpaArray()));
+        $serialized = json_encode($settings);
+        if (!is_string($serialized)) {
+            $this->fail('settings must be json-encodable');
+        }
+
+        $this->assertStringNotContainsString('s3cret', $serialized, 'json_encode of settings must not carry the token');
+
+        $spa = json_encode($settings->toSpaArray());
+        if (!is_string($spa)) {
+            $this->fail('the SPA view of settings must be json-encodable');
+        }
+
+        $this->assertStringNotContainsString('s3cret', $spa);
     }
 
     public function testEverySettingsReaderInSrcUsesTheAccessor(): void
@@ -175,8 +186,13 @@ final class AniListSyncProgressTest extends TestCase
         $api = new AniListApi($http, 'tok', new NullLogger());
 
         $this->assertSame(10, $api->getMediaListProgress(555));
-        $this->assertStringContainsString('mediaListEntry', (string) ($http->lastData['query'] ?? ''), 'the viewer-scoped field verified against the live schema must be the one queried');
-        $this->assertStringContainsString('progress', (string) ($http->lastData['query'] ?? ''));
+        $query = $http->lastData['query'] ?? null;
+        if (!is_string($query)) {
+            $this->fail('the dispatched payload must carry a string query');
+        }
+
+        $this->assertStringContainsString('mediaListEntry', $query, 'the viewer-scoped field verified against the live schema must be the one queried');
+        $this->assertStringContainsString('progress', $query);
     }
 
     public function testGetMediaListProgressNullWithoutEntry(): void
@@ -293,8 +309,14 @@ final class AniListSyncProgressTest extends TestCase
         $plugin = $this->makePluginWithApi($http);
 
         $this->assertNull($this->invokePrivate($plugin, 'lookupAniListEntry', [1]), 'failed lookup answers null for this call');
-        $entry = $this->invokePrivate($plugin, 'lookupAniListEntry', [1]);
-        $this->assertIsArray($entry, 'a transport failure must not poison the memo');
+
+        // The retry passes through an equivalent argument list: the first
+        // call's result must not be re-used here without a fresh dial.
+        $args = [1];
+        $entry = $this->invokePrivate($plugin, 'lookupAniListEntry', $args);
+        if (!is_array($entry)) {
+            $this->fail('a transport failure must not poison the memo');
+        }
         $this->assertSame(2, $http->postCount);
     }
 
@@ -335,7 +357,7 @@ final class AniListSyncProgressTest extends TestCase
     {
         $api = new AniListApi($http, 'tok', new NullLogger());
 
-        return new class(
+        return new class (
             new AniListSettings(accessToken: 'tok', username: 'joe', syncEnabled: true),
             new NullLogger(),
             $api

@@ -286,11 +286,16 @@ final class AniListWiringDegradedTest extends TestCase
         }
 
         $this->assertIsArray($warning, 'the boot warning must exist to carry the context');
+        $consequence = $warning['context']['consequence'] ?? null;
+        if (!is_string($consequence)) {
+            $this->fail('the warning context must carry a string consequence');
+        }
+
         $this->assertArrayHasKey('consequence', $warning['context']);
-        $this->assertStringContainsString('inert', $warning['context']['consequence']);
+        $this->assertStringContainsString('inert', $consequence);
         $this->assertSame(
             'wiring_degraded',
-            $warning['context']['spa'],
+            $warning['context']['spa'] ?? null,
             'the warning must name the SPA key an operator can act on'
         );
     }
@@ -313,7 +318,7 @@ final class RecordingWiringLogger extends AbstractLogger
     public function log($level, $message, array $context = []): void
     {
         $this->records[] = [
-            'level' => (string) $level,
+            'level' => is_string($level) ? $level : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
             'message' => (string) $message,
             'context' => $context,
         ];
