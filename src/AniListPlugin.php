@@ -333,6 +333,23 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private bool $tickStallAnnounced = false;
 
     /**
+     * Enable-time wiring outcome (phlix-anilist-054): true when the last
+     * onEnable() could NOT wire a usable ItemRepository — the container
+     * entry threw, or it answered with a foreign/absent instance. The
+     * plugin keeps running (the must-not-throw-at-boot law pins that one
+     * plugin's wiring gap never aborts the ~14 forked workers), but every
+     * watchlist write and id resolve null-skips silently; this flag makes
+     * that state VISIBLE — warned once per boot and projected as
+     * `wiring_degraded` by {@see getSettingsForSpa()} beside the
+     * phlix-anilist-016 `connection_failed` circuit state. Set only by
+     * onEnable(); cleared by a successfully wired onEnable() or by
+     * onDisable()'s fresh-cycle reset. configure() deliberately does NOT
+     * clear it: a settings save cannot re-wire the container, so clearing
+     * there would lie about the wiring.
+     */
+    private bool $wiringDegraded = false;
+
+    /**
      * Never null after construction: the constructor falls back to a
      * NullLogger, so call sites take a plain arrow rather than nullsafe
      * noise. Reassignable (not readonly) — onEnable() may adopt the host
@@ -506,6 +523,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // Only pulls collaborators out of the container and arms a timer; the
         // AniList API client and any HTTP are deferred to first use (the LAZY
         // "connect" step, {@see ensureApi()}).
+        //
+        // Failure posture (phlix-anilist-054): a wiring miss must not ABORT
+        // boot — the runtime law that one plugin's container gap never takes
+        // down all ~14 workers stands (the LifecycleInterface throw-to-abort
+        // expectation is the other half of the recorded collision, reported
+        // for owner ratification). What the resolution keeps is the warning;
+        // what it adds is that no failed enable may stay SILENT or invisible:
+        // every miss now marks {@see self::$wiringDegraded}, warns once at
+        // boot, and the flag ships to the SPA via getSettingsForSpa() beside
+        // the phlix-anilist-016 circuit verdict — "watchlist sync is inert
+        // because the repository never wired" becomes a visible operator
+        // fact instead of an absence.
         try {
             if ($this->logger instanceof NullLogger) {
                 $logger = $container->get(LoggerInterface::class);
@@ -513,11 +542,34 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             }
 
             $itemRepo = $container->get(ItemRepository::class);
-            $this->itemRepository = $itemRepo instanceof ItemRepository ? $itemRepo : null;
+            if ($itemRepo instanceof ItemRepository) {
+                $this->itemRepository = $itemRepo;
+                $this->wiringDegraded = false;
+            } else {
+                // Container answered with a foreign (or absent) instance:
+                // the pre-fix code nulled the slot without a single word and
+                // every watchlist write and id resolve has null-skipped in
+                // silence from then on. Degraded, loudly, and visible.
+                $this->itemRepository = null;
+                $this->wiringDegraded = true;
+                $this->logger->warning(
+                    'AniList: enable-time wiring degraded — container returned no usable ItemRepository',
+                    [
+                        'reason' => 'foreign-instance',
+                        'consequence' => 'watchlist writes and id resolves are inert until a clean re-enable',
+                        'spa' => 'wiring_degraded',
+                    ]
+                );
+            }
         } catch (\Throwable $e) {
-            // Never let a container miss take down worker boot.
+            // Never let a container miss take down worker boot — but never
+            // let it pass unseen either (phlix-anilist-054): mark the state
+            // and warn once, per worker boot.
+            $this->wiringDegraded = true;
             $this->logger->warning('AniList: enable-time wiring failed', [
                 'error' => $e->getMessage(),
+                'consequence' => 'watchlist writes and id resolves are inert until a clean re-enable',
+                'spa' => 'wiring_degraded',
             ]);
         }
 
@@ -612,6 +664,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->authFailureStreak = 0;
         $this->tickFailureStreak = 0;
         $this->tickStallAnnounced = false;
+        // Wiring-degraded flag (phlix-anilist-054): enable-time state, not
+        // operator state — the fresh-cycle reset lets a later enable re-probe
+        // the container and report its own honest wiring outcome.
+        $this->wiringDegraded = false;
 
         // Election-lock lifecycle (phlix-anilist-053): the per-tick release
         // normally unlinks the lock name itself, but a disable that lands
@@ -2953,12 +3009,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * outside this repo — surfaced via this shape per the step and
      * reported for closeout).
      *
+     * `wiring_degraded` (phlix-anilist-054) is the enable-time wiring
+     * verdict: true when the last onEnable() never received a usable
+     * ItemRepository, meaning watchlist writes and id resolves are inert
+     * until a clean re-enable. It ships beside the circuit state so an
+     * operator sees BOTH ways a fully configured plugin can be doing
+     * nothing — the host renders from this shape (reported for closeout).
+     *
      * @return array<string, mixed>
      */
     public function getSettingsForSpa(): array
     {
         return $this->settings->toSpaArray() + [
             'connection_failed' => $this->connectionFailed,
+            'wiring_degraded' => $this->wiringDegraded,
         ];
     }
 }
