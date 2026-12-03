@@ -295,7 +295,8 @@ watchlist walk, and the token-account check — runs in several forked
 workers, no single family gets to spend the whole budget: all of them pass
 through one shared per-account request-budget ledger before dialing (a
 flock-guarded, username-keyed slot file beside the election lock). Each
-claim reserves the next ~1/90 s slot, so the TOTAL dial rate of every chain
+claim hands out the next slot — about 0.67 s (60/90 s) after the previous
+grant — so the TOTAL dial rate of every chain
 on every worker of one account composes under the published ~90 req/min
 instead of each chain privately believing it owns that budget. Election
 still narrows the walk itself: only one worker per host is elected (via
@@ -331,10 +332,13 @@ auditing a missed sync).** Both backlogs live in process memory only:
   the cap are dropped with a warning, and the same shape holds for the
   progress queue (`MAX_PROGRESS_QUEUE`);
 - a server restart loses everything still queued — nothing converges
-  missed items retroactively; playback stops and library events re-enter
-  the queue when they next fire, and the periodic watchlist sync pulls
-  AniList's state back into Phlix, so a lost write-back re-converges on
-  the next scheduled walk at worst.
+  missed items retroactively. Playback stops and library events re-enter
+  the queue when they next fire, and that re-entry is the ONLY
+  re-convergence path: a lost progress write-back lands again on the
+  series' next stop (the newest episode wins when it does). The periodic
+  watchlist sync does not repair a lost write-back — it only PULLS
+  AniList's state into Phlix — and a walk that runs before that next stop
+  can temporarily overwrite local progress with the staler remote value.
 
 The requeue-on-failure law above covers failures WITHIN a running
 process's lifetime; across restarts and disables, the semantics stay

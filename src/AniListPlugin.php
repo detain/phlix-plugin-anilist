@@ -332,6 +332,29 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private const PROGRESS_DEFERRED = -1;
 
+    /**
+     * Token-account pairing check (phlix-anilist-022) answered: the sync
+     * paths may proceed (confirmed and latched, or nothing to confirm).
+     */
+    private const PAIRING_MATCHES = 1;
+
+    /**
+     * The pairing check ran and declined — an answered mismatch, a nameless
+     * viewer, or a transport failure on the dial. A refusal is never latched
+     * and bills the bounded-retry law where one is in force.
+     */
+    private const PAIRING_REFUSED = 0;
+
+    /**
+     * The pairing check never dialed: the shared per-account budget paused it
+     * before its viewer() call (phlix-anilist-011). This is NOT a refusal —
+     * callers treat it as a pause (the watchlist retries next tick exactly as
+     * a declined check would; the progress ladder reports an un-billed
+     * PROGRESS_DEFERRED) so starvation can never consume an entry's retry
+     * budget for a dial that never happened.
+     */
+    private const PAIRING_PAUSED = -1;
+
     private ?ItemRepository $itemRepository = null;
 
     /**
@@ -1194,9 +1217,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 );
             }
         }
-        // PROGRESS_DEFERRED (budget pause inside the ladder): the entry
-        // stays queued and un-billed; the plain floor interval below is
-        // already longer than one spacing, so the next tick re-claims.
+        // PROGRESS_DEFERRED (the shared budget paused the pairing check or a
+        // ladder dial): the entry stays queued and un-billed; the plain floor
+        // interval below is already longer than one spacing, so the next tick
+        // re-claims.
 
         if ($this->progressQueue === []) {
             return;
@@ -1941,11 +1965,14 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Outcome law (phlix-anilist-011): PROGRESS_DONE when the write landed
      * or was legitimately skipped (not newer, or no client to dial),
      * PROGRESS_FAILED when a dialed stage refused (probe or mutation threw,
-     * or the token-account pairing check declined) — the caller keeps the
-     * entry queued for a bounded retry — and PROGRESS_DEFERRED when the
-     * shared per-account budget paused the ladder before a dial; deferrals
-     * never bill an attempt against the entry's retry budget. Each dial
-     * (probe, mutation) claims its own slot from the ledger first.
+     * or the token-account pairing check ran and truly declined) — the
+     * caller keeps the entry queued for a bounded retry — and
+     * PROGRESS_DEFERRED when the shared per-account budget paused the
+     * pairing check or a dial stage before it dialed; deferrals never bill
+     * an attempt against the entry's retry budget, so a starved ladder
+     * simply retries on the next tick. Each dial — the pairing check while
+     * unverified, the probe, the mutation — claims its own slot from the
+     * ledger first.
      *
      * @param int $anilistId AniList media ID
      * @param int $episodeNumber Episode number completed
@@ -1967,11 +1994,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // Split-brain law (phlix-anilist-022): this write lands on the TOKEN
         // OWNER. Confirm before writing that the owner is the account the
         // admin configured; a refused check was already logged loudly here.
-        // A refusal — including a budget pause inside the check — now bills
-        // the bounded-retry law instead of silently losing the popped write
-        // (phlix-anilist-011), and a corrected setting self-heals within the
-        // entry's remaining attempts.
-        if (!$this->usernameMatchesTokenAccount()) {
+        // A genuine refusal — mismatch, nameless answer, or transport failure
+        // — now bills the bounded-retry law instead of silently losing the
+        // write, and a corrected setting self-heals within the entry's
+        // remaining attempts. A shared-budget pause is NOT a refusal: the
+        // check never dialed, so it reports an un-billed PROGRESS_DEFERRED
+        // (phlix-anilist-011 — starvation must not spend a retry budget).
+        $pairing = $this->usernameMatchesTokenAccount();
+        if ($pairing === self::PAIRING_PAUSED) {
+            return self::PROGRESS_DEFERRED;
+        }
+
+        if ($pairing !== self::PAIRING_MATCHES) {
             return self::PROGRESS_FAILED;
         }
 
@@ -2215,46 +2249,52 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * that would block a working setup on pure casing drift. Names that
      * differ beyond casing refuse.
      *
-     * Postures that refuse without latching (re-checked on the next path):
+     * Postures that decline without latching (re-checked on the next path):
      * a transport/API throw on the check (a hiccup must not be laundered
      * into a pass), an answered-but-nameless Viewer fragment — the
      * unauthenticated `Viewer: null` arm and any malformed shape both mean
      * "no identity was proven", which is not the same as "the identity
-     * matches" — and a shared-budget pause before the dial
-     * (phlix-anilist-011). configure()-time validation is impossible by this
-     * class's own WIRE law (onEnable/configure never touch the network at
-     * boot on ~14 workers), which is why the check lands here instead.
+     * matches". A shared-budget pause before the dial is a THIRD posture
+     * (phlix-anilist-011): it declines the path without latching like a
+     * refusal, but it is not one — nothing was dialed, so callers must not
+     * bill it against any bounded-retry law. configure()-time validation is
+     * impossible by this class's own WIRE law (onEnable/configure never touch
+     * the network at boot on ~14 workers), which is why the check lands here
+     * instead.
      *
-     * @return bool True when the sync paths may proceed — either confirmed
-     *              matching (latched), or nothing to confirm because a
-     *              stricter gate on the caller refuses the sync anyway
-     *              (null client, empty username: the settings boundary
-     *              fails a dirty configured name closed to "", and an
-     *              unconfigured plugin never reaches a sync path)
+     * @return int one self::PAIRING_MATCHES (proceed), self::PAIRING_REFUSED
+     *              (a real decline — mismatch, nameless answer, or transport
+     *              failure) or self::PAIRING_PAUSED (the shared budget never
+     *              let the check dial)
      */
-    private function usernameMatchesTokenAccount(): bool
+    private function usernameMatchesTokenAccount(): int
     {
         if ($this->viewerVerified === true) {
-            return true; // confirmed once for this client; never re-dialed
+            return self::PAIRING_MATCHES; // confirmed once for this client; never re-dialed
         }
 
         $api = $this->api;
         $username = $this->settings->username;
         if ($api === null || $username === '') {
-            return true;
+            // Nothing to confirm: the settings boundary fails a dirty
+            // configured name closed to "", ensureApi() builds no client
+            // without a token, and an unconfigured plugin never reaches a
+            // sync path — stricter gates on the caller refuse first.
+            return self::PAIRING_MATCHES;
         }
 
         $wait = $this->claimBudgetSlot();
         if ($wait > 0.0) {
-            // Budget pause (phlix-anilist-011): refuse WITHOUT latching —
-            // the same re-check posture as a transport hiccup refusal — so
-            // the chain simply tries the pairing check again next tick.
+            // Budget pause (phlix-anilist-011): decline WITHOUT latching and
+            // report it as a pause, not a refusal — the same re-check posture
+            // as a transport hiccup, except no dial happened and no retry
+            // budget may be billed for it.
             $this->logger->debug('AniList: token-account check paused under the shared request budget', [
                 'username' => self::usernameForLog($username),
                 'wait_sec' => round($wait, 3),
             ]);
 
-            return false;
+            return self::PAIRING_PAUSED;
         }
 
         try {
@@ -2266,7 +2306,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 'error' => $e->getMessage(),
             ]);
 
-            return false;
+            return self::PAIRING_REFUSED;
         }
 
         /** @var mixed $viewerName */
@@ -2277,7 +2317,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 ['username' => self::usernameForLog($username)]
             );
 
-            return false;
+            return self::PAIRING_REFUSED;
         }
 
         if (strcasecmp($viewerName, $username) !== 0) {
@@ -2291,12 +2331,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 'token_account_id' => is_int($viewerId) === true ? $viewerId : null,
             ]);
 
-            return false;
+            return self::PAIRING_REFUSED;
         }
 
         $this->viewerVerified = true;
 
-        return true;
+        return self::PAIRING_MATCHES;
     }
 
     /**
@@ -3129,8 +3169,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // Split-brain law (phlix-anilist-022): never walk a list that the
         // token's own account does not answer to — the reads below are
         // userName-addressed while every write-back follows the token. A
-        // refusal was already logged loudly by the check.
-        if (!$this->usernameMatchesTokenAccount()) {
+        // refusal was already logged loudly by the check; a shared-budget
+        // pause (phlix-anilist-011) stops the walk the same way, to be
+        // retried by the next scheduled tick.
+        if ($this->usernameMatchesTokenAccount() !== self::PAIRING_MATCHES) {
             return;
         }
 

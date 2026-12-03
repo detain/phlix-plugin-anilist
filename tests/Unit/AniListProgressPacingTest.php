@@ -37,7 +37,12 @@
  *    and announces degradation exactly once per enable cycle;
  * 10. offline (no Workerman in vendor — suggested-only dependency) the
  *     production cooperativeSleepAvailable() probe is FALSE, so the bounded
- *     fallback is the shipped default path this test environment exercises.
+ *     fallback is the shipped default path this test environment exercises;
+ * 11. the token-account pairing check is three-state (phlix-anilist-011
+ *     review round 1): a genuine decline bills the bounded-retry law, but a
+ *     shared-budget pause before the check ever dials is an un-billed
+ *     PROGRESS_DEFERRED — starvation must never spend retries on a dial
+ *     that never happened.
  *
  * The drain timer is observed through the protected addOneShotTimer() seam
  * (the AniListDrainGateTest posture); the pacing branches through the
@@ -126,7 +131,7 @@ final class AniListProgressPacingTest extends TestCase
      * HTTP — the transport double throws, so any accidental dial explodes
      * instead of silently passing.
      */
-    private function makeFakeApi(): AniListApi
+    private function makeFakeApi(string $viewerName = 'user'): AniListApi
     {
         $http = new class implements HttpClientInterface {
             public function post(string $url, array $data, array $headers = []): array
@@ -140,7 +145,7 @@ final class AniListProgressPacingTest extends TestCase
             }
         };
 
-        return new class ($http) extends AniListApi {
+        return new class ($http, $viewerName) extends AniListApi {
             /** @var list<int> */
             public array $saveOrder = [];
             /** @var list<int> */
@@ -152,11 +157,16 @@ final class AniListProgressPacingTest extends TestCase
 
             public ?int $probeResult = null;
 
+            public function __construct(HttpClientInterface $http, public string $viewerName = 'user')
+            {
+                parent::__construct($http);
+            }
+
             public function viewer(): ?array
             {
                 $this->viewerCalls++;
 
-                return ['id' => 7, 'name' => 'user'];
+                return ['id' => 7, 'name' => $this->viewerName];
             }
 
             public function getMediaListProgress(int $mediaId): ?int
@@ -440,6 +450,165 @@ final class AniListProgressPacingTest extends TestCase
         $this->assertSame([123, 456], $api->saveOrder, 'the backlog drains in FIFO order');
         $this->assertSame([], $this->getProp($plugin, 'progressQueue'), 'the completed ladder pops');
         $this->assertSame([], $this->getProp($plugin, 'progressAttempts'), 'attempt map clears with the entry');
+    }
+
+    // ------------------------- pairing pause vs refusal (r1 three-state law)
+
+    /** @var list<string> scratch ledger dirs this test class planted. */
+    private array $ledgerDirs = [];
+
+    protected function tearDown(): void
+    {
+        foreach ($this->ledgerDirs as $dir) {
+            foreach (glob($dir . '/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir);
+        }
+
+        $this->ledgerDirs = [];
+    }
+
+    /**
+     * Ledger-on spy: the same timer-seam posture as makeArmedSpy, but the
+     * shared budget slot lives in a scratch directory (real ledger code,
+     * real clock), so a test can plant a future next-allowed and starve the
+     * pairing check's claim — or let the first claim grant freely.
+     *
+     * @return array{0: AniListPlugin, 1: AniListApi, 2: RecordingAniListLogger}
+     */
+    private function makeLedgerSpyPlugin(string $viewerName = 'user'): array
+    {
+        $dir = sys_get_temp_dir() . '/phlix-anilist-r1-' . getmypid() . '-' . bin2hex(random_bytes(4));
+        $this->ledgerDirs[] = $dir;
+        mkdir($dir, 0700, true);
+
+        $plugin = new class ($dir) extends AniListPlugin {
+            /** @var list<callable> */
+            public array $oneShotArms = [];
+
+            public function __construct(public string $ledgerDir)
+            {
+                parent::__construct();
+            }
+
+            protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
+            {
+                $this->oneShotArms[] = $callback;
+
+                return true;
+            }
+
+            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+            {
+                return null;
+            }
+
+            protected function syncLockDir(): string
+            {
+                return $this->ledgerDir;
+            }
+        };
+
+        $api = $this->makeFakeApi($viewerName);
+        $logger = new RecordingAniListLogger();
+
+        $this->setProp($plugin, 'settings', new AniListSettings(
+            accessToken: 'test-token',
+            username: 'user',
+            syncEnabled: true,
+        ));
+        $this->setProp($plugin, 'enabled', true);
+        $this->setProp($plugin, 'api', $api);
+        $this->setProp($plugin, 'logger', $logger);
+        $this->setProp($plugin, 'itemRepository', new ItemRepository());
+
+        return [$plugin, $api, $logger];
+    }
+
+    private function ledgerSlotPath(string $dir): string
+    {
+        return $dir . '/phlix-anilist-budget-' . hash('sha256', 'user') . '.slot';
+    }
+
+    /** Plant a far-future next-allowed (0600, the mode the ledger demands). */
+    private function plantFutureSlot(string $path): void
+    {
+        $previous = umask(0077);
+        $handle = fopen($path, 'c');
+        umask($previous);
+
+        $this->assertNotFalse($handle);
+        $this->assertNotFalse(fwrite($handle, '9999999999.000000'));
+        fclose($handle);
+    }
+
+    public function testBudgetPausedPairingCheckDefersUnbilled(): void
+    {
+        // Three-state pairing (phlix-anilist-011, review round 1): a budget
+        // pause BEFORE the check dials is an un-billed PROGRESS_DEFERRED —
+        // nothing is dialed, nothing is popped, no attempt is spent, and the
+        // chain re-arms to try the pairing check again next tick.
+        [$plugin, $api, $logger] = $this->makeLedgerSpyPlugin();
+        $this->plantFutureSlot($this->ledgerSlotPath($plugin->ledgerDir));
+
+        $this->invokePrivate($plugin, 'enqueueProgressSync', 123, 5);
+        ($plugin->oneShotArms[0])();
+
+        $this->assertSame(0, $api->viewerCalls, 'a starved check never reaches its dial');
+        $this->assertSame(0, $api->probeCalls, 'the ladder stops before the probe');
+        $this->assertSame([], $api->saveOrder, 'no blind writes under starvation');
+        $this->assertSame(
+            [123 => 5],
+            $this->getProp($plugin, 'progressQueue'),
+            'the paused entry is neither popped nor re-ordered'
+        );
+        $this->assertSame(
+            [],
+            $this->getProp($plugin, 'progressAttempts'),
+            'a pause must not bill the bounded-retry budget'
+        );
+        $this->assertFalse($this->getProp($plugin, 'viewerVerified'), 'a pause never latches');
+        $this->assertTrue(
+            $logger->hasRecord('debug', 'AniList: token-account check paused under the shared request budget'),
+            'the pause is recorded at the check itself'
+        );
+        $this->assertFalse(
+            $logger->hasRecord('warning', 'AniList: progress write failed'),
+            'starvation is not announced as a write failure'
+        );
+        $this->assertCount(2, $plugin->oneShotArms, 'the deferred tick re-arms the chain');
+    }
+
+    public function testRefusedPairingCheckStillBillsBoundedRetry(): void
+    {
+        // The other half of the three-state law: a REAL pairing refusal
+        // (dial ran, name mismatched) still bills the bounded-retry law —
+        // the pause exemption must not launder genuine refusals into
+        // infinite requeues.
+        [$plugin, $api, $logger] = $this->makeLedgerSpyPlugin('someone-else');
+
+        $this->invokePrivate($plugin, 'enqueueProgressSync', 123, 5);
+        ($plugin->oneShotArms[0])();
+
+        $this->assertSame(1, $api->viewerCalls, 'a granted slot lets the check dial once');
+        $this->assertSame(0, $api->probeCalls, 'the refusal stops the ladder before the probe');
+        $this->assertSame([123 => 5], $this->getProp($plugin, 'progressQueue'), 'the refused entry stays queued');
+        $this->assertSame(
+            [123 => 1],
+            $this->getProp($plugin, 'progressAttempts'),
+            'a refusal — unlike a pause — bills exactly one attempt'
+        );
+        $this->assertFalse($this->getProp($plugin, 'viewerVerified'), 'a refusal never latches');
+        $this->assertTrue(
+            $logger->hasRecord('error', 'AniList: configured username does not address the token account'),
+            'the mismatch itself stays loud (phlix-anilist-022)'
+        );
+        $this->assertTrue(
+            $logger->hasRecord('warning', 'AniList: progress write failed; entry stays queued for bounded retry'),
+            'the bounded-retry law is announced for the refusal'
+        );
+        $this->assertCount(2, $plugin->oneShotArms, 'the chain continues within the bound');
     }
 
     // --------------------------------------------- 040: pageSleep pacing
