@@ -14,7 +14,9 @@
  *    (ANL-009: a transport fault is never laundered into a per-item miss);
  * 5. carry-through (phlix-anilist-018): the enrichment chain reads each row
  *    exactly once, and a watchlist write reuses the row resolve already
- *    performed instead of re-fetching by id.
+ *    performed instead of re-fetching by id;
+ * 6. within a cycle the memo retains the BUILT metadata projection, never a
+ *    raw MEDIA_FIELDS row (S-anilist-18 / phlix-anilist-046).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -158,7 +160,7 @@ final class AniListBatchDrainTest extends TestCase
         $api = new BatchDrainAnsweringApi();
         $plugin = $this->makePlugin($repo, $api, new RecordingAniListLogger());
         $this->setProp($plugin, 'lookupMemo', [
-            1 => ['id' => 101, 'idMal' => 1, 'title' => ['romaji' => 'Memo']],
+            1 => ['anilist_id' => 101, 'mal_id' => 1, 'title_romaji' => 'Memo'],
         ]);
         $this->queue($plugin, ['m1']);
 
@@ -169,6 +171,34 @@ final class AniListBatchDrainTest extends TestCase
         $this->assertSame(0, $api->singleLookups);
         $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
         $this->assertSame(['m1'], array_column($repo->updateCalls, 'id'));
+    }
+
+    public function test_the_batched_page_memoizes_built_projections_not_raw_rows(): void
+    {
+        $repo = $this->countingRepo(['m1' => 1]);
+        $api = new BatchDrainAnsweringApi();
+        $plugin = $this->makePlugin($repo, $api, new RecordingAniListLogger());
+
+        // Called directly (not via onDrainTick): the empty-queue law clears
+        // the memo once a cycle ends, and what is under test here is the
+        // SHAPE retained while the cycle still runs.
+        $this->invokePrivate($plugin, 'drainEnrichmentBatch', [['m1']]);
+
+        $memo = $this->getProp($plugin, 'lookupMemo');
+        $this->assertTrue(is_array($memo), 'the lookup memo is an array');
+        $held = $memo[1] ?? null;
+        $this->assertTrue(is_array($held), 'the answered id must be memoized');
+        // S-anilist-18 (phlix-anilist-046): what a cycle retains is the BUILT
+        // metadata projection — the same shape the writer persists — never the
+        // raw MEDIA_FIELDS row. A page of thousands of answers must cost the
+        // capped projection's bytes, not the whole graph payload.
+        $this->assertSame(101, $held['anilist_id'] ?? null, 'projection carries anilist_id');
+        $this->assertSame(1, $held['mal_id'] ?? null, 'projection carries mal_id');
+        $this->assertSame('T1', $held['title_romaji'] ?? null, 'projection carries flattened title');
+        $this->assertArrayNotHasKey('id', $held, 'raw AniList id key must never enter the memo');
+        $this->assertArrayNotHasKey('idMal', $held, 'raw MAL id key must never enter the memo');
+        $this->assertArrayNotHasKey('title', $held, 'raw nested title object must never enter the memo');
+        $this->assertArrayNotHasKey('coverImage', $held, 'raw image object must never enter the memo');
     }
 
     public function test_an_absent_id_on_the_page_is_a_definitive_miss_and_pops(): void

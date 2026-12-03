@@ -6,8 +6,8 @@
  * The progress-sync stop path used to require prior enrichment to have
  * stamped `anilist_id` on the media row: without it the stop died on a
  * silent debug line and the completed episode was lost invisibly, even
- * though the drain cycle's `mal_id` lookup memo may already hold the
- * AniList entry. The path now (a) falls back to that memo — a pure local
+ * though the drain cycle's `mal_id` lookup memo may already hold the built
+ * metadata projection. The path now (a) falls back to that memo — a pure local
  * read, so the phlix-anilist-006 event-path no-dial law still holds —
  * warning when a write is rescued this way, and (b) logs the eventual
  * skip at warning level so lost progress is visible.
@@ -19,8 +19,8 @@
  *    event path stays dial-free; the override would throw if reached);
  * 3. an item without `mal_id` at all skips loudly with mal_id context
  *    null;
- * 4. a definitive not-found memo entry (null) and an entry without an
- *    integer id both skip loudly, never dialing;
+ * 4. a definitive not-found memo entry (null) and a projection without an
+ *    integer anilist_id both skip loudly, never dialing;
  * 5. a row that already carries an integer `anilist_id` keeps the old
  *    quiet direct path (zero log records);
  * 6. the episode_number guard still precedes the fallback: an unnumbered
@@ -165,7 +165,7 @@ final class AniListProgressMalFallbackTest extends TestCase
 
     public function testMemoHitResolvesLoudlyAndEnqueuesWithoutDialing(): void
     {
-        [$plugin, $api, $logger] = $this->makeWiredPlugin([], [1 => ['id' => 999, 'idMal' => 1]]);
+        [$plugin, $api, $logger] = $this->makeWiredPlugin([], [1 => ['anilist_id' => 999, 'mal_id' => 1]]);
 
         $plugin->onPlaybackStopped($this->stopEvent());
 
@@ -224,7 +224,7 @@ final class AniListProgressMalFallbackTest extends TestCase
 
     public function testMemoEntryWithoutIntegerIdSkipsLoudly(): void
     {
-        [$plugin, $api, $logger] = $this->makeWiredPlugin([], [1 => ['id' => '999']]);
+        [$plugin, $api, $logger] = $this->makeWiredPlugin([], [1 => ['anilist_id' => '999']]);
 
         $plugin->onPlaybackStopped($this->stopEvent());
 

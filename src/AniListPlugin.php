@@ -536,14 +536,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private bool $budgetLedgerDegradedWarned = false;
 
     /**
-     * mal_id => AniList entry (null = definitive not-found), scoped to one
-     * drain cycle (M-ANILIST-15).
+     * mal_id => the BUILT metadata projection for that id (null = definitive
+     * not-found), scoped to one drain cycle (M-ANILIST-15).
      *
      * A burst of stop events can carry several items of the SAME series (same
      * mal_id), and each queued item re-hit getMediaByMalId() for it. Transient
      * failures are deliberately NOT memoized — a transport hiccup is not a
      * definitive absence — and the memo resets when the queue runs dry so a
      * later cycle re-resolves fresh.
+     *
+     * What a cycle RETAINS is the projection produced by
+     * buildMetadataFromEntry(), never the raw MEDIA_FIELDS row (phlix-anilist-046):
+     * a page of thousands of answers would otherwise pin tens of MB of graph
+     * payload (nested title/coverImage/nextAiringEpisode objects) for the whole
+     * cycle even though every consumer reads only the capped, scrubbed fields
+     * the projection already carries.
      *
      * @var array<int, array<string, mixed>|null>
      */
@@ -1142,9 +1149,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         foreach ($malIds as $malId) {
             // The page is a definitive answer for every id it was asked
-            // about: a present entry memoizes as itself, an absent one as
+            // about: a present entry memoizes as its BUILT PROJECTION (never
+            // the raw MEDIA_FIELDS row — phlix-anilist-046), an absent one as
             // the not-found it is.
-            $this->lookupMemo[$malId] = $entries[$malId] ?? null;
+            $entry = $entries[$malId] ?? null;
+            $this->lookupMemo[$malId] = $entry === null ? null : $this->buildMetadataFromEntry($entry);
 
             foreach ($pending[$malId] as $grouped) {
                 $this->enrichMediaItem($grouped['item'], $grouped['metadata']);
@@ -1561,8 +1570,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         $externalId = $prepared['mal_id'];
 
-        $anilistEntry = $this->lookupAniListEntry($externalId);
-        if ($anilistEntry === null) {
+        $metadata = $this->lookupAniListMetadata($externalId);
+        if ($metadata === null) {
             $this->logger->debug('AniList: no entry found for external ID', [
                 'media_item_id' => $mediaItemId,
                 'external_id' => $externalId,
@@ -1570,7 +1579,6 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $metadata = $this->buildMetadataFromEntry($anilistEntry);
         $this->updateMediaItemMetadata($mediaItemId, $metadata, false, $prepared['metadata']);
 
         // Log the SCRUBBED stored projection, not the raw entry field:
@@ -1603,17 +1611,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Look up an entry on AniList by its MyAnimeList ID.
+     * Resolve the built metadata projection for a MyAnimeList ID.
      *
      * The body only ever resolves `mal_id` values via getMediaByMalId(); the
      * former `$type` parameter and the "or AniList ID" claim in the old docblock
-     * were never honored and are gone.
+     * were never honored and are gone. Definitive answers are memoized AS the
+     * projection (phlix-anilist-046): the drain cycle retains the capped,
+     * scrubbed shape every consumer reads, never the raw MEDIA_FIELDS row.
      *
      * @param int $externalId MyAnimeList ID (from the item's `mal_id` metadata)
      *
-     * @return array<string, mixed>|null The AniList entry or null
+     * @return array<string, mixed>|null The built projection, a definitive
+     *         not-found as null, or null when nothing could be resolved
+     *         (missing handle, transport failure)
      */
-    private function lookupAniListEntry(int $externalId): ?array
+    private function lookupAniListMetadata(int $externalId): ?array
     {
         if ($this->api === null) {
             return null;
@@ -1629,9 +1641,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         try {
             $entry = $this->api->getMediaByMalId($externalId);
             $this->noteApiSuccess();
-            $this->lookupMemo[$externalId] = $entry;
+            $projection = $entry === null ? null : $this->buildMetadataFromEntry($entry);
+            $this->lookupMemo[$externalId] = $projection;
 
-            return $entry;
+            return $projection;
         } catch (AniListApiException $e) {
             $this->noteApiFailure($e);
             $this->logger->warning('AniList: failed to look up entry by MAL id', [
@@ -1650,9 +1663,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * per-drain-cycle lookup memo as a pure array read and NEVER dials the
      * API, so a stop event can reuse an id the enrichment path already
      * resolved without introducing a blocking transport call. Every miss
-     * (no entry, definitive not-found, or an entry without an integer id)
-     * answers null and the caller decides how loudly to report the loss
-     * (phlix-anilist-051).
+     * (no projection, definitive not-found, or a projection without an
+     * integer anilist_id) answers null and the caller decides how loudly to
+     * report the loss (phlix-anilist-051).
      *
      * @param int $malId MyAnimeList ID from the item's metadata
      *
@@ -1660,12 +1673,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private function anilistIdFromMemo(int $malId): ?int
     {
-        $entry = $this->lookupMemo[$malId] ?? null;
-        if (is_array($entry) === false) {
+        $projection = $this->lookupMemo[$malId] ?? null;
+        if (is_array($projection) === false) {
             return null;
         }
 
-        $id = $entry['id'] ?? null;
+        $id = $projection['anilist_id'] ?? null;
 
         return is_int($id) ? $id : null;
     }
@@ -1691,8 +1704,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * ({@see self::storedText()}, {@see self::descriptionText()},
      * {@see self::httpsUrlOrNull()}): the 8 MiB response ceiling alone let a
      * single field carry megabytes into metadata_json (phlix-anilist-014).
+     * This built projection — not the raw row — is also what the drain-cycle
+     * lookup memo retains (phlix-anilist-046).
      *
-     * @param array<string, mixed> $entry AniList media entry
+     * @param array<array-key, mixed> $entry AniList media entry (raw decoded
+     *        graph payload: every read below is guarded, the shape is not
+     *        trusted)
      *
      * @return array<string, mixed> Metadata key-value array
      */

@@ -876,7 +876,7 @@ final class AniListPluginLifecycleTest extends TestCase
         $this->assertNull($result);
     }
 
-    public function testLookupAniListEntryReturnsNullWhenApiNotSet(): void
+    public function testLookupAniListMetadataReturnsNullWhenApiNotSet(): void
     {
         $repo = new ItemRepository();
         $ref = new \ReflectionClass(new class extends AniListPlugin {
@@ -897,12 +897,12 @@ final class AniListPluginLifecycleTest extends TestCase
         $this->setProp($plugin, 'api', null);
         $this->setProp($plugin, 'logger', new NullLogger());
 
-        $result = $this->invoke($plugin, 'lookupAniListEntry', 123);
+        $result = $this->invoke($plugin, 'lookupAniListMetadata', 123);
 
         $this->assertNull($result);
     }
 
-    public function testLookupAniListEntryReturnsEntryOnSuccess(): void
+    public function testLookupAniListMetadataReturnsProjectionOnSuccess(): void
     {
         $repo = new ItemRepository();
         $settings = new AniListSettings(accessToken: 'token', username: 'user');
@@ -928,12 +928,14 @@ final class AniListPluginLifecycleTest extends TestCase
         $api = new AniListApi($http, 'token', new NullLogger());
         $plugin = $this->makePlugin($repo, $api, $settings);
 
-        $result = $this->invokeArray($plugin, 'lookupAniListEntry', 1);
+        $result = $this->invokeArray($plugin, 'lookupAniListMetadata', 1);
 
-        $this->assertSame(123, $result['id']);
+        // The build projection carries the scrubbed/capped shape (phlix-anilist-046):
+        // anilist_id, not the raw entry's id key.
+        $this->assertSame(123, $result['anilist_id']);
     }
 
-    public function testLookupAniListEntryReturnsNullOnApiException(): void
+    public function testLookupAniListMetadataReturnsNullOnApiException(): void
     {
         $repo = new ItemRepository();
         $settings = new AniListSettings(accessToken: 'token', username: 'user');
@@ -953,7 +955,7 @@ final class AniListPluginLifecycleTest extends TestCase
         $api = new AniListApi($http, 'token', new NullLogger());
         $plugin = $this->makePlugin($repo, $api, $settings);
 
-        $result = $this->invoke($plugin, 'lookupAniListEntry', 1);
+        $result = $this->invoke($plugin, 'lookupAniListMetadata', 1);
 
         $this->assertNull($result);
     }
@@ -963,7 +965,7 @@ final class AniListPluginLifecycleTest extends TestCase
         return new LifecycleRecordingLogger();
     }
 
-    public function testLookupAniListEntryLogsRenamedWarningOnApiException(): void
+    public function testLookupAniListMetadataLogsRenamedWarningOnApiException(): void
     {
         $http = new class implements HttpClientInterface {
             public function post(string $url, array $data, array $headers = []): array
@@ -980,7 +982,7 @@ final class AniListPluginLifecycleTest extends TestCase
         $logger = $this->recordingLogger();
         $this->setProp($plugin, 'logger', $logger);
 
-        $this->assertNull($this->invoke($plugin, 'lookupAniListEntry', 1));
+        $this->assertNull($this->invoke($plugin, 'lookupAniListMetadata', 1));
         $this->assertContains(['warning', 'AniList: failed to look up entry by MAL id'], $logger->records);
     }
 

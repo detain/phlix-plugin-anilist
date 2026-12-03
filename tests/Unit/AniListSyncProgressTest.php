@@ -278,8 +278,8 @@ final class AniListSyncProgressTest extends TestCase
         ]);
         $plugin = $this->makePluginWithApi($http);
 
-        $first = $this->invokePrivate($plugin, 'lookupAniListEntry', [1]);
-        $second = $this->invokePrivate($plugin, 'lookupAniListEntry', [1]);
+        $first = $this->invokePrivate($plugin, 'lookupAniListMetadata', [1]);
+        $second = $this->invokePrivate($plugin, 'lookupAniListMetadata', [1]);
 
         $this->assertIsArray($first);
         $this->assertSame($first, $second, 'second lookup within the cycle must serve the memo');
@@ -295,8 +295,8 @@ final class AniListSyncProgressTest extends TestCase
         ]);
         $plugin = $this->makePluginWithApi($http);
 
-        $this->assertNull($this->invokePrivate($plugin, 'lookupAniListEntry', [4242]));
-        $this->assertNull($this->invokePrivate($plugin, 'lookupAniListEntry', [4242]));
+        $this->assertNull($this->invokePrivate($plugin, 'lookupAniListMetadata', [4242]));
+        $this->assertNull($this->invokePrivate($plugin, 'lookupAniListMetadata', [4242]));
         $this->assertSame(1, $http->postCount);
     }
 
@@ -308,12 +308,12 @@ final class AniListSyncProgressTest extends TestCase
         ]);
         $plugin = $this->makePluginWithApi($http);
 
-        $this->assertNull($this->invokePrivate($plugin, 'lookupAniListEntry', [1]), 'failed lookup answers null for this call');
+        $this->assertNull($this->invokePrivate($plugin, 'lookupAniListMetadata', [1]), 'failed lookup answers null for this call');
 
         // The retry passes through an equivalent argument list: the first
         // call's result must not be re-used here without a fresh dial.
         $args = [1];
-        $entry = $this->invokePrivate($plugin, 'lookupAniListEntry', $args);
+        $entry = $this->invokePrivate($plugin, 'lookupAniListMetadata', $args);
         if (!is_array($entry)) {
             $this->fail('a transport failure must not poison the memo');
         }

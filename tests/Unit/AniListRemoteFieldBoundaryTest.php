@@ -119,9 +119,9 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
     // M-ANILIST-04 — dead $type parameter
     // ---------------------------------------------------------------
 
-    public function testLookupAniListEntryTakesOnlyTheExternalId(): void
+    public function testLookupAniListMetadataTakesOnlyTheExternalId(): void
     {
-        $ref = new \ReflectionMethod(AniListPlugin::class, 'lookupAniListEntry');
+        $ref = new \ReflectionMethod(AniListPlugin::class, 'lookupAniListMetadata');
 
         $this->assertSame(1, $ref->getNumberOfParameters(), 'the $type parameter was never read by the body');
     }
