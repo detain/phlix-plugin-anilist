@@ -10,6 +10,10 @@
  * path option, directory+file mode/owner verification before flocking,
  * branch-distinguishing fail-open/fail-closed policy logs, and
  * unlink-on-release/disable so no lock residue outlives the tick.
+ * ANL-S12 (phlix-anilist-011): the shared per-account BUDGET SLOT lives in
+ * the same private directory — every walk page passes a claim, a contended
+ * account stretches the page pacing, and a walk starved past the cap aborts
+ * at the page seam exactly like the configuration checkpoint does.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -187,6 +191,11 @@ final class AniListSyncElectionPacingTest extends TestCase
                 {
                     $this->sleeps[] = $seconds;
                 }
+
+                protected function budgetSlotPath(): ?string
+                {
+                    return null;
+                }
             }
             : new class($lockDir) extends AniListPlugin {
                 /** @var list<float> */
@@ -205,6 +214,11 @@ final class AniListSyncElectionPacingTest extends TestCase
                 protected function syncLockDir(): string
                 {
                     return $this->electedDir;
+                }
+
+                protected function budgetSlotPath(): ?string
+                {
+                    return null;
                 }
             };
         $set = function (string $n, mixed $v) use ($plugin): void {
@@ -541,5 +555,163 @@ final class AniListSyncElectionPacingTest extends TestCase
         putenv(self::SALT_ENV);
         $unsalted = (new \ReflectionMethod($plain, 'syncLockDir'))->invoke($plain);
         $this->assertSame($dir, $unsalted, 'unset salt restores the unsegmented per-UID dir');
+    }
+
+    /**
+     * Ledger-ON twin of plugin(): the budget slot lives in the scratch
+     * election dir under a fake clock, so walk pacing is pinned by the
+     * shared-account arithmetic, not by wall-clock sleeps.
+     */
+    private function ledgerPlugin(AniListApi $api, object $logger, string $lockDir): AniListPlugin
+    {
+        $plugin = new class($lockDir) extends AniListPlugin {
+            /** @var list<float> */
+            public array $sleeps = [];
+            public float $fakeNow = 1000.0;
+
+            public function __construct(private string $electedDir)
+            {
+                parent::__construct();
+            }
+
+            protected function pageSleep(float $seconds): void
+            {
+                $this->sleeps[] = $seconds;
+            }
+
+            protected function syncLockDir(): string
+            {
+                return $this->electedDir;
+            }
+
+            protected function budgetNow(): float
+            {
+                return $this->fakeNow;
+            }
+        };
+        $set = function (string $n, mixed $v) use ($plugin): void {
+            $r = new \ReflectionProperty(AniListPlugin::class, $n);
+            $r->setValue($plugin, $v);
+        };
+        $set('settings', new AniListSettings(accessToken: 'test-token', username: 'elect-user', syncEnabled: true));
+        $set('enabled', true);
+        $set('api', $api);
+        $set('logger', $logger);
+        $set('itemRepository', new ItemRepository());
+
+        return $plugin;
+    }
+
+    private function budgetSlotPathFor(string $dir, string $username): string
+    {
+        return $dir . '/phlix-anilist-budget-' . hash('sha256', $username) . '.slot';
+    }
+
+    /**
+     * Plant a slot file the way the production law creates it (0600 via
+     * 0077 umask) so the mode-verification branch never fires on it.
+     */
+    private function plantSlot(string $path, string $value): void
+    {
+        @mkdir(dirname($path), 0700, true);
+        $previousUmask = umask(0077);
+        $handle = fopen($path, 'c');
+        umask($previousUmask);
+        $this->assertNotFalse($handle);
+        $this->assertNotFalse(fwrite($handle, $value));
+        fclose($handle);
+    }
+
+    public function test_starved_walk_aborts_at_the_page_seam_under_the_budget(): void
+    {
+        $dir = $this->newScratchDir();
+        $api = $this->api(10);
+        $logger = $this->recorder();
+        $plugin = $this->ledgerPlugin($api, $logger, $dir);
+
+        // The account is booked out for the next 40 seconds (a saturating
+        // pool of chains). Waiting inside the tick would hold the election
+        // lock with nobody dialing, so the walk aborts at the seam — the
+        // same contract as the configuration checkpoint.
+        $this->plantSlot($this->budgetSlotPathFor($dir, 'elect-user'), '1040.000000');
+
+        $walked = (new \ReflectionMethod($plugin, 'syncStatusList'))->invoke($plugin, 'elect-user', 'CURRENT');
+
+        $this->assertFalse($walked, 'a starved walk reports the abort, like the checkpoint branch');
+        $this->assertSame(0, $api->listCalls, 'the starved walk never dials AniList');
+        $this->assertSame([], $plugin->sleeps, 'the abort is a return, not an in-tick sleep');
+
+        $aborts = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r[0] === 'warning' && str_contains($r[1], 'paused under the shared request budget')
+        ));
+        $this->assertCount(1, $aborts, 'the starvation abort is announced, once');
+        $this->assertStringContainsString('aborting the walk at the page seam', $aborts[0][1]);
+        $this->assertSame('CURRENT', $aborts[0][2]['status']);
+        $this->assertSame(1, $aborts[0][2]['page']);
+        $this->assertSame(40.0, $aborts[0][2]['wait_sec'], 'the warning names the starvation in seconds');
+    }
+
+    public function test_budget_wait_stretches_page_pacing_without_aborting(): void
+    {
+        $dir = $this->newScratchDir();
+        $api = $this->api(0);
+        $logger = $this->recorder();
+        $plugin = $this->ledgerPlugin($api, $logger, $dir);
+
+        // A 1.5s reserve is inside the walk's starvation cap: the floor
+        // pacing is stretched by the wait, the walk keeps going, and page 1
+        // (empty result) ends the status honestly.
+        $this->plantSlot($this->budgetSlotPathFor($dir, 'elect-user'), '1001.500000');
+
+        $walked = (new \ReflectionMethod($plugin, 'syncStatusList'))->invoke($plugin, 'elect-user', 'CURRENT');
+
+        $this->assertTrue($walked);
+        $this->assertSame(1, $api->listCalls);
+        $this->assertSame([1.5], $plugin->sleeps, 'the wait rides on top of the pacing floor');
+        $this->assertCount(0, $this->warningsMatching($logger->records, 'paused under the shared request budget'));
+
+        // The claim consumed the slot: the reservation advanced by one
+        // spacing from the far end of the wait.
+        $this->assertSame(
+            '1002.166667',
+            file_get_contents($this->budgetSlotPathFor($dir, 'elect-user'))
+        );
+    }
+
+    public function test_claims_from_any_chain_compose_at_the_shared_spacing(): void
+    {
+        $dir = $this->newScratchDir();
+        $plugin = $this->ledgerPlugin($this->api(0), $this->recorder(), $dir);
+        $claim = new \ReflectionMethod($plugin, 'claimBudgetSlot');
+
+        // Every chain demands one dial per 0.5 s (240/min — far past the
+        // published ~90). The ledger is the single denominator: successive
+        // grants advance by exactly one shared spacing, no matter which
+        // chain asked, so the reserved dial times compose under ~90/min.
+        $granted = [];
+        for ($tick = 0; $tick < 6; $tick++) {
+            $plugin->fakeNow = 1000.0 + 0.5 * $tick;
+            $this->assertGreaterThanOrEqual(
+                0.0,
+                (float) $claim->invoke($plugin),
+                'a claim never grants in the past'
+            );
+            $granted[] = (float) file_get_contents(
+                $this->budgetSlotPathFor($dir, 'elect-user')
+            );
+        }
+
+        // The demand clock advanced 2.5s across six claims; the account's
+        // reserved dial times advanced five full spacings — the ledger, not
+        // the demand, sets the rate (the -011 composition law).
+        foreach (array_slice($granted, 1) as $index => $value) {
+            $this->assertEqualsWithDelta(
+                60.0 / 90.0,
+                $value - $granted[$index],
+                0.001,
+                'successive reservations are one spacing apart across all chains'
+            );
+        }
     }
 }

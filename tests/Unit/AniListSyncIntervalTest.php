@@ -28,11 +28,22 @@ final class AniListSyncIntervalTest extends TestCase
             syncIntervalMinutes: $minutes,
         );
 
-        $ref = new \ReflectionClass(AniListPlugin::class);
+        $pluginClass = new \ReflectionClass(AniListPlugin::class);
+        $ref = new \ReflectionClass(new class extends AniListPlugin {
+            public function __construct()
+            {
+                // skip the real constructor: collaborators are seated per test
+            }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null; // ledger-off venue: pacing is pinned by the fake-clock
+            }
+        });
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
 
-        $prop = $ref->getProperty('settings');
+        $prop = $pluginClass->getProperty('settings');
         $prop->setAccessible(true);
         $prop->setValue($plugin, $settings);
 

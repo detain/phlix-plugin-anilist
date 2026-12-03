@@ -37,7 +37,17 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
             syncEnabled: true,
         );
 
-        $ref = new \ReflectionClass(AniListPlugin::class);
+        $ref = new \ReflectionClass(new class extends AniListPlugin {
+            public function __construct()
+            {
+                // no-op: wiring happens through reflection in the harness
+            }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null;
+            }
+        });
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
 
@@ -50,19 +60,37 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
         return $plugin;
     }
 
+    /**
+     * Reflection walker: the harness builds ledgerless subclasses of
+     * AniListPlugin, and the plain ReflectionProperty-on-object
+     * constructor does not resolve parent privates on a subclass instance
+     * — anchor on the declaring class and walk up (same idiom as
+     * AniListPeriodicSyncTest's spy helpers).
+     */
     private function setProp(object $obj, string $name, mixed $value): void
     {
-        $prop = new \ReflectionProperty($obj, $name);
-        $prop->setAccessible(true);
-        $prop->setValue($obj, $value);
+        $this->reflectionProperty($obj, $name)->setValue($obj, $value);
     }
 
     private function getProp(object $obj, string $name): mixed
     {
-        $prop = new \ReflectionProperty($obj, $name);
-        $prop->setAccessible(true);
+        return $this->reflectionProperty($obj, $name)->getValue($obj);
+    }
 
-        return $prop->getValue($obj);
+    private function reflectionProperty(object $obj, string $name): \ReflectionProperty
+    {
+        for ($class = new \ReflectionClass($obj); $class !== false; $class = $class->getParentClass()) {
+            if (!$class->hasProperty($name)) {
+                continue;
+            }
+
+            $prop = $class->getProperty($name);
+            $prop->setAccessible(true);
+
+            return $prop;
+        }
+
+        throw new \RuntimeException("Property {$name} not found on " . $obj::class);
     }
 
     private function invoke(object $obj, string $method, mixed ...$args): mixed
@@ -104,12 +132,12 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
         $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
     }
 
-    public function testDrainOneReturnsEarlyWhenQueueEmpty(): void
+    public function testDrainTickReturnsEarlyWhenQueueEmpty(): void
     {
         $plugin = $this->makePlugin();
         $this->setProp($plugin, 'enrichQueue', []);
 
-        $this->invoke($plugin, 'drainOne');
+        $this->invoke($plugin, 'onDrainTick');
 
         $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
     }
@@ -478,7 +506,7 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
         $this->assertContains('m1', $queue);
     }
 
-    public function testDrainOneDequeuesAndEnriches(): void
+    public function testDrainTickDequeuesAndEnriches(): void
     {
         $repo = new ItemRepository();
         $repo->rows['m1'] = [
@@ -511,7 +539,7 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
         $this->setProp($plugin, 'itemRepository', $repo);
         $this->setProp($plugin, 'enrichQueue', ['m1', 'm2']);
 
-        $this->invoke($plugin, 'drainOne');
+        $this->invoke($plugin, 'onDrainTick');
 
         $queue = $this->getProp($plugin, 'enrichQueue');
         $this->assertSame(['m2'], $queue);

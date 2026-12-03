@@ -66,7 +66,17 @@ final class AniListPeriodicSyncTest extends TestCase
             syncEnabled: true,
         );
 
-        $ref = new \ReflectionClass(AniListPlugin::class);
+        $ref = new \ReflectionClass(new class extends AniListPlugin {
+            public function __construct()
+            {
+                // skip the real constructor: collaborators are seated per test
+            }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null; // ledger-off venue: pacing is pinned by the fake-clock
+            }
+        });
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
 
@@ -544,6 +554,11 @@ final class AniListPeriodicSyncTest extends TestCase
         $plugin = new class extends AniListPlugin {
             /** @var list<int> */
             public array $arms = [];
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null; // ledger-off venue
+            }
 
             /** @var list<int> */
             public array $removals = [];

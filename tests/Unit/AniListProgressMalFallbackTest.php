@@ -86,6 +86,11 @@ final class AniListProgressMalFallbackTest extends TestCase
             {
                 return null;
             }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null;
+            }
         };
     }
 

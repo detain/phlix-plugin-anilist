@@ -56,7 +56,17 @@ final class AniListAuthCircuitTest extends TestCase
             syncEnabled: true,
         );
 
-        $ref = new \ReflectionClass(AniListPlugin::class);
+        $ref = new \ReflectionClass(new class extends AniListPlugin {
+            public function __construct()
+            {
+                // skip the real constructor: collaborators are seated per test
+            }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null; // ledger-off venue: pacing is pinned by the fake-clock
+            }
+        });
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
 

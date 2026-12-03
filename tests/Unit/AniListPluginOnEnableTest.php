@@ -37,7 +37,17 @@ final class AniListPluginOnEnableTest extends TestCase
             syncEnabled: true,
         );
 
-        $ref = new \ReflectionClass(AniListPlugin::class);
+        $ref = new \ReflectionClass(new class extends AniListPlugin {
+            public function __construct()
+            {
+                // skip the real constructor: collaborators are seated per test
+            }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null; // ledger-off venue: pacing is pinned by the fake-clock
+            }
+        });
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
 
@@ -51,14 +61,34 @@ final class AniListPluginOnEnableTest extends TestCase
 
     private function setProp(object $obj, string $name, mixed $value): void
     {
-        $prop = new \ReflectionProperty($obj, $name);
+        $prop = null;
+        for ($class = new \ReflectionClass($obj); $class !== false; $class = $class->getParentClass()) {
+            if ($class->hasProperty($name)) {
+                $prop = $class->getProperty($name);
+
+                break;
+            }
+        }
+        if ($prop === null) {
+            throw new \RuntimeException("Property {$name} not found on " . $obj::class);
+        }
         $prop->setAccessible(true);
         $prop->setValue($obj, $value);
     }
 
     private function getProp(object $obj, string $name): mixed
     {
-        $prop = new \ReflectionProperty($obj, $name);
+        $prop = null;
+        for ($class = new \ReflectionClass($obj); $class !== false; $class = $class->getParentClass()) {
+            if ($class->hasProperty($name)) {
+                $prop = $class->getProperty($name);
+
+                break;
+            }
+        }
+        if ($prop === null) {
+            throw new \RuntimeException("Property {$name} not found on " . $obj::class);
+        }
         $prop->setAccessible(true);
 
         return $prop->getValue($obj);

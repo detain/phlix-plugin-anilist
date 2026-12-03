@@ -335,11 +335,16 @@ final class AniListSyncProgressTest extends TestCase
     {
         $api = new AniListApi($http, 'tok', new NullLogger());
 
-        return new AniListPlugin(
+        return new class(
             new AniListSettings(accessToken: 'tok', username: 'joe', syncEnabled: true),
             new NullLogger(),
             $api
-        );
+        ) extends AniListPlugin {
+            protected function budgetSlotPath(): ?string
+            {
+                return null; // ledger-off venue: the probe/save law, not pacing
+            }
+        };
     }
 
     /**

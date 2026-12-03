@@ -113,6 +113,11 @@ final class AniListProgressPacingTest extends TestCase
             {
                 return null;
             }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null;
+            }
         };
     }
 
@@ -390,8 +395,12 @@ final class AniListProgressPacingTest extends TestCase
         $this->assertTrue($this->getProp($plugin, 'progressDrainArmed'));
     }
 
-    public function testThrowingDrainLosesOnlyItsEntryAndContinuesChain(): void
+    public function testThrowingDrainRequeuesEntryWithinBoundedRetriesAndContinuesChain(): void
     {
+        // Requeue-before-pop law (phlix-anilist-011): a ladder that throws is
+        // logged, bills one attempt, and its entry stays queued for a bounded
+        // retry — the old shape unset the entry before dialing and lost the
+        // write with the event already fired once.
         [$plugin, $api, $logger] = $this->makeWiredPlugin();
         $api->throwOnProbe = true;
 
@@ -401,20 +410,36 @@ final class AniListProgressPacingTest extends TestCase
         ($plugin->oneShotArms[0])();
 
         $this->assertSame(
-            [456 => 8],
+            [123 => 5, 456 => 8],
             $this->getProp($plugin, 'progressQueue'),
-            'the throwing entry is dropped, the rest survives'
+            'the throwing entry stays queued, the rest is untouched'
+        );
+        $this->assertSame(
+            [123 => 1],
+            $this->getProp($plugin, 'progressAttempts'),
+            'the failed ladder bills exactly one attempt'
         );
         $this->assertTrue(
             $logger->hasRecord('warning', 'AniList: progress queue drain failed'),
-            'the failed drain is logged loudly'
+            'the escaping throw is logged loudly'
+        );
+        $this->assertTrue(
+            $logger->hasRecord('warning', 'AniList: progress write failed; entry stays queued for bounded retry'),
+            'the bounded-retry law is announced'
         );
         $this->assertCount(2, $plugin->oneShotArms, 'the chain continues despite the throw');
 
         $api->throwOnProbe = false;
         ($plugin->oneShotArms[1])();
 
-        $this->assertSame([456], $api->saveOrder, 'the surviving entry writes next tick');
+        $this->assertSame([123], $api->saveOrder, 'the retried head writes on its second chance');
+        $this->assertSame([456 => 8], $this->getProp($plugin, 'progressQueue'), 'the rest survives');
+
+        ($plugin->oneShotArms[2])();
+
+        $this->assertSame([123, 456], $api->saveOrder, 'the backlog drains in FIFO order');
+        $this->assertSame([], $this->getProp($plugin, 'progressQueue'), 'the completed ladder pops');
+        $this->assertSame([], $this->getProp($plugin, 'progressAttempts'), 'attempt map clears with the entry');
     }
 
     // --------------------------------------------- 040: pageSleep pacing

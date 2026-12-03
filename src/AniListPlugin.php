@@ -32,8 +32,12 @@ use Psr\Log\NullLogger;
  *
  * Enrichment is never performed inline in the event handler — each new item is
  * pushed onto a bounded in-worker queue drained by a throttled one-shot timer
- * (one item per {@see self::ENRICH_INTERVAL_SEC}) so a large scan cannot flood
- * AniList's ~90 req/min budget. Progress write-back follows the same law
+ * (one item per {@see self::ENRICH_INTERVAL_SEC}, a per-chain FLOOR under the
+ * shared per-account budget ledger — every dial first passes through
+ * {@see claimBudgetSlot()}, phlix-anilist-011). A failed dial now requeues
+ * its head item for a bounded number of retries and only then drops it loudly
+ * — the pop-before-work law lost 429-exhausted items with the event fired
+ * once and never retried. Progress write-back follows the same law
  * (phlix-anilist-006): a stop event resolves the write locally (repository
  * read only) and enqueues it; the probe+mutation ladder runs on its own
  * throttled drain timer ({@see self::PROGRESS_INTERVAL_SEC}), never inside the
@@ -48,14 +52,22 @@ use Psr\Log\NullLogger;
  * interval, not a server-global one — with N workers every tick performs N
  * full five-status page walks (up to {@see self::MAX_SYNC_PAGES} pages per
  * status each), multiplying the request pressure on AniList's ~90 req/min
- * budget by the worker count. This plugin has no cross-process coordination
- * seam beyond the filesystem: each tick elects a single syncer per host by
+ * budget by the worker count. The filesystem is the coordination seam, and
+ * it carries two of them. Each tick elects a single syncer per host by
  * taking a non-blocking exclusive flock() on a per-username lockfile inside
  * a 0700 per-UID election directory under the temp dir (path optionally
  * salted via {@see self::LOCK_SALT_ENV}); workers that
  * lose the election skip the tick, and an election that cannot run at all
  * is announced and settled by the fail-open/fail-closed policy in
- * {@see runScheduledSync()} (phlix-anilist-027). The walk
+ * {@see runScheduledSync()} (phlix-anilist-027). Beside the lock, one
+ * username-keyed slot file implements the shared per-account request budget:
+ * every dial of every chain — enrichment drain, progress ladder, watchlist
+ * walk, token-account check — first claims a slot through
+ * {@see claimBudgetSlot()}, so ALL workers and ALL families of one AniList
+ * account compose under the published ~90 req/min instead of each family
+ * privately spending the whole budget (phlix-anilist-011; a ledger that
+ * cannot run is announced once per enable cycle and fails open to the
+ * per-chain floor intervals). The walk
  * itself is paced ({@see self::SYNC_PAGE_PACING_SEC}) between page fetches,
  * and it re-reads the {@see self::syncGateOpen()} gate at every page
  * boundary: a disable or reconfigure that lands mid-walk stops the walk
@@ -89,8 +101,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     public const PLUGIN_TYPE = 'metadata-provider';
 
     /**
-     * Throttle between enrichment lookups, in seconds. One item per second is
-     * 60 req/min, comfortably below AniList's ~90 req/min limit.
+     * Floor throttle between enrichment lookups, in seconds.
+     *
+     * The interval bounds ONE chain inside ONE worker; the shared
+     * per-account budget ledger ({@see claimBudgetSlot()}, phlix-anilist-011)
+     * is what holds the TOTAL dial rate of all chains and all workers under
+     * AniList's ~90 req/min. A saturated account can stretch each dial's real
+     * spacing past this floor via the ledger's wait; it can never shrink it.
      */
     private const ENRICH_INTERVAL_SEC = 1;
 
@@ -101,13 +118,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const MAX_ENRICH_QUEUE = 5000;
 
     /**
-     * Throttle between progress-write drains, in seconds. One queued series
-     * per tick costs at most two dials (progress probe + save mutation), so a
-     * saturated progress chain stays at or under 40 req/min (two dials per
-     * 3 s drain). With the enrichment chain beside it, both saturated can
-     * reach ~100 req/min — past AniList's ~90 req/min budget; it is the
-     * transport's 429 ladder that keeps that inside the limit, not the
-     * interval alone (phlix-anilist-006).
+     * Floor throttle between progress-drain ticks, in seconds. One queued
+     * series per tick costs at most three dials (token-account check while
+     * unverified, progress probe, save mutation); the shared per-account
+     * budget ledger spacing, not this interval alone, keeps the composite
+     * rate of every chain under AniList's ~90 req/min per account
+     * (phlix-anilist-006, phlix-anilist-011).
      */
     private const PROGRESS_INTERVAL_SEC = 3;
 
@@ -132,8 +148,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const MAX_SYNC_PAGES = 100;
 
     /**
-     * Pause between consecutive page fetches of the watchlist walk, in
-     * seconds (~85 req/min worst case, inside AniList's ~90 req/min budget).
+     * Floor pause between consecutive page fetches of the watchlist walk, in
+     * seconds. The per-page budget claim ({@see claimBudgetSlot()}) may
+     * stretch it under cross-chain load but never undercut it, so the walk
+     * composes WITH (not beside) every other dial family on the account
+     * (phlix-anilist-011).
      */
     private const SYNC_PAGE_PACING_SEC = 0.7;
 
@@ -149,7 +168,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * walk. Cooperative hosts (live coroutine, sleep hook) still pace the
      * full interval, and on non-yielding hosts the blocking-cURL fetch
      * latency itself dominates the 50ms floor; strict rate discipline there
-     * stays with the transport's 429 ladder.
+     * stays with the shared budget ledger and the transport's 429 ladder.
      */
     private const PAGE_SLEEP_BLOCK_CAP_SEC = 0.05;
 
@@ -242,6 +261,76 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * not a hiccup, and the log stream must say so.
      */
     private const TICK_FAILURE_STALL_LIMIT = 5;
+
+    /**
+     * AniList's published per-ACCOUNT request budget, requests per minute
+     * (phlix-anilist-011). The budget belongs to the account, not to a
+     * request family: enrichment, the progress ladder, the watchlist walk
+     * and the token-account check each sized their own interval against the
+     * whole ~90/min figure and cited it as if it were theirs — a pool of
+     * workers and families then reached well past it on one shared token.
+     * The ledger derived from this constant is the single denominator all
+     * dials now share, across processes (the slot file lives beside the
+     * election lock, keyed by username).
+     */
+    private const ACCOUNT_REQUEST_BUDGET_PER_MIN = 90;
+
+    /**
+     * Minimum spacing between two dials of one account under the shared
+     * budget ledger: one sixty-second minute divided by the account request
+     * budget (60/90 ≈ 0.667 s).
+     */
+    private const SHARED_SPACING_SEC = 60.0 / self::ACCOUNT_REQUEST_BUDGET_PER_MIN;
+
+    /**
+     * Bounded-retry law (phlix-anilist-011): how many DIALED-AND-FAILED
+     * attempts a queued drain item gets before it is dropped LOUDLY.
+     * Deferrals (budget pauses) never bill an attempt — starvation must not
+     * consume the retry budget of an item that was never dialed.
+     */
+    private const MAX_DRAIN_ATTEMPTS = 3;
+
+    /**
+     * Ceiling for the per-attempt retry backoff of both drain chains, in
+     * seconds: a kept head re-arms at interval x attempts, capped here.
+     */
+    private const MAX_DRAIN_RETRY_DELAY_SEC = 15;
+
+    /**
+     * A watchlist walk waits at most this long for one page slot under the
+     * shared budget (seconds); past it the walk aborts at the page seam the
+     * same way a closed gate aborts it, instead of holding the election lock
+     * while the account saturates behind other chains.
+     */
+    private const WALK_BUDGET_WAIT_MAX_SEC = 30.0;
+
+    /**
+     * Non-blocking retries the budget claim spends waiting for a rival's
+     * microsecond critical section before announcing the ledger unavailable
+     * and failing open.
+     */
+    private const BUDGET_LOCK_RETRIES = 50;
+
+    /**
+     * Short sleep between budget-lock retries, in seconds.
+     */
+    private const BUDGET_LOCK_RETRY_SLEEP_SEC = 0.002;
+
+    /**
+     * Progress ladder wrote or legitimately skipped — pop the entry.
+     */
+    private const PROGRESS_DONE = 1;
+
+    /**
+     * Progress ladder dialed and failed — requeue within MAX_DRAIN_ATTEMPTS.
+     */
+    private const PROGRESS_FAILED = 0;
+
+    /**
+     * Progress ladder paused under the shared budget — keep the entry
+     * un-billed and try again on the next tick.
+     */
+    private const PROGRESS_DEFERRED = -1;
 
     private ?ItemRepository $itemRepository = null;
 
@@ -400,6 +489,22 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private bool $progressDrainArmed = false;
 
     /**
+     * mediaItemId => dialed-failure count for the enrichment chain's
+     * bounded-retry law (phlix-anilist-011). Cleared per item on success or
+     * loud bounded drop, cleared whole on disable / gate close / circuit.
+     *
+     * @var array<string, int>
+     */
+    private array $enrichAttempts = [];
+
+    /**
+     * Latch for the shared-budget degrade report: set the first time a
+     * ledger claim cannot run this enable cycle, cleared by onDisable()
+     * (the once-per-cycle latch idiom of the election and pacing latches).
+     */
+    private bool $budgetLedgerDegradedWarned = false;
+
+    /**
      * mal_id => AniList entry (null = definitive not-found), scoped to one
      * drain cycle (M-ANILIST-15).
      *
@@ -412,6 +517,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * @var array<int, array<string, mixed>|null>
      */
     private array $lookupMemo = [];
+
+    /**
+     * anilistId => dialed-failure count for queued progress writes
+     * (phlix-anilist-011 requeue law), same clearing discipline as
+     * {@see self::$enrichAttempts}.
+     *
+     * @var array<int, int>
+     */
+    private array $progressAttempts = [];
 
     /**
      * Master on/off (the `enabled` setting). False disables EVERY AniList
@@ -610,8 +724,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * settings round-trip the loader performs on every enable.
      *
      * The enrichment drain chain is ended explicitly rather than by the
-     * accident of a null repository: the backlog and the per-cycle lookup
-     * memo are dropped, the drain-armed flag is cleared honestly (any
+     * accident of a null repository: the backlog, the per-cycle lookup
+     * memo and both bounded-retry attempt maps are dropped, the drain-armed
+     * flag is cleared honestly (any
      * outstanding one-shot tick is now stale), and the drain generation is
      * bumped so that stale tick no-ops instead of rebuilding the client or
      * running beside a later cycle's chain. The old-host degrade latch is
@@ -636,12 +751,14 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $this->enrichQueue = [];
+        $this->enrichAttempts = [];
         $this->resetLookupMemo();
         $this->drainArmed = false;
         // Both drain chains end here (phlix-anilist-006): the progress
         // backlog is dropped alongside the enrichment one, and the shared
         // generation bump below makes any outstanding progress tick stale.
         $this->progressQueue = [];
+        $this->progressAttempts = [];
         $this->progressDrainArmed = false;
         $this->drainGeneration++;
 
@@ -649,6 +766,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->itemRepository = null;
         $this->metadataHookDegradeLogged = false;
         $this->pacingDegradeLogged = false;
+        $this->budgetLedgerDegradedWarned = false;
         // Latch lifecycle (phlix-anilist-022): the client carrying the
         // token-account confirmation is dropped, so the confirmation goes
         // with it — a later enable cycle re-proves the pairing.
@@ -755,16 +873,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * that fires after {@see onDisable()} bumped it is stale and returns
      * without touching the queue, the flag or the API client.
      *
+     * @param int $delaySeconds re-arm delay, the floor interval by default;
+     *                          the tick raises it for budget waits and
+     *                          retry backoff (phlix-anilist-011)
+     *
      * @return void
      */
-    private function armDrainTimer(): void
+    private function armDrainTimer(int $delaySeconds = self::ENRICH_INTERVAL_SEC): void
     {
         if ($this->drainArmed) {
             return;
         }
 
         $generation = $this->drainGeneration;
-        $armed = $this->addOneShotTimer(self::ENRICH_INTERVAL_SEC, function () use ($generation): void {
+        $armed = $this->addOneShotTimer($delaySeconds, function () use ($generation): void {
             if ($generation !== $this->drainGeneration) {
                 return; // stale tick from a disabled cycle — never dial
             }
@@ -792,8 +914,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * because the timer is one-shot: if a throwing item escaped the callback,
      * the spent timer would never re-arm and every queued item behind it would
      * strand until some unrelated event happened to arm a new one. A faulting
-     * item is therefore logged and dropped from the queue (drainOne() pops
-     * before work), and the walk always continues (M-ANILIST-06).
+     * item is therefore requeued for a bounded number of retries and only then
+     * dropped LOUDLY (phlix-anilist-011 cures the old pop-before-work loss,
+     * M-ANILIST-06), and the walk always continues.
      *
      * The full {@see isConfigured()} gate AND the auto_match toggle are
      * re-checked at every tick (the runScheduledSync() posture): a
@@ -811,6 +934,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         if ($this->isConfigured() === false || $this->settings->autoMatch === false) {
             $this->enrichQueue = [];
+            $this->enrichAttempts = [];
             $this->resetLookupMemo();
 
             return;
@@ -825,18 +949,64 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // a tripped circuit also stops the one-shot timer's per-second
             // no-op spin, not just the HTTP.
             $this->enrichQueue = [];
+            $this->enrichAttempts = [];
             $this->resetLookupMemo();
 
             return;
         }
 
+        $mediaItemId = $this->enrichQueue[0] ?? null;
+        if ($mediaItemId === null) {
+            $this->resetLookupMemo();
+
+            return;
+        }
+
+        $wait = $this->claimBudgetSlot();
+        if ($wait > 0.0) {
+            // Shared-budget pause (phlix-anilist-011): the claim already
+            // reserved the next slot for THIS dial, so each contended claim
+            // costs the chain at most one spacing. Re-arm WITHOUT popping
+            // and WITHOUT billing an attempt — starvation only pauses
+            // chains; it never consumes a dialed item's retry budget.
+            $this->armDrainTimer(max(self::ENRICH_INTERVAL_SEC, (int) ceil($wait)));
+
+            return;
+        }
+
+        $attempts = ($this->enrichAttempts[$mediaItemId] ?? 0) + 1;
+        $this->enrichAttempts[$mediaItemId] = $attempts;
+
+        $retryDelay = self::ENRICH_INTERVAL_SEC;
         try {
-            $this->drainOne();
+            $this->ensureApi();
+            $this->enrichMediaItem($mediaItemId);
+            array_shift($this->enrichQueue);
+            unset($this->enrichAttempts[$mediaItemId]);
         } catch (\Throwable $e) {
-            $this->logger->warning('AniList: enrichment queue drain failed', [
-                'error' => $e->getMessage(),
-                'queue_size' => count($this->enrichQueue),
-            ]);
+            if ($attempts >= self::MAX_DRAIN_ATTEMPTS) {
+                // Bounded drop, announced LOUDLY: the item spent its whole
+                // retry budget dialing. The old pop-before-work law lost it
+                // on the FIRST failure — event fired once, never retried.
+                array_shift($this->enrichQueue);
+                unset($this->enrichAttempts[$mediaItemId]);
+                $this->logger->warning('AniList: enrichment item dropped after exhausted retries', [
+                    'error' => $e->getMessage(),
+                    'media_item_id' => $mediaItemId,
+                    'attempts' => $attempts,
+                    'queue_size' => count($this->enrichQueue),
+                ]);
+            } else {
+                $this->logger->warning('AniList: enrichment dial failed; item stays queued for bounded retry', [
+                    'error' => $e->getMessage(),
+                    'media_item_id' => $mediaItemId,
+                    'attempt' => $attempts,
+                ]);
+                $retryDelay = min(
+                    self::MAX_DRAIN_RETRY_DELAY_SEC,
+                    self::ENRICH_INTERVAL_SEC * $attempts
+                );
+            }
         }
 
         if ($this->enrichQueue === []) {
@@ -845,23 +1015,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $this->armDrainTimer();
-    }
-
-    /**
-     * Drain and enrich a single queued media item.
-     *
-     * @return void
-     */
-    private function drainOne(): void
-    {
-        $mediaItemId = array_shift($this->enrichQueue);
-        if ($mediaItemId === null) {
-            return;
-        }
-
-        $this->ensureApi();
-        $this->enrichMediaItem($mediaItemId);
+        $this->armDrainTimer($retryDelay);
     }
 
     /**
@@ -926,15 +1080,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * outstanding chains go stale together, so a stale tick never dials AniList
      * after a disable or steals the armed flag from a live sibling chain.
      * A failed arm leaves the backlog queued: the next enqueue re-arms.
+     *
+     * @param int $delaySeconds re-arm delay, the floor interval by default;
+     *                          raised for bounded-retry backoff
+     *                          (phlix-anilist-011)
      */
-    private function armProgressDrainTimer(): void
+    private function armProgressDrainTimer(int $delaySeconds = self::PROGRESS_INTERVAL_SEC): void
     {
         if ($this->progressDrainArmed) {
             return;
         }
 
         $generation = $this->drainGeneration;
-        $armed = $this->addOneShotTimer(self::PROGRESS_INTERVAL_SEC, function () use ($generation): void {
+        $armed = $this->addOneShotTimer($delaySeconds, function () use ($generation): void {
             if ($generation !== $this->drainGeneration) {
                 return;
             }
@@ -960,6 +1118,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * progress write-back belongs to the sync path, so a settings change that
      * closes sync (or the master enable) ends this chain and drops its backlog
      * instead of holding writes hostage to a closed gate.
+     *
+     * Requeue-before-pop law (phlix-anilist-011): the entry is dialed first
+     * and only removed on a DONE outcome; a FAILED entry stays at the head
+     * for a bounded number of retries (then a LOUD drop), and a DEFERRED one
+     * stays un-billed for the next tick — the old shape unset the entry
+     * before dialing, so a 429-exhausted ladder lost the write with the
+     * event already fired once and nothing left to retry.
      */
     private function onProgressDrainTick(): void
     {
@@ -967,6 +1132,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         if ($this->syncGateOpen() === false) {
             $this->progressQueue = [];
+            $this->progressAttempts = [];
 
             return;
         }
@@ -977,44 +1143,66 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // bearer cannot accept writes, and the next playback stop
             // re-enqueues the newest episode after an operator fix.
             $this->progressQueue = [];
+            $this->progressAttempts = [];
 
             return;
         }
 
-        try {
-            $this->drainOneProgress();
-        } catch (\Throwable $e) {
-            $this->logger->warning('AniList: progress queue drain failed', [
-                'error' => $e->getMessage(),
-                'queue_size' => count($this->progressQueue),
-            ]);
-        }
-
-        if ($this->progressQueue === []) {
-            return;
-        }
-
-        $this->armProgressDrainTimer();
-    }
-
-    /**
-     * Drain and dial the oldest queued series.
-     *
-     * syncProgressToAniList() owns its own error reporting (probe refusal,
-     * monotonic skip, mutation failure), so the tick-level catch stays the
-     * chain's last defense rather than duplicating the log.
-     */
-    private function drainOneProgress(): void
-    {
         $anilistId = array_key_first($this->progressQueue);
         if ($anilistId === null) {
             return;
         }
 
         $episodeNumber = $this->progressQueue[$anilistId];
-        unset($this->progressQueue[$anilistId]);
 
-        $this->syncProgressToAniList($anilistId, $episodeNumber);
+        try {
+            $outcome = $this->syncProgressToAniList($anilistId, $episodeNumber);
+        } catch (\Throwable $e) {
+            // The ladder reports its own outcomes; escaping to here is the
+            // chain's last defense — it counts as a dialed failure so the
+            // bounded-retry law still applies to the entry.
+            $this->logger->warning('AniList: progress queue drain failed', [
+                'error' => $e->getMessage(),
+                'queue_size' => count($this->progressQueue),
+            ]);
+            $outcome = self::PROGRESS_FAILED;
+        }
+
+        $retryDelay = self::PROGRESS_INTERVAL_SEC;
+        if ($outcome === self::PROGRESS_DONE) {
+            unset($this->progressQueue[$anilistId], $this->progressAttempts[$anilistId]);
+        } elseif ($outcome === self::PROGRESS_FAILED) {
+            $attempts = ($this->progressAttempts[$anilistId] ?? 0) + 1;
+            $this->progressAttempts[$anilistId] = $attempts;
+            if ($attempts >= self::MAX_DRAIN_ATTEMPTS) {
+                unset($this->progressQueue[$anilistId], $this->progressAttempts[$anilistId]);
+                $this->logger->warning('AniList: progress write dropped after exhausted retries', [
+                    'anilist_id' => $anilistId,
+                    'episode' => $episodeNumber,
+                    'attempts' => $attempts,
+                    'queue_size' => count($this->progressQueue),
+                ]);
+            } else {
+                $this->logger->warning('AniList: progress write failed; entry stays queued for bounded retry', [
+                    'anilist_id' => $anilistId,
+                    'episode' => $episodeNumber,
+                    'attempt' => $attempts,
+                ]);
+                $retryDelay = min(
+                    self::MAX_DRAIN_RETRY_DELAY_SEC,
+                    self::PROGRESS_INTERVAL_SEC * $attempts
+                );
+            }
+        }
+        // PROGRESS_DEFERRED (budget pause inside the ladder): the entry
+        // stays queued and un-billed; the plain floor interval below is
+        // already longer than one spacing, so the next tick re-claims.
+
+        if ($this->progressQueue === []) {
+            return;
+        }
+
+        $this->armProgressDrainTimer($retryDelay);
     }
 
     /**
@@ -1750,12 +1938,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * without dialing, so the probe+mutation+retry cost never lands on a
      * request-serving worker.
      *
+     * Outcome law (phlix-anilist-011): PROGRESS_DONE when the write landed
+     * or was legitimately skipped (not newer, or no client to dial),
+     * PROGRESS_FAILED when a dialed stage refused (probe or mutation threw,
+     * or the token-account pairing check declined) — the caller keeps the
+     * entry queued for a bounded retry — and PROGRESS_DEFERRED when the
+     * shared per-account budget paused the ladder before a dial; deferrals
+     * never bill an attempt against the entry's retry budget. Each dial
+     * (probe, mutation) claims its own slot from the ledger first.
+     *
      * @param int $anilistId AniList media ID
      * @param int $episodeNumber Episode number completed
      *
-     * @return void
+     * @return int one of the PROGRESS_* outcome constants
      */
-    private function syncProgressToAniList(int $anilistId, int $episodeNumber): void
+    private function syncProgressToAniList(int $anilistId, int $episodeNumber): int
     {
         $this->ensureApi();
         // Capture the client once for this write's probe+save ladder (the
@@ -1764,14 +1961,29 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // authenticated, and the narrow type survives the intervening calls.
         $api = $this->api;
         if ($api === null) {
-            return;
+            return self::PROGRESS_DONE;
         }
 
         // Split-brain law (phlix-anilist-022): this write lands on the TOKEN
         // OWNER. Confirm before writing that the owner is the account the
         // admin configured; a refused check was already logged loudly here.
+        // A refusal — including a budget pause inside the check — now bills
+        // the bounded-retry law instead of silently losing the popped write
+        // (phlix-anilist-011), and a corrected setting self-heals within the
+        // entry's remaining attempts.
         if (!$this->usernameMatchesTokenAccount()) {
-            return;
+            return self::PROGRESS_FAILED;
+        }
+
+        $wait = $this->claimBudgetSlot();
+        if ($wait > 0.0) {
+            $this->logger->debug('AniList: progress probe paused under the shared request budget', [
+                'anilist_id' => $anilistId,
+                'episode' => $episodeNumber,
+                'wait_sec' => round($wait, 3),
+            ]);
+
+            return self::PROGRESS_DEFERRED;
         }
 
         try {
@@ -1780,9 +1992,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         } catch (AniListApiException $e) {
             // Never write blind (phlix-anilist-055): with no answer from the
             // probe the remote progress is unknown, and SaveMediaListEntry
-            // overwrites it blindly — skip the write (the item is already
-            // popped; the next stop of the same series re-enqueues with the
-            // newest episode, so a transient probe fault self-heals).
+            // overwrites it blindly — nothing is written on uncertainty. The
+            // entry stays queued (phlix-anilist-011): the tick re-runs the
+            // ladder within MAX_DRAIN_ATTEMPTS, so a transient probe fault
+            // heals on its own chain instead of waiting for a later stop.
             $this->noteApiFailure($e);
             $this->logger->warning('AniList: progress probe failed; skipping write (remote state unknown)', [
                 'anilist_id' => $anilistId,
@@ -1790,7 +2003,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 'error' => $e->getMessage(),
             ]);
 
-            return;
+            return self::PROGRESS_FAILED;
         }
 
         if ($savedProgress !== null && $episodeNumber <= $savedProgress) {
@@ -1800,7 +2013,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 'saved_progress' => $savedProgress,
             ]);
 
-            return;
+            return self::PROGRESS_DONE;
+        }
+
+        $wait = $this->claimBudgetSlot();
+        if ($wait > 0.0) {
+            $this->logger->debug('AniList: progress mutation paused under the shared request budget', [
+                'anilist_id' => $anilistId,
+                'episode' => $episodeNumber,
+                'wait_sec' => round($wait, 3),
+            ]);
+
+            return self::PROGRESS_DEFERRED;
         }
 
         try {
@@ -1824,7 +2048,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 'episode' => $episodeNumber,
                 'error' => $e->getMessage(),
             ]);
+
+            return self::PROGRESS_FAILED;
         }
+
+        return self::PROGRESS_DONE;
     }
 
     /**
@@ -1989,12 +2217,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * Postures that refuse without latching (re-checked on the next path):
      * a transport/API throw on the check (a hiccup must not be laundered
-     * into a pass), and an answered-but-nameless Viewer fragment — the
+     * into a pass), an answered-but-nameless Viewer fragment — the
      * unauthenticated `Viewer: null` arm and any malformed shape both mean
      * "no identity was proven", which is not the same as "the identity
-     * matches". configure()-time validation is impossible by this class's
-     * own WIRE law (onEnable/configure never touch the network at boot on
-     * ~14 workers), which is why the check lands here instead.
+     * matches" — and a shared-budget pause before the dial
+     * (phlix-anilist-011). configure()-time validation is impossible by this
+     * class's own WIRE law (onEnable/configure never touch the network at
+     * boot on ~14 workers), which is why the check lands here instead.
      *
      * @return bool True when the sync paths may proceed — either confirmed
      *              matching (latched), or nothing to confirm because a
@@ -2013,6 +2242,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $username = $this->settings->username;
         if ($api === null || $username === '') {
             return true;
+        }
+
+        $wait = $this->claimBudgetSlot();
+        if ($wait > 0.0) {
+            // Budget pause (phlix-anilist-011): refuse WITHOUT latching —
+            // the same re-check posture as a transport hiccup refusal — so
+            // the chain simply tries the pairing check again next tick.
+            $this->logger->debug('AniList: token-account check paused under the shared request budget', [
+                'username' => self::usernameForLog($username),
+                'wait_sec' => round($wait, 3),
+            ]);
+
+            return false;
         }
 
         try {
@@ -2462,6 +2704,184 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * Where this install keeps the shared per-account request-budget ledger.
+     *
+     * Beside the election lock, in the same private 0700 per-UID directory,
+     * keyed by the same username hash the lock name uses: every worker that
+     * can elect itself to dial an account can see — and must pass through —
+     * one ledger for that account (phlix-anilist-011). Returns null when
+     * there is nothing to pace (no token or no username): an unconfigured
+     * plugin never dials, and callers treat a null path as an instant
+     * grant — which is also the seam offline test doubles use to step the
+     * ledger aside and pin dial sequences without a temp filesystem.
+     */
+    protected function budgetSlotPath(): ?string
+    {
+        if ($this->settings->username === '' || $this->settings->accessToken() === null) {
+            return null;
+        }
+
+        return $this->syncLockDir() . '/phlix-anilist-budget-'
+            . hash('sha256', $this->settings->username) . '.slot';
+    }
+
+    /**
+     * The ledger's view of "now", in seconds since the epoch as a float.
+     *
+     * Protected seam for the offline pacing pins (a fake clock can walk the
+     * minute forward); the real upstream ceiling is not verifiable offline,
+     * which is exactly why the ledger arithmetic — not an unverifiable
+     * live-rate claim — is what the tests pin here.
+     */
+    protected function budgetNow(): float
+    {
+        return microtime(true);
+    }
+
+    /**
+     * Reserve the next dial slot for this account under the shared budget.
+     *
+     * Every dial family of every worker arrives here BEFORE touching the
+     * network: the enrichment head, the progress probe, the progress
+     * mutation, the token-account viewer, and each page of the watchlist
+     * walk. The claim reads a username-keyed slot file (the next-allowed
+     * dial instant) under a short exclusive flock, answers how long THIS
+     * dial must wait, and writes the next slot one
+     * {@see self::SHARED_SPACING_SEC} after the instant it granted — so the
+     * whole pool composes under ~90 req/min per ACCOUNT instead of each
+     * family privately believing it owns that budget (phlix-anilist-011:
+     * enrichment cited 60/min, the walk ~85/min, progress ~40/min, EACH
+     * against the whole ~90 figure, while one shared token actually carried
+     * the sum).
+     *
+     * The reservation is written even when the caller then defers the dial,
+     * so a contended claim can never bill more than one spacing and
+     * starvation only ever PAUSES chains — attempt budgets belong to dialed
+     * failures, never to waits. A ledger that cannot run (unwritable temp
+     * dir, foreign-owned or oddly-moded slot file, a lock that will not
+     * fall) is announced ONCE per enable cycle and fails open to the
+     * per-chain floor intervals: sync is the feature, and the transport's
+     * 429 ladder is the last line either way — the same fail-open posture
+     * and once-loud honesty law as the election lock.
+     *
+     * @return float seconds this caller must wait before dialing; 0.0
+     *               means dial now (the slot is reserved for it)
+     */
+    protected function claimBudgetSlot(): float
+    {
+        $path = $this->budgetSlotPath();
+        if ($path === null) {
+            return 0.0;
+        }
+
+        try {
+            return $this->reserveBudgetSlot($path);
+        } catch (\Throwable $e) {
+            return $this->noteBudgetLedgerUnavailable('claim faulted: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * The flock-guarded read-advance-write inside {@see claimBudgetSlot()},
+     * split out so the catch there is one narrow boundary.
+     *
+     * @throws \Throwable on any filesystem surprise the caller fail-opens
+     */
+    private function reserveBudgetSlot(string $path): float
+    {
+        $dir = dirname($path);
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return $this->noteBudgetLedgerUnavailable('cannot create the election directory');
+        }
+
+        // 0077 umask around the create so the open cannot birth a
+        // group/world-readable file — same discipline as acquireSyncLock().
+        // 'c+' (read/write, no truncate): the reserved time must be READ
+        // back under the lock; a write-only 'c' handle reads empty and the
+        // ledger would silently reset to "no reservations" on every claim.
+        $previousUmask = umask(0077);
+        $handle = @fopen($path, 'c+');
+        umask($previousUmask);
+
+        if ($handle === false) {
+            return $this->noteBudgetLedgerUnavailable('cannot open ' . $path);
+        }
+
+        $stat = fstat($handle);
+        $mode = is_array($stat) ? ((int) $stat['mode'] & 0777) : -1;
+        $uid = getmyuid();
+        $owned = $uid === false || !is_array($stat) || (int) $stat['uid'] === $uid;
+
+        if ($mode !== 0600 || !$owned) {
+            fclose($handle);
+
+            return $this->noteBudgetLedgerUnavailable(
+                'unexpected mode (want 0600, saw ' . decoct($mode) . ') or foreign owner on ' . $path
+            );
+        }
+
+        $locked = false;
+        for ($attempt = 1; $attempt <= self::BUDGET_LOCK_RETRIES; $attempt++) {
+            if (flock($handle, LOCK_EX | LOCK_NB)) {
+                $locked = true;
+                break;
+            }
+
+            $this->microSleep(self::BUDGET_LOCK_RETRY_SLEEP_SEC);
+        }
+
+        if ($locked === false) {
+            fclose($handle);
+
+            return $this->noteBudgetLedgerUnavailable('budget slot lock stayed held on ' . $path);
+        }
+
+        try {
+            $now = $this->budgetNow();
+            $contents = @stream_get_contents($handle);
+            $stored = trim(is_string($contents) ? $contents : '');
+            $nextAllowed = is_numeric($stored) ? (float) $stored : $now;
+
+            $wait = max(0.0, $nextAllowed - $now);
+            $granted = max($nextAllowed, $now) + self::SHARED_SPACING_SEC;
+
+            if (ftruncate($handle, 0) === false || rewind($handle) === false) {
+                return $this->noteBudgetLedgerUnavailable('cannot rewrite the slot file ' . $path);
+            }
+
+            if (fwrite($handle, sprintf('%.6F', $granted)) === false) {
+                return $this->noteBudgetLedgerUnavailable('cannot write the slot file ' . $path);
+            }
+
+            fflush($handle);
+
+            return $wait;
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+    }
+
+    /**
+     * Announce the ledger degrade ONCE per enable cycle and hand the caller
+     * the fail-open answer: an instant grant (per-chain floors and the 429
+     * ladder then carry the pacing, exactly as before this ledger existed —
+     * degraded, honest, and louder than silent).
+     */
+    private function noteBudgetLedgerUnavailable(string $reason): float
+    {
+        if ($this->budgetLedgerDegradedWarned === false) {
+            $this->budgetLedgerDegradedWarned = true;
+            $this->logger->warning(
+                'AniList: shared request-budget ledger unavailable; pacing falls back to per-chain floor intervals',
+                ['reason' => $reason]
+            );
+        }
+
+        return 0.0;
+    }
+
+    /**
      * Is the operator's election policy fail-closed? See
      * {@see self::LOCK_FAIL_CLOSED_ENV}.
      */
@@ -2610,8 +3030,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * {@see self::PAGE_SLEEP_BLOCK_CAP_SEC} per page and the degradation is
      * announced once per enable cycle. The walk still completes: on such
      * hosts the blocking-cURL fetch latency itself dominates the 50ms floor,
-     * and strict rate discipline belongs to the transport's 429 ladder,
-     * which already bounds the dials beside it.
+     * and strict rate discipline belongs to the shared budget ledger and the
+     * transport's 429 ladder, which already bound the dials beside it.
      *
      * The cooperativeSleepAvailable()/microSleep() seam pair mirrors the
      * addOneShotTimer() posture: the raw runtime questions sit where a test
@@ -2687,10 +3107,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Sync watchlist status from AniList to Phlix.
      *
      * Walks the five synced statuses in order. When a status walk aborts at
-     * its page checkpoint (the sync gate closed mid-walk), the remaining
+     * its page checkpoint (the sync gate closed mid-walk) or under the shared
+     * budget, the remaining
      * statuses are NOT started with the stale configuration, and the
-     * completed line is never logged for a partial pass — the checkpoint
-     * inside {@see syncStatusList()} owns the abort report.
+     * completed line is never logged for a partial pass — the aborting seam
+     * inside {@see syncStatusList()} owns the report.
      *
      * @return void
      */
@@ -2755,7 +3176,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * @param string $username AniList username
      * @param string $status Status to sync
      *
-     * @return bool False only when the walk aborted at the page checkpoint;
+     * @return bool False only when the walk aborted (the page checkpoint or a
+     *              shared-budget pause);
      *              true when it ended under its own rules (short page, cap,
      *              or an API failure already logged in place).
      */
@@ -2782,6 +3204,32 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
             if ($page > 1) {
                 $this->pageSleep(self::SYNC_PAGE_PACING_SEC);
+            }
+
+            // Every page of the walk is one dial against the shared per-account
+            // budget (phlix-anilist-011): the claim stretches the floor pause
+            // when other chains hold the slot, and a walk starved past the cap
+            // aborts at the page seam — same contract as the gate checkpoint,
+            // because holding the election lock while budget-starved would let
+            // this worker monopolise the account with nobody dialing.
+            $wait = $this->claimBudgetSlot();
+            if ($wait > self::WALK_BUDGET_WAIT_MAX_SEC) {
+                $this->logger->warning(
+                    'AniList: watchlist sync paused under the shared request budget; '
+                    . 'aborting the walk at the page seam',
+                    [
+                        'username' => self::usernameForLog($username),
+                        'status' => $status,
+                        'page' => $page,
+                        'wait_sec' => round($wait, 3),
+                    ]
+                );
+
+                return false;
+            }
+
+            if ($wait > 0.0) {
+                $this->pageSleep($wait);
             }
 
             try {

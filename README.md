@@ -287,20 +287,59 @@ rewiring the running process. On that settings round-trip the plugin takes
 the new token, drops its cached client, and rebuilds on the next AniList
 call (on hosts that hot-apply saves, the save itself is enough).
 
-**Rate limits (HTTP 429) and give-up behavior.**
+**Rate limits (HTTP 429), the shared request budget, and give-up behavior.**
 AniList allows roughly 90 requests per minute per client, and any other
-service using the same AniList account shares that budget. The plugin
-paces itself: enrichment requests are throttled to at most one per second,
-the periodic syncer walks list pages at 0.7 s per page, and only one
-worker per host is elected (via `flock()` on the private election lockfile —
-see **Election lock** above) to run each sync tick. A 429
-response is retried up to three times — honoring AniList's `Retry-After`
-(clamped to 1–60 s) when present, otherwise backing off exponentially
-(2 s, 4 s, 8 s). After the third retry the request gives up **loudly**:
-the caller logs a warning for that operation and the next scheduled tick
-retries normally; no sync is marked successful on a given-up request. If
-429s persist, raise `sync_interval_minutes` and check what else is dialing
-AniList with the same token.
+service using the same AniList account shares that budget. Because every
+dial family — the enrichment drain, the progress write-back ladder, the
+watchlist walk, and the token-account check — runs in several forked
+workers, no single family gets to spend the whole budget: all of them pass
+through one shared per-account request-budget ledger before dialing (a
+flock-guarded, username-keyed slot file beside the election lock). Each
+claim reserves the next ~1/90 s slot, so the TOTAL dial rate of every chain
+on every worker of one account composes under the published ~90 req/min
+instead of each chain privately believing it owns that budget. Election
+still narrows the walk itself: only one worker per host is elected (via
+`flock()` on the private election lockfile — see **Election lock** above) to
+run each sync tick, and the ledger is what keeps that elected worker's dials
+and every other chain's dials inside one shared allowance. The
+per-chain intervals (`ENRICH_INTERVAL_SEC`, `PROGRESS_INTERVAL_SEC`, the
+0.7 s walk pacing) are floors that compose UNDER the ledger: a contended
+account stretches real spacing past the floors; it never shrinks it below
+them. If the ledger itself cannot run (an unwritable temp directory, a
+foreign-owned slot file), it is announced once per enable cycle and pacing
+falls back to the per-chain floors — degraded, honest, and louder than
+silent.
+
+On top of the ledger, the transport retries a 429 response up to three
+times — honoring AniList's `Retry-After` (clamped to 1–60 s) when present,
+otherwise backing off exponentially (2 s, 4 s, 8 s). After the third retry
+the request gives up **loudly**, and the queued item behind it is NOT lost:
+a failed enrichment or progress item is requeued at the head of its backlog
+for a bounded number of retries (three dialed failures, with backoff), and
+only then dropped with a warning that names the item. Budget pauses never
+bill an attempt — starvation only pauses chains. No sync is marked
+successful on a given-up request. If 429s persist, raise
+`sync_interval_minutes` and check what else is dialing AniList with the
+same token.
+
+**The queues are volatile, best-effort backlogs (read this before
+auditing a missed sync).** Both backlogs live in process memory only:
+
+- disabling the plugin or a settings round-trip that closes its gate
+  clears the backlog — queued items are dropped, not persisted;
+- the enrichment backlog is capped (`MAX_ENRICH_QUEUE`): additions beyond
+  the cap are dropped with a warning, and the same shape holds for the
+  progress queue (`MAX_PROGRESS_QUEUE`);
+- a server restart loses everything still queued — nothing converges
+  missed items retroactively; playback stops and library events re-enter
+  the queue when they next fire, and the periodic watchlist sync pulls
+  AniList's state back into Phlix, so a lost write-back re-converges on
+  the next scheduled walk at worst.
+
+The requeue-on-failure law above covers failures WITHIN a running
+process's lifetime; across restarts and disables, the semantics stay
+best-effort by design (phlix-anilist-049 documents this trade-off
+explicitly rather than leaving it as an accident).
 
 ## Development
 

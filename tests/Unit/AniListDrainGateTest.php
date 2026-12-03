@@ -22,6 +22,10 @@
  *    (phlix-anilist-010).
  * 6. the progress backlog refuses episode numbers below 1 at admission and
  *    arms nothing for a refused write (phlix-anilist-055).
+ * 7. every dial first passes the shared per-account budget ledger (fake-clock
+ *    seam): starvation defers WITHOUT popping or billing, dialed failures
+ *    requeue within MAX_DRAIN_ATTEMPTS and only then drop LOUDLY, and a
+ *    refused ledger fails open once-announced (phlix-anilist-011).
  *
  * The drain timer is observed through the protected addOneShotTimer() seam
  * (the addRepeatingTimer() posture): the spy records each arm and keeps the
@@ -64,6 +68,11 @@ final class AniListDrainGateTest extends TestCase
             }
 
             protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+            {
+                return null;
+            }
+
+            protected function budgetSlotPath(): ?string
             {
                 return null;
             }
@@ -370,5 +379,242 @@ final class AniListDrainGateTest extends TestCase
 
         $this->assertSame([555 => 1], $this->getProp($plugin, 'progressQueue'));
         $this->assertCount(1, $plugin->drainArms, 'the admitted write arms the progress drain');
+    }
+
+    /**
+     * Scratch election dir for the ledger-on plugin (the plugin's own claim
+     * creates it under the 0700 law; the helper only names it).
+     */
+    private function scratchLedgerDir(): string
+    {
+        return sys_get_temp_dir() . '/phlix-anilist-budget-test-' . getmypid() . '-' . bin2hex(random_bytes(4));
+    }
+
+    /**
+     * Plugin with the SHARED BUDGET LEDGER ON: the slot lives in a scratch
+     * dir and the clock is a public fake, so pacing arithmetic is pinned
+     * without wall-clock sleeps (phlix-anilist-011).
+     */
+    private function makeLedgerPlugin(string $ledgerDir, RecordingAniListLogger $logger): AniListPlugin
+    {
+        $plugin = new class($ledgerDir) extends AniListPlugin {
+            /** @var list<callable> */
+            public array $drainArms = [];
+            public float $fakeNow = 1000.0;
+
+            public function __construct(public string $ledgerDir)
+            {
+                parent::__construct();
+            }
+
+            protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
+            {
+                $this->drainArms[] = $callback;
+
+                return true;
+            }
+
+            protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+            {
+                return null;
+            }
+
+            protected function syncLockDir(): string
+            {
+                return $this->ledgerDir;
+            }
+
+            protected function budgetNow(): float
+            {
+                return $this->fakeNow;
+            }
+        };
+
+        $this->setProp($plugin, 'settings', new AniListSettings(
+            accessToken: 'test-token',
+            username: 'ledgeruser',
+            syncEnabled: true,
+        ));
+        $this->setProp($plugin, 'enabled', true);
+        $this->setProp($plugin, 'logger', $logger);
+        $this->setProp($plugin, 'itemRepository', $this->repo());
+
+        return $plugin;
+    }
+
+    private function slotPathFor(string $dir, string $username): string
+    {
+        return $dir . '/phlix-anilist-budget-' . hash('sha256', $username) . '.slot';
+    }
+
+    /**
+     * Plant a slot file the way the production law creates it (0600 via
+     * 0077 umask) so the mode-verification branch never fires on it.
+     */
+    private function plantSlot(string $path, string $value): void
+    {
+        @mkdir(dirname($path), 0700, true);
+        $previousUmask = umask(0077);
+        $handle = fopen($path, 'c');
+        umask($previousUmask);
+        $this->assertNotFalse($handle);
+        $this->assertNotFalse(fwrite($handle, $value));
+        fclose($handle);
+    }
+
+    private function claimBudget(AniListPlugin $plugin): float
+    {
+        return (float) $this->invokePrivate($plugin, 'claimBudgetSlot');
+    }
+
+    public function test_budget_ledger_grants_at_the_shared_spacing_and_advances_the_slot(): void
+    {
+        $dir = $this->scratchLedgerDir();
+        $logger = new RecordingAniListLogger();
+        $plugin = $this->makeLedgerPlugin($dir, $logger);
+        $slot = $this->slotPathFor($dir, 'ledgeruser');
+
+        // First claim on a fresh account: the whole budget is untouched.
+        $this->assertSame(0.0, $this->claimBudget($plugin));
+        $this->assertSame('1000.666667', file_get_contents($slot), 'one grant reserves exactly one spacing');
+
+        // A second claim at the same instant must wait the reserved spacing
+        // (the ledger denominator: 60/90 s between ANY two account dials).
+        $this->assertEqualsWithDelta(60.0 / 90.0, $this->claimBudget($plugin), 0.001);
+
+        // Time passing restores the grant, from the fake clock alone.
+        $plugin->fakeNow = 1005.0;
+        $this->assertSame(0.0, $this->claimBudget($plugin));
+        $this->assertSame('1005.666667', file_get_contents($slot));
+
+        @unlink($slot);
+        @rmdir($dir);
+    }
+
+    public function test_budget_starvation_defers_the_dial_without_popping_or_billing(): void
+    {
+        $dir = $this->scratchLedgerDir();
+        $logger = new RecordingAniListLogger();
+        $plugin = $this->makeLedgerPlugin($dir, $logger);
+        $api = $this->countingApi();
+        $this->setProp($plugin, 'api', $api);
+        $slot = $this->slotPathFor($dir, 'ledgeruser');
+
+        $this->enqueue($plugin, 'm1');
+        $this->enqueue($plugin, 'm2');
+        $this->assertCount(1, $plugin->drainArms);
+
+        // Another chain already reserved the next 5 seconds of the account.
+        $this->plantSlot($slot, '1005.000000');
+        $this->fire($plugin->drainArms[0]);
+
+        $this->assertSame(0, $api->lookups, 'a starved tick must not dial');
+        $this->assertSame(['m1', 'm2'], $this->getProp($plugin, 'enrichQueue'), 'the head is NOT popped');
+        $this->assertSame([], $this->getProp($plugin, 'enrichAttempts'), 'deferral never bills a retry attempt');
+        $this->assertCount(2, $plugin->drainArms, 'the chain re-arms for the wait instead of ending');
+        $this->assertSame(
+            '1005.666667',
+            file_get_contents($slot),
+            'the deferred claim still reserves its slot — one spacing wasted at most per contention'
+        );
+
+        // Once the account budget comes back, the same head drains normally.
+        $plugin->fakeNow = 1006.0;
+        $this->fire($plugin->drainArms[1]);
+
+        $this->assertSame(1, $api->lookups, 'the restored dial goes to the same head');
+        $this->assertSame(['m2'], $this->getProp($plugin, 'enrichQueue'));
+        $this->assertSame([], $this->getProp($plugin, 'enrichAttempts'));
+        $this->assertCount(3, $plugin->drainArms, 'the backlog re-arms at the floor interval');
+
+        @unlink($slot);
+        @rmdir($dir);
+    }
+
+    public function test_dialed_failures_requeue_within_a_bound_and_then_drop_loudly(): void
+    {
+        $dir = $this->scratchLedgerDir();
+        $logger = new RecordingAniListLogger();
+        $plugin = $this->makeLedgerPlugin($dir, $logger);
+        $repo = $this->repo();
+        $repo->findFailIds = ['m1'];
+        $this->setProp($plugin, 'itemRepository', $repo);
+        $api = $this->countingApi();
+        $this->setProp($plugin, 'api', $api);
+        $slot = $this->slotPathFor($dir, 'ledgeruser');
+
+        $this->enqueue($plugin, 'm1');
+        $this->enqueue($plugin, 'm2');
+
+        // Three ticks bill three dialed attempts on the throwing head; the
+        // first two keep it queued (the old law dropped it on the first).
+        $this->fire($plugin->drainArms[0]);
+        $plugin->fakeNow = 1001.0;
+        $this->fire($plugin->drainArms[1]);
+        $plugin->fakeNow = 1002.0;
+        $this->fire($plugin->drainArms[2]);
+
+        $this->assertSame(
+            ['m2'],
+            $this->getProp($plugin, 'enrichQueue'),
+            'the third failure exhausts the bound and the head drops'
+        );
+
+        // The survivor drains on the next tick; the chain then ends honestly.
+        $plugin->fakeNow = 1003.0;
+        $this->fire($plugin->drainArms[3]);
+
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
+        $this->assertSame([], $this->getProp($plugin, 'enrichAttempts'), 'attempt maps are cleaned per item');
+        $this->assertSame(1, $api->lookups, 'the throwing head never reached the API; the survivor did');
+        $this->assertCount(1, $repo->updateCalls, 'exactly one persistence write, for the surviving item');
+        $this->assertSame('m2', $repo->updateCalls[0]['id']);
+        $this->assertCount(4, $plugin->drainArms, 'no arm follows the tick that emptied the backlog');
+
+        $retryWaits = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r['level'] === 'warning'
+                && str_contains($r['message'], 'stays queued for bounded retry')
+        ));
+        $drops = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r['level'] === 'warning'
+                && str_contains($r['message'], 'dropped after exhausted retries')
+        ));
+        $this->assertCount(2, $retryWaits, 'two kept-and-requeued warnings');
+        $this->assertCount(1, $drops, 'the bounded drop is LOUD, once');
+        $this->assertSame('m1', $drops[0]['context']['media_item_id']);
+        $this->assertSame(3, $drops[0]['context']['attempts']);
+
+        @unlink($slot);
+        @rmdir($dir);
+    }
+
+    public function test_ledger_refusal_announces_once_and_grants_instantly(): void
+    {
+        $dir = $this->scratchLedgerDir();
+        $logger = new RecordingAniListLogger();
+        $plugin = $this->makeLedgerPlugin($dir, $logger);
+        $slot = $this->slotPathFor($dir, 'ledgeruser');
+
+        // Tamper plant: the slot exists with a permissive mode. The ledger
+        // must refuse it (same discipline as the election lock), fail OPEN
+        // to the floor intervals, and say so exactly once per enable cycle.
+        $this->plantSlot($slot, '1000.000000');
+        $this->assertTrue(chmod($slot, 0644));
+
+        foreach (range(1, 3) as $ignored) {
+            $this->assertSame(0.0, $this->claimBudget($plugin), 'a refused ledger grants instantly');
+        }
+
+        $announcements = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r['level'] === 'warning'
+                && str_contains($r['message'], 'shared request-budget ledger unavailable')
+        ));
+        $this->assertCount(1, $announcements, 'the fail-open is announced once, not per claim');
+
+        @unlink($slot);
+        @rmdir($dir);
     }
 }

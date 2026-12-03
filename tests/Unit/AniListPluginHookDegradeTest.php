@@ -191,7 +191,17 @@ final class AniListPluginHookDegradeTest extends TestCase
     public function testUnwiredRepositoryStaysSilent(): void
     {
         $logger = new RecordingAniListLogger();
-        $ref = new \ReflectionClass(AniListPlugin::class);
+        $ref = new \ReflectionClass(new class extends AniListPlugin {
+            public function __construct()
+            {
+                // skip the real constructor: collaborators are seated per test
+            }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null; // ledger-off venue: pacing is pinned by the fake-clock
+            }
+        });
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
         $this->setProp($plugin, 'settings', new AniListSettings(accessToken: 'token', username: 'u', syncEnabled: true));

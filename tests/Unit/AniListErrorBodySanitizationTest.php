@@ -207,19 +207,29 @@ final class AniListErrorBodySanitizationTest extends TestCase
             syncEnabled: true,
         );
         $api = new AniListApi($http, 'token', new NullLogger());
-        $ref = new \ReflectionClass(AniListPlugin::class);
+        $ref = new \ReflectionClass(new class extends AniListPlugin {
+            public function __construct()
+            {
+                // skip the real constructor: collaborators are seated per test
+            }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null; // ledger-off venue: pacing is pinned by the fake-clock
+            }
+        });
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
-        $p = new \ReflectionProperty($plugin, 'settings');
+        $p = new \ReflectionProperty(AniListPlugin::class, 'settings');
         $p->setAccessible(true);
         $p->setValue($plugin, $settings);
-        $p = new \ReflectionProperty($plugin, 'enabled');
+        $p = new \ReflectionProperty(AniListPlugin::class, 'enabled');
         $p->setAccessible(true);
         $p->setValue($plugin, true);
-        $p = new \ReflectionProperty($plugin, 'api');
+        $p = new \ReflectionProperty(AniListPlugin::class, 'api');
         $p->setAccessible(true);
         $p->setValue($plugin, $api);
-        $p = new \ReflectionProperty($plugin, 'logger');
+        $p = new \ReflectionProperty(AniListPlugin::class, 'logger');
         $p->setAccessible(true);
         $p->setValue($plugin, $logger ?? new NullLogger());
 
@@ -305,13 +315,17 @@ final class AniListErrorBodySanitizationTest extends TestCase
 
     // ------------------------------------------------ M-ANILIST-06 (majors) --
 
-    public function testDrainTickSurvivesAThrowingItemAndKeepsTheBacklogMoving(): void
+    public function testDrainTickRequeuesThrowingItemAndKeepsChainArmed(): void
     {
         // The drain timer is one-shot: it re-arms itself at the END of the
         // tick callback. A throwing item (findById faulting inside
         // enrichMediaItem) escaping the callback would burn the spent timer
         // without re-arming and strand every queued item behind it until some
-        // unrelated event happened to re-arm (M-ANILIST-06).
+        // unrelated event happened to re-arm (M-ANILIST-06). Under the
+        // requeue-before-pop law (phlix-anilist-011) the faulting head is
+        // LOGGED, billed one attempt, and stays at the head for a bounded
+        // retry — it is no longer silently dropped after one dial. The
+        // ledger seam is pinned off so the dial itself stays deterministic.
         $repo = new ItemRepository();
         $repo->rows['m1'] = [
             'id' => 'm1',
@@ -323,17 +337,22 @@ final class AniListErrorBodySanitizationTest extends TestCase
         $repo->findFailIds = ['m1'];
 
         $logger = new RecordingAniListLogger();
-        $plugin = new AniListPlugin(
+        $plugin = new class(
             new AniListSettings(accessToken: 'token', username: 'user', syncEnabled: true),
             $logger,
-        );
-        $p = new \ReflectionProperty($plugin, 'enabled');
+        ) extends AniListPlugin {
+            protected function budgetSlotPath(): ?string
+            {
+                return null;
+            }
+        };
+        $p = new \ReflectionProperty(AniListPlugin::class, 'enabled');
         $p->setAccessible(true);
         $p->setValue($plugin, true);
-        $p = new \ReflectionProperty($plugin, 'itemRepository');
+        $p = new \ReflectionProperty(AniListPlugin::class, 'itemRepository');
         $p->setAccessible(true);
         $p->setValue($plugin, $repo);
-        $p = new \ReflectionProperty($plugin, 'enrichQueue');
+        $p = new \ReflectionProperty(AniListPlugin::class, 'enrichQueue');
         $p->setAccessible(true);
         $p->setValue($plugin, ['m1', 'm2']);
 
@@ -342,13 +361,23 @@ final class AniListErrorBodySanitizationTest extends TestCase
         $m->invoke($plugin); // must not throw
 
         $this->assertTrue(
-            $logger->hasRecord('warning', 'enrichment queue drain failed'),
+            $logger->hasRecord('warning', 'AniList: enrichment dial failed; item stays queued for bounded retry'),
             'the faulting item must be logged, not swallowed'
         );
 
-        $p = new \ReflectionProperty($plugin, 'enrichQueue');
-        $p->setAccessible(true);
-        $this->assertSame(['m2'], $p->getValue($plugin), 'the poison item is dropped and backlog survives');
+        $this->assertSame(
+            ['m1', 'm2'],
+            $p->getValue($plugin),
+            'the poison head survives its first failure (requeue-before-pop)'
+        );
+
+        $attempts = new \ReflectionProperty(AniListPlugin::class, 'enrichAttempts');
+        $attempts->setAccessible(true);
+        $this->assertSame(
+            ['m1' => 1],
+            $attempts->getValue($plugin),
+            'the failed dial bills exactly one attempt'
+        );
 
         $this->assertTrue(
             $logger->hasRecord('debug', 'timer unavailable'),

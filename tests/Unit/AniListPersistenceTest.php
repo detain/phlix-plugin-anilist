@@ -67,7 +67,17 @@ final class AniListPersistenceTest extends TestCase
             autoMatch: $autoMatch,
         );
 
-        $ref = new \ReflectionClass(AniListPlugin::class);
+        $ref = new \ReflectionClass(new class extends AniListPlugin {
+            public function __construct()
+            {
+                // no-op: wiring happens through reflection in the harness
+            }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null;
+            }
+        });
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
 
@@ -80,19 +90,37 @@ final class AniListPersistenceTest extends TestCase
         return $plugin;
     }
 
+    /**
+     * Reflection walker: the harness builds ledgerless subclasses of
+     * AniListPlugin, and the plain ReflectionProperty-on-object
+     * constructor does not resolve parent privates on a subclass instance
+     * — anchor on the declaring class and walk up (same idiom as
+     * AniListPeriodicSyncTest's spy helpers).
+     */
     private function setProp(object $obj, string $name, mixed $value): void
     {
-        $prop = new \ReflectionProperty($obj, $name);
-        $prop->setAccessible(true);
-        $prop->setValue($obj, $value);
+        $this->reflectionProperty($obj, $name)->setValue($obj, $value);
     }
 
     private function getProp(object $obj, string $name): mixed
     {
-        $prop = new \ReflectionProperty($obj, $name);
-        $prop->setAccessible(true);
+        return $this->reflectionProperty($obj, $name)->getValue($obj);
+    }
 
-        return $prop->getValue($obj);
+    private function reflectionProperty(object $obj, string $name): \ReflectionProperty
+    {
+        for ($class = new \ReflectionClass($obj); $class !== false; $class = $class->getParentClass()) {
+            if (!$class->hasProperty($name)) {
+                continue;
+            }
+
+            $prop = $class->getProperty($name);
+            $prop->setAccessible(true);
+
+            return $prop;
+        }
+
+        throw new \RuntimeException("Property {$name} not found on " . $obj::class);
     }
 
     private function invoke(object $obj, string $method, mixed ...$args): mixed
@@ -217,7 +245,7 @@ final class AniListPersistenceTest extends TestCase
         $plugin = $this->makePlugin($repo, $entry, new NullLogger());
 
         $this->setProp($plugin, 'enrichQueue', ['m1']);
-        $this->invoke($plugin, 'drainOne');
+        $this->invoke($plugin, 'onDrainTick');
 
         $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'the item must be popped');
         $this->assertCount(1, $repo->updateCalls, 'draining must persist the enrichment');
