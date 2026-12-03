@@ -702,7 +702,19 @@ final class AniListSyncElectionPacingTest extends TestCase
         // production margin, so freshness is a window centred on
         // time() - WATERMARK_SKEW_MARGIN_SEC, not on wall-clock now.
         $raw = (new \ReflectionClass(AniListPlugin::class))->getConstant('WATERMARK_SKEW_MARGIN_SEC');
-        $edge = time() - (is_int($raw) ? $raw : 0);
+        $margin = is_int($raw) ? $raw : 0;
+        // Anti-shrink tooth (r2 minor): the window arithmetic below adapts
+        // to the production constant, so it can never convict a shrink —
+        // a margin of 0 would silently re-open the host-clock loss window
+        // this defense exists to close. 60s is the low end of the skew
+        // band the r1 verdict recommends; the magnitude must fail loudly
+        // here, not vanish quietly there.
+        $this->assertGreaterThanOrEqual(
+            60,
+            $margin,
+            'the watermark skew margin must stay inside the recommended band'
+        );
+        $edge = time() - $margin;
 
         return is_int($cursor) && $cursor >= $edge - 2 && $cursor <= $edge + 2;
     }
