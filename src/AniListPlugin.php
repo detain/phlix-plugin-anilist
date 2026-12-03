@@ -952,8 +952,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Run one drain-timer tick: drain a single item, then re-arm while the
-     * queue still has backlog.
+     * Run one drain-timer tick: drain up to one PAGE of items through a
+     * single batched lookup dial, then re-arm while the queue still has
+     * backlog.
      *
      * The tick is extracted from the timer callback (and the drain guarded)
      * because the timer is one-shot: if a throwing item escaped the callback,
@@ -1000,8 +1001,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $mediaItemId = array_key_first($this->enrichQueue);
-        if ($mediaItemId === null) {
+        // Page-sized drain (phlix-anilist-017): the tick's one budget claim
+        // buys ONE dial carrying up to a full page of queued ids — the
+        // one-id-per-dial walk crawled a 5000 backlog for ~83 minutes at the
+        // budget floor. The slice starts at the queue head, so every
+        // starvation and retry law below keeps holding the same head it
+        // held before batching.
+        $batchIds = array_slice(array_keys($this->enrichQueue), 0, AniListApi::MAX_BATCH_IDS);
+
+        if ($batchIds === []) {
             $this->resetLookupMemo();
 
             return;
@@ -1010,49 +1018,16 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $wait = $this->claimBudgetSlot();
         if ($wait > 0.0) {
             // Shared-budget pause (phlix-anilist-011): the claim already
-            // reserved the next slot for THIS dial, so each contended claim
-            // costs the chain at most one spacing. Re-arm WITHOUT popping
-            // and WITHOUT billing an attempt — starvation only pauses
+            // reserved the next slot for THIS page's dial, so each contended
+            // claim costs the chain at most one spacing. Re-arm WITHOUT
+            // popping and WITHOUT billing an attempt — starvation only pauses
             // chains; it never consumes a dialed item's retry budget.
             $this->armDrainTimer(max(self::ENRICH_INTERVAL_SEC, (int) ceil($wait)));
 
             return;
         }
 
-        $attempts = ($this->enrichAttempts[$mediaItemId] ?? 0) + 1;
-        $this->enrichAttempts[$mediaItemId] = $attempts;
-
-        $retryDelay = self::ENRICH_INTERVAL_SEC;
-        try {
-            $this->ensureApi();
-            $this->enrichMediaItem($mediaItemId);
-            unset($this->enrichQueue[$mediaItemId]);
-            unset($this->enrichAttempts[$mediaItemId]);
-        } catch (\Throwable $e) {
-            if ($attempts >= self::MAX_DRAIN_ATTEMPTS) {
-                // Bounded drop, announced LOUDLY: the item spent its whole
-                // retry budget dialing. The old pop-before-work law lost it
-                // on the FIRST failure — event fired once, never retried.
-                unset($this->enrichQueue[$mediaItemId]);
-                unset($this->enrichAttempts[$mediaItemId]);
-                $this->logger->warning('AniList: enrichment item dropped after exhausted retries', [
-                    'error' => $e->getMessage(),
-                    'media_item_id' => $mediaItemId,
-                    'attempts' => $attempts,
-                    'queue_size' => count($this->enrichQueue),
-                ]);
-            } else {
-                $this->logger->warning('AniList: enrichment dial failed; item stays queued for bounded retry', [
-                    'error' => $e->getMessage(),
-                    'media_item_id' => $mediaItemId,
-                    'attempt' => $attempts,
-                ]);
-                $retryDelay = min(
-                    self::MAX_DRAIN_RETRY_DELAY_SEC,
-                    self::ENRICH_INTERVAL_SEC * $attempts
-                );
-            }
-        }
+        $retryDelay = $this->drainEnrichmentBatch($batchIds);
 
         if ($this->enrichQueue === []) {
             $this->resetLookupMemo();
@@ -1061,6 +1036,242 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $this->armDrainTimer($retryDelay);
+    }
+
+    /**
+     * Drain one page of queued items through a single batched lookup dial.
+     *
+     * Each id walks a local pre-flight first — its row is resolved ONCE and
+     * the resolved metadata is carried to the later UPDATE
+     * (phlix-anilist-018) — and the ids still without a resolved entry are
+     * grouped into one page of `idMal_in` ids dialed once. Definitive
+     * answers, present or absent, land in the lookup memo the progress path
+     * reads (M-ANILIST-15 shape unchanged: failures are never memoized).
+     *
+     * A failed dial is never laundered into misses (ANL-009): a thrown page
+     * proves nothing about any id inside it, so the grouped items stay
+     * queued under the established per-item bounded-retry law
+     * ({@see self::noteDrainFailure()} — requeue with a warning, drop LOUDLY
+     * only past MAX_DRAIN_ATTEMPTS, phlix-anilist-011/M-ANILIST-06). Items
+     * whose local pre-flight threw (a broken host row read) fail the same
+     * law, exactly as the single-item walk already applied it.
+     *
+     * @param list<string> $batchIds Queue-head slice, at most one page
+     *
+     * @return int The re-arm delay the following tick should honour
+     */
+    private function drainEnrichmentBatch(array $batchIds): int
+    {
+        $retryDelay = self::ENRICH_INTERVAL_SEC;
+
+        /** @var array<int, list<array{item: string, metadata: array<string, mixed>}>> $pending */
+        $pending = [];
+
+        foreach ($batchIds as $mediaItemId) {
+            // Bill the attempt up front: EVERY failure path below — including
+            // a throwing local pre-flight — consumes the same bounded budget
+            // the single-item walk billed before its dial.
+            $attempts = ($this->enrichAttempts[$mediaItemId] ?? 0) + 1;
+            $this->enrichAttempts[$mediaItemId] = $attempts;
+
+            try {
+                $prepared = $this->prepareEnrichmentItem($mediaItemId);
+            } catch (\Throwable $e) {
+                $retryDelay = $this->noteDrainFailure($mediaItemId, $e, $retryDelay);
+
+                continue;
+            }
+
+            if ($prepared === null) {
+                // Row vanished, or a logged no-dial skip (already enriched,
+                // nothing carries a MAL id): decided without any dial.
+                $this->popDrainedItem($mediaItemId);
+
+                continue;
+            }
+
+            if (array_key_exists($prepared['mal_id'], $this->lookupMemo) === true) {
+                // A definitive answer from this cycle's memo resolves locally.
+                $this->enrichMediaItem($mediaItemId, $prepared['metadata']);
+                $this->popDrainedItem($mediaItemId);
+
+                continue;
+            }
+
+            $pending[$prepared['mal_id']][] = [
+                'item' => $mediaItemId,
+                'metadata' => $prepared['metadata'],
+            ];
+        }
+
+        if ($pending === []) {
+            return $retryDelay;
+        }
+
+        $malIds = array_keys($pending);
+
+        try {
+            $this->ensureApi();
+
+            if ($this->api === null) {
+                // ensureApi() seats the handle or throws; reaching a null
+                // handle here would be a wiring fault, never an absence.
+                throw new \LogicException('AniList: api handle missing after ensureApi');
+            }
+
+            $entries = $this->api->getMediaByMalIds($malIds);
+            $this->noteApiSuccess();
+        } catch (\Throwable $e) {
+            if ($e instanceof AniListApiException) {
+                $this->noteApiFailure($e);
+            }
+
+            $this->logger->warning('AniList: batched lookup failed; carried items stay queued for bounded retry', [
+                'mal_ids' => $malIds,
+                'error' => $e->getMessage(),
+            ]);
+
+            foreach ($malIds as $malId) {
+                foreach ($pending[$malId] as $grouped) {
+                    $retryDelay = $this->noteDrainFailure($grouped['item'], $e, $retryDelay);
+                }
+            }
+
+            return $retryDelay;
+        }
+
+        foreach ($malIds as $malId) {
+            // The page is a definitive answer for every id it was asked
+            // about: a present entry memoizes as itself, an absent one as
+            // the not-found it is.
+            $this->lookupMemo[$malId] = $entries[$malId] ?? null;
+
+            foreach ($pending[$malId] as $grouped) {
+                $this->enrichMediaItem($grouped['item'], $grouped['metadata']);
+                $this->popDrainedItem($grouped['item']);
+            }
+        }
+
+        return $retryDelay;
+    }
+
+    /**
+     * Remove one settled item and its retry bill from the drain backlog.
+     *
+     * @param string $mediaItemId Media item UUID
+     *
+     * @return void
+     */
+    private function popDrainedItem(string $mediaItemId): void
+    {
+        unset($this->enrichQueue[$mediaItemId]);
+        unset($this->enrichAttempts[$mediaItemId]);
+    }
+
+    /**
+     * Apply the bounded-retry law to one drain failure: requeue with a
+     * warning, or drop LOUDLY past MAX_DRAIN_ATTEMPTS (phlix-anilist-011,
+     * M-ANILIST-06) — the same two outcomes, in the same words, the
+     * single-item walk recorded.
+     *
+     * @param string $mediaItemId Media item UUID
+     * @param \Throwable $e The fault that failed this item's drain
+     * @param int $retryDelay The tick's running re-arm delay (raised on requeue)
+     *
+     * @return int The re-arm delay to honour afterwards
+     */
+    private function noteDrainFailure(string $mediaItemId, \Throwable $e, int $retryDelay): int
+    {
+        $attempts = $this->enrichAttempts[$mediaItemId] ?? 0;
+
+        if ($attempts >= self::MAX_DRAIN_ATTEMPTS) {
+            // Bounded drop, announced LOUDLY: the item spent its whole
+            // retry budget dialing. The old pop-before-work law lost it
+            // on the FIRST failure — event fired once, never retried.
+            $this->popDrainedItem($mediaItemId);
+            $this->logger->warning('AniList: enrichment item dropped after exhausted retries', [
+                'error' => $e->getMessage(),
+                'media_item_id' => $mediaItemId,
+                'attempts' => $attempts,
+                'queue_size' => count($this->enrichQueue),
+            ]);
+
+            return $retryDelay;
+        }
+
+        $this->logger->warning('AniList: enrichment dial failed; item stays queued for bounded retry', [
+            'error' => $e->getMessage(),
+            'media_item_id' => $mediaItemId,
+            'attempt' => $attempts,
+        ]);
+
+        return min(
+            self::MAX_DRAIN_RETRY_DELAY_SEC,
+            self::ENRICH_INTERVAL_SEC * $attempts
+        );
+    }
+
+    /**
+     * Local pre-flight for one queued enrichment item: resolve its row and
+     * report what the drain walk should do next — no dial, no write.
+     *
+     * Returns the item's MAL id beside the resolved row's metadata — the
+     * CARRIED row, so the caller's later work never re-fetches what this
+     * read already answered (phlix-anilist-018) — or null when the item
+     * should leave the queue without a dial: the row vanished, the item is
+     * already enriched, or nothing carries a MAL id. The skip reasons log
+     * here, in the single-item walk's words.
+     *
+     * @param string                   $mediaItemId Media item UUID
+     * @param array<string, mixed>|null $carriedMetadata Metadata of a row already resolved upstream (never re-read)
+     *
+     * @return array{mal_id: int, metadata: array<string, mixed>}|null
+     */
+    private function prepareEnrichmentItem(string $mediaItemId, ?array $carriedMetadata = null): ?array
+    {
+        if ($carriedMetadata !== null) {
+            // The row is already in hand; only the MAL id is re-derived.
+            $carriedMalId = $carriedMetadata['mal_id'] ?? null;
+
+            if (is_int($carriedMalId) === true) {
+                return ['mal_id' => $carriedMalId, 'metadata' => $carriedMetadata];
+            }
+
+            return null;
+        }
+
+        $mediaItem = $this->findMediaItem($mediaItemId);
+        if ($mediaItem === null) {
+            return null;
+        }
+
+        // Already-enriched pre-check (phlix-anilist-047): a re-fired
+        // MediaItemAdded (rescan, re-add) for an item this plugin already
+        // matched pops with ZERO AniList dials — the anilist_id metadata
+        // key is written only by the successful path below, so its
+        // presence proves a past enrichment, and the local read costs
+        // nothing beside the network lookup it skips.
+        if (is_int($mediaItem->metadata['anilist_id'] ?? null)) {
+            $this->logger->debug('AniList: media item already enriched, skipping dial', [
+                'media_item_id' => $mediaItemId,
+                'anilist_id' => $mediaItem->metadata['anilist_id'],
+            ]);
+            return null;
+        }
+
+        $externalId = $this->findExternalId($mediaItem);
+        if ($externalId === null) {
+            $this->logger->debug('AniList: no external ID found for media item', [
+                'media_item_id' => $mediaItemId,
+                // Filesystem-derived like the remote fields: it gets the
+                // same single-line scrub before reaching the log stream
+                // (phlix-anilist-039).
+                'name' => self::printableForLog($mediaItem->name),
+            ]);
+            return null;
+        }
+
+        return ['mal_id' => $externalId, 'metadata' => $mediaItem->metadata];
     }
 
     /**
@@ -1329,44 +1540,26 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Enrich a media item with AniList metadata.
+     * Enrich a media item with AniList metadata — the single-item walk.
+     *
+     * When the drain batch already resolved this item's row, its metadata
+     * rides in as `$carriedMetadata` and the walk never re-reads it
+     * (phlix-anilist-018). The composition stays intact for direct
+     * callers: pre-flight, one lookup (memo-checked), gap-fill UPDATE.
      *
      * @param string $mediaItemId Media item UUID
+     * @param array<string, mixed>|null $carriedMetadata Metadata of a row already resolved upstream (never re-read)
      *
      * @return void
      */
-    private function enrichMediaItem(string $mediaItemId): void
+    private function enrichMediaItem(string $mediaItemId, ?array $carriedMetadata = null): void
     {
-        $mediaItem = $this->findMediaItem($mediaItemId);
-        if ($mediaItem === null) {
+        $prepared = $this->prepareEnrichmentItem($mediaItemId, $carriedMetadata);
+        if ($prepared === null) {
             return;
         }
 
-        // Already-enriched pre-check (phlix-anilist-047): a re-fired
-        // MediaItemAdded (rescan, re-add) for an item this plugin already
-        // matched pops with ZERO AniList dials — the anilist_id metadata
-        // key is written only by the successful path below, so its
-        // presence proves a past enrichment, and the local read costs
-        // nothing beside the network lookup it skips.
-        if (is_int($mediaItem->metadata['anilist_id'] ?? null)) {
-            $this->logger->debug('AniList: media item already enriched, skipping dial', [
-                'media_item_id' => $mediaItemId,
-                'anilist_id' => $mediaItem->metadata['anilist_id'],
-            ]);
-            return;
-        }
-
-        $externalId = $this->findExternalId($mediaItem);
-        if ($externalId === null) {
-            $this->logger->debug('AniList: no external ID found for media item', [
-                'media_item_id' => $mediaItemId,
-                // Filesystem-derived like the remote fields: it gets the
-                // same single-line scrub before reaching the log stream
-                // (phlix-anilist-039).
-                'name' => self::printableForLog($mediaItem->name),
-            ]);
-            return;
-        }
+        $externalId = $prepared['mal_id'];
 
         $anilistEntry = $this->lookupAniListEntry($externalId);
         if ($anilistEntry === null) {
@@ -1378,7 +1571,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $metadata = $this->buildMetadataFromEntry($anilistEntry);
-        $this->updateMediaItemMetadata($mediaItemId, $metadata);
+        $this->updateMediaItemMetadata($mediaItemId, $metadata, false, $prepared['metadata']);
 
         // Log the SCRUBBED stored projection, not the raw entry field:
         // AniList titles are upstream user-editable and the raw value can
@@ -1890,23 +2083,37 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *        namespace); when false the merge is gap-fill, never clobbering a
      *        value written by a higher-priority source (enrichment default).
      *        Empty incoming values never clear in either mode.
+     * @param array<string, mixed>|null $carriedMetadata A row this writer already
+     *        resolved upstream (the drain walk, the watchlist resolve): its metadata
+     *        IS the current state, so the re-fetch is skipped
+     *        (phlix-anilist-018) — one less DB round trip per write.
      *
      * @return void
      */
-    private function updateMediaItemMetadata(string $mediaItemId, array $metadata, bool $incomingWins = false): void
-    {
+    private function updateMediaItemMetadata(
+        string $mediaItemId,
+        array $metadata,
+        bool $incomingWins = false,
+        ?array $carriedMetadata = null
+    ): void {
         if ($this->itemRepository === null) {
             return;
         }
 
         try {
-            $row = $this->itemRepository->findById($mediaItemId);
-            if ($row === null) {
-                return;
-            }
+            if ($carriedMetadata !== null) {
+                // The carrier resolved the row on this same tick; its metadata
+                // is the current state (findById would answer identically).
+                $existingMetadata = $carriedMetadata;
+            } else {
+                $row = $this->itemRepository->findById($mediaItemId);
+                if ($row === null) {
+                    return;
+                }
 
-            // findById() hydrates the JSON blob into the `metadata` key.
-            $existingMetadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
+                // findById() hydrates the JSON blob into the `metadata` key.
+                $existingMetadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
+            }
 
             // Merge under the caller's authority mode (gap-fill for enrichment,
             // overwrite for the watchlist's own fields); foreign namespaces
@@ -3408,24 +3615,40 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // an absent key is a gap a real value can still fill — M-ANILIST-14.
         ];
 
-        // Map the entry back to a local row through the host metadata lookup.
-        // Every skip reason (old-host degrade once-per-worker, genuine miss
-        // per-entry) is logged inside resolveMediaItemIdByMalId() itself —
+        // Map the entry back to a local row through the host metadata lookup,
+        // then CARRY the resolved row into the write (phlix-anilist-018): the
+        // row this resolve just read is the row the UPDATE needs — re-reading
+        // it by id was the third DB round trip of an enriched entry. Every
+        // skip reason (old-host degrade once-per-worker, genuine miss
+        // per-entry) is logged inside resolveMediaItemRowByMalId() itself —
         // release-matrix notes there (phlix-anilist-020).
-        $mediaItemId = $this->resolveMediaItemIdByMalId($malId);
-        if ($mediaItemId === null) {
+        $row = $this->resolveMediaItemRowByMalId($malId);
+        if ($row === null) {
             return;
         }
+
+        $mediaItemId = $row['id'] ?? null;
+
+        if (is_string($mediaItemId) === false || $mediaItemId === '') {
+            // The row carries no usable id: nothing to update. The resolve's
+            // own logs stand; a malformed host row is not this writer's guess.
+            return;
+        }
+
+        $carriedMetadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
 
         // Watchlist fields are authoritative for the AniList namespace, so they
         // OVERWRITE previously stored anilist_* values — the gap-fill mode used
         // by enrichment could never move a stored status (M-ANILIST-01).
-        $this->updateMediaItemMetadata($mediaItemId, $metadata, true);
+        $this->updateMediaItemMetadata($mediaItemId, $metadata, true, $carriedMetadata);
     }
 
     /**
-     * Resolve a local media item ID from a MyAnimeList ID stored in the item's
-     * metadata blob.
+     * Resolve the local media item ROW behind a MyAnimeList ID stored in the
+     * item's metadata blob.
+     *
+     * Answers the whole hydrated row, not just its id, so the watchlist write
+     * can carry it straight to its UPDATE (phlix-anilist-018).
      *
      * Uses the host {@see ItemRepository::findByMetadataField()}, which exists
      * on host master (phlix-server bfd4af98) but NOT in the released v1.2.x
@@ -3438,9 +3661,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * @param int $malId MyAnimeList ID
      *
-     * @return string|null Resolved media item UUID, or null when unresolvable
+     * @return array<string, mixed>|null The resolved row, or null when
+     *                                   unresolvable (or the row carries no
+     *                                   usable id)
      */
-    private function resolveMediaItemIdByMalId(int $malId): ?string
+    private function resolveMediaItemRowByMalId(int $malId): ?array
     {
         if ($this->itemRepository === null) {
             return null;
@@ -3474,14 +3699,16 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         $id = $row['id'] ?? null;
 
-        return is_string($id) === true && $id !== '' ? $id : null;
+        // The ROW is the answer (phlix-anilist-018); only a row without a
+        // usable id counts as unresolvable.
+        return is_string($id) === true && $id !== '' ? $row : null;
     }
 
     /**
      * Whether the wired host repository exposes the metadata reverse-lookup
      * hook ({@see ItemRepository::findByMetadataField()}).
      *
-     * Split out of {@see resolveMediaItemIdByMalId()} as a protected seam so
+     * Split out of {@see resolveMediaItemRowByMalId()} as a protected seam so
      * the offline suites can simulate a release host that lacks the hook:
      * the runtime stub mirrors the modern host surface, so method_exists()
      * cannot be driven false through the object alone. The source pin in

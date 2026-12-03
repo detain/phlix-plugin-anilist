@@ -37,14 +37,27 @@ class AniListApi
     private const MAX_GRAPHQL_ERROR_MESSAGES = 5;
 
     /**
-     * The shared Media field selection requested by the four media lookups
-     * (anime search, manga search, by-id, by-MAL-id).
+     * Ceiling on the number of ids one batch lookup carries in a single
+     * request — AniList's own Page perPage maximum, the same bound the
+     * search wrappers clamp to.
+     *
+     * A page, not an unbounded list: larger batches are the caller's
+     * chunking problem, never a second request hidden inside this one
+     * (phlix-anilist-017).
+     */
+    public const MAX_BATCH_IDS = 50;
+
+    /**
+     * The shared Media field selection requested by the six media lookups
+     * (anime search, manga search, by-id, by-MAL-id, and the two batch
+     * id-page lookups).
      *
      * Four near-verbatim copies of this field block had already drifted
      * — the manga search silently lacked season/seasonYear/
      * nextAiringEpisode that the id lookups carried — and every future
      * field addition was a four-site edit where one missed copy becomes a
-     * response-shape bug. One const, interpolated by all four queries:
+     * response-shape bug. One const, interpolated by every query that
+     * answers a Media:
      * fields a given entry type cannot answer (season on MANGA, chapters
      * on ANIME) come back null, which is what the duplicate copies already
      * produced for their mismatched halves and every consumer guards.
@@ -628,6 +641,168 @@ class AniListApi
         }
 
         return self::readMedia($data);
+    }
+
+    /**
+     * A page of Media entries for MyAnimeList ids in ONE request
+     * (phlix-anilist-017).
+     *
+     * The per-item chain spent one GraphQL round trip per queued title —
+     * at the budget floor a full backlog crawled; AniList's `idMal_in`
+     * filter collapses a page of ids into a single dial. Absence is an
+     * answer, not an error: an id the result map does not carry was not
+     * found upstream.
+     *
+     * The deliberate difference from {@see self::getMediaByMalId()}: a
+     * FAILED page throws as-is rather than translating into an empty map.
+     * The single lookup can prove "Not found" for its one id; a thrown
+     * batch request proves nothing about any id in it, and laundering that
+     * into per-id absence would fabricate not-founds the upstream never
+     * answered (ANL-009). The caller keeps those items queued for a real
+     * retry.
+     *
+     * The batched selection's upstream complexity cost and alias behaviour
+     * are accepted against the live AniList endpoint; this suite pins the
+     * dispatched documents and the result-map contract offline.
+     *
+     * @param array<array-key, mixed> $malIds MyAnimeList ids; every member
+     *                                        must be an int
+     *
+     * @return array<int, array<array-key, mixed>> Media entries keyed by
+     *                                             their idMal; ids absent
+     *                                             from the answer are
+     *                                             absent from the map
+     *
+     * @throws \InvalidArgumentException If any member is not an int, or the
+     *                                   distinct ids exceed one page
+     *                                   ({@see self::MAX_BATCH_IDS})
+     * @throws AniListApiException On ANY failed request — transport, auth,
+     *                             rate, or a GraphQL error envelope. Never
+     *                             caught and translated to absence here.
+     */
+    public function getMediaByMalIds(array $malIds): array
+    {
+        $ids = self::admitBatchIds($malIds);
+
+        if ($ids === []) {
+            return [];
+        }
+
+        $selection = self::MEDIA_FIELDS;
+        $query = <<<GRAPHQL
+        query GetMediaByMalIds(\$ids: [Int], \$perPage: Int) {
+            Page(perPage: \$perPage) {
+                media(idMal_in: \$ids) {
+        {$selection}
+                }
+            }
+        }
+        GRAPHQL;
+
+        $data = $this->query($query, ['ids' => $ids, 'perPage' => count($ids)]);
+
+        return self::keyPageList($data, 'media', 'idMal');
+    }
+
+    /**
+     * A page of Media entries for AniList ids in ONE request — the
+     * id_in twin of {@see self::getMediaByMalIds()}, carrying its admission,
+     * absence-is-a-key, and failed-request-throws laws unchanged.
+     *
+     * @param array<array-key, mixed> $ids AniList media ids; every member
+     *                                     must be an int
+     *
+     * @return array<int, array<array-key, mixed>> Media entries keyed by
+     *                                             their id
+     *
+     * @throws \InvalidArgumentException If any member is not an int, or the
+     *                                   distinct ids exceed one page
+     * @throws AniListApiException On ANY failed request
+     */
+    public function getMediaByIds(array $ids): array
+    {
+        $admitted = self::admitBatchIds($ids);
+
+        if ($admitted === []) {
+            return [];
+        }
+
+        $selection = self::MEDIA_FIELDS;
+        $query = <<<GRAPHQL
+        query GetMediaByIds(\$ids: [Int], \$perPage: Int) {
+            Page(perPage: \$perPage) {
+                media(id_in: \$ids) {
+        {$selection}
+                }
+            }
+        }
+        GRAPHQL;
+
+        $data = $this->query($query, ['ids' => $admitted, 'perPage' => count($admitted)]);
+
+        return self::keyPageList($data, 'media', 'id');
+    }
+
+    /**
+     * Admit a batch id list: every member must be an int, duplicates
+     * collapse (first-seen order kept), and the distinct ids must fit one
+     * page.
+     *
+     * @param array<array-key, mixed> $ids
+     *
+     * @return list<int>
+     *
+     * @throws \InvalidArgumentException
+     */
+    private static function admitBatchIds(array $ids): array
+    {
+        $seen = [];
+
+        foreach ($ids as $id) {
+            if (is_int($id) === false) {
+                throw new \InvalidArgumentException('AniList: batch media ids must all be integers');
+            }
+
+            $seen[$id] = true;
+        }
+
+        if (count($seen) > self::MAX_BATCH_IDS) {
+            throw new \InvalidArgumentException(
+                'AniList: batch media ids exceed the ' . self::MAX_BATCH_IDS . '-id page size'
+            );
+        }
+
+        return array_keys($seen);
+    }
+
+    /**
+     * Key one Page-list answer by an int field, entry by entry.
+     *
+     * An entry whose key field is missing or non-int is skipped — a junk
+     * row answers nothing about any id, the same posture
+     * {@see self::readPageList()} takes toward junk rows.
+     *
+     * @param array<string, mixed> $data      Decoded `data` envelope
+     * @param string               $listField Page field carrying the rows ('media')
+     * @param string               $keyField  Entry field to key by ('idMal', 'id')
+     *
+     * @return array<int, array<array-key, mixed>>
+     */
+    private static function keyPageList(array $data, string $listField, string $keyField): array
+    {
+        $keyed = [];
+
+        foreach (self::readPageList($data, $listField) as $entry) {
+            $key = $entry[$keyField] ?? null;
+
+            if (is_int($key) === false) {
+                continue;
+            }
+
+            $keyed[$key] = $entry;
+        }
+
+        return $keyed;
     }
 
     /**

@@ -209,7 +209,7 @@ final class AniListPluginHookDegradeTest extends TestCase
         $this->setProp($plugin, 'api', null);
         $this->setProp($plugin, 'logger', $logger);
 
-        $this->assertNull($this->invoke($plugin, 'resolveMediaItemIdByMalId', 1));
+        $this->assertNull($this->invoke($plugin, 'resolveMediaItemRowByMalId', 1));
 
         foreach ($logger->records as $record) {
             $this->assertStringNotContainsString('predates the metadata lookup hook', $record['message']);

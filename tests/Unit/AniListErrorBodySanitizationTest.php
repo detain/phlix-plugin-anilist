@@ -410,9 +410,10 @@ final class AniListErrorBodySanitizationTest extends TestCase
         );
 
         $this->assertSame(
-            ['m1' => true, 'm2' => true],
+            ['m1' => true],
             $p->getValue($plugin),
-            'the poison head survives its first failure (requeue-before-pop)'
+            'the poison head survives its first failure (requeue-before-pop); the batch page '
+            . 'also visited m2, whose absent row drains that item as completed'
         );
 
         $attempts = new \ReflectionProperty(AniListPlugin::class, 'enrichAttempts');

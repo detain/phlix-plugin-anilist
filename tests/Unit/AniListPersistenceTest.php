@@ -50,6 +50,15 @@ final class AniListPersistenceTest extends TestCase
 
             public function post(string $url, array $data, array $headers = []): array
             {
+                // The batched drain (phlix-anilist-017) dials the id page;
+                // single lookups keep answering through the Media shape.
+                if (
+                    is_string($data['query'] ?? null) === true
+                    && str_contains($data['query'], 'idMal_in') === true
+                ) {
+                    return ['data' => ['Page' => ['media' => $this->entry === null ? [] : [$this->entry]]]];
+                }
+
                 return ['data' => ['Media' => $this->entry]];
             }
 

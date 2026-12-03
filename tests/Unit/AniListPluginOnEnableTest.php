@@ -237,7 +237,7 @@ final class AniListPluginOnEnableTest extends TestCase
         $this->assertNull($this->getProp($plugin, 'itemRepository'));
     }
 
-    public function testResolveMediaItemIdByMalIdFindsRowThroughHostHook(): void
+    public function testResolveMediaItemRowByMalIdFindsRowThroughHostHook(): void
     {
         $repo = new ItemRepository();
         $repo->rows['m1'] = [
@@ -251,13 +251,15 @@ final class AniListPluginOnEnableTest extends TestCase
         $plugin = $this->makePlugin();
         $this->setProp($plugin, 'itemRepository', $repo);
 
-        $result = $this->invoke($plugin, 'resolveMediaItemIdByMalId', 12345);
+        $row = $this->invoke($plugin, 'resolveMediaItemRowByMalId', 12345);
 
-        $this->assertSame('m1', $result, 'a resolvable mal_id must return the local row id');
+        $this->assertIsArray($row, 'a resolvable mal_id must return the hydrated row, not just its id (phlix-anilist-018)');
+        $this->assertSame('m1', $row['id']);
+        $this->assertSame(['mal_id' => 12345], $row['metadata'], 'the carried row is the write path input (phlix-anilist-018)');
         $this->assertSame([['field' => 'mal_id', 'value' => 12345]], $repo->byMetadataCalls);
     }
 
-    public function testResolveMediaItemIdByMalIdReturnsNullForUnknownMalId(): void
+    public function testResolveMediaItemRowByMalIdReturnsNullForUnknownMalId(): void
     {
         $repo = new ItemRepository();
         $repo->rows['m1'] = [
@@ -271,14 +273,14 @@ final class AniListPluginOnEnableTest extends TestCase
         $plugin = $this->makePlugin();
         $this->setProp($plugin, 'itemRepository', $repo);
 
-        $this->assertNull($this->invoke($plugin, 'resolveMediaItemIdByMalId', 12345));
+        $this->assertNull($this->invoke($plugin, 'resolveMediaItemRowByMalId', 12345));
     }
 
-    public function testResolveMediaItemIdByMalIdNullWithoutRepository(): void
+    public function testResolveMediaItemRowByMalIdNullWithoutRepository(): void
     {
         $plugin = $this->makePlugin();
 
-        $this->assertNull($this->invoke($plugin, 'resolveMediaItemIdByMalId', 12345));
+        $this->assertNull($this->invoke($plugin, 'resolveMediaItemRowByMalId', 12345));
     }
 
     public function testResolveProbesTheHostHookBeforeCallingIt(): void

@@ -532,6 +532,15 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
 
             public function post(string $url, array $data, array $headers = []): array
             {
+                // The batched drain (phlix-anilist-017) dials the id page;
+                // single lookups keep answering through the Media shape.
+                if (
+                    is_string($data['query'] ?? null) === true
+                    && str_contains($data['query'], 'idMal_in') === true
+                ) {
+                    return ['data' => ['Page' => ['media' => $this->entry === null ? [] : [$this->entry]]]];
+                }
+
                 return ['data' => ['Media' => $this->entry]];
             }
 
@@ -549,7 +558,9 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
         $this->invoke($plugin, 'onDrainTick');
 
         $queue = $this->getProp($plugin, 'enrichQueue');
-        $this->assertSame(['m2' => true], $queue);
+        // The batch page carries m1 and visits m2 in the same tick
+        // (phlix-anilist-017); m2 has no row, so it drains as completed.
+        $this->assertSame([], $queue);
         $this->assertCount(1, $repo->updateCalls);
     }
 

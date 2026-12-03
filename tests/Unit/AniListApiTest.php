@@ -141,6 +141,134 @@ final class AniListApiTest extends TestCase
         $this->assertSame(1, $result['idMal']);
     }
 
+    public function testGetMediaByMalIdsDispatchesOnePageQueryForTheWholeIdSet(): void
+    {
+        $http = new MockHttpClient([[
+            'data' => ['Page' => ['media' => [
+                ['id' => 100, 'idMal' => 1, 'title' => ['romaji' => 'A']],
+                ['id' => 200, 'idMal' => 2, 'title' => ['romaji' => 'B']],
+            ]]],
+        ]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $entries = $api->getMediaByMalIds([1, 2]);
+
+        $query = $this->queryOf($http);
+        $this->assertSame(1, $http->postCount, 'a page of ids is ONE round trip (phlix-anilist-017)');
+        $this->assertStringContainsString('query GetMediaByMalIds($ids: [Int], $perPage: Int) {', $query);
+        $this->assertStringContainsString('Page(perPage: $perPage) {', $query);
+        $this->assertStringContainsString('media(idMal_in: $ids) {', $query);
+        // A page answer IS a media projection: the shared selection rides verbatim.
+        $this->assertStringContainsString('averageScore', $query);
+        $this->assertStringContainsString('coverImage', $query);
+        $this->assertStringContainsString('nextAiringEpisode', $query);
+        $this->assertSame(['ids' => [1, 2], 'perPage' => 2], $this->variablesOf($http));
+        $this->assertSame([1, 2], array_keys($entries), 'the answer is keyed by idMal, not by list order');
+        $this->assertSame(100, $entries[1]['id']);
+        $this->assertSame(200, $entries[2]['id']);
+    }
+
+    public function testGetMediaByMalIdsKeysByAnswerIdMalAndSkipsJunkRows(): void
+    {
+        $http = new MockHttpClient([[
+            'data' => ['Page' => ['media' => [
+                ['id' => 100, 'idMal' => 1],
+                ['id' => 200, 'idMal' => 'two'],
+                'not-an-array',
+            ]]],
+        ]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $entries = $api->getMediaByMalIds([1, 2, 3]);
+
+        $this->assertSame([1], array_keys($entries), 'a row without an int idMal cannot poison the map');
+        $this->assertArrayNotHasKey(3, $entries, 'an id absent from the page is absence, not a fault');
+    }
+
+    public function testBatchLookupsWithAnEmptyListNeverDial(): void
+    {
+        $http = new MockHttpClient([]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $this->assertSame([], $api->getMediaByMalIds([]));
+        $this->assertSame([], $api->getMediaByIds([]));
+        $this->assertSame(0, $http->postCount, 'an empty page must never reach the transport');
+    }
+
+    public function testGetMediaByMalIdsCollapsesDuplicatesIntoOneVariableEntry(): void
+    {
+        $http = new MockHttpClient([[
+            'data' => ['Page' => ['media' => [['id' => 7, 'idMal' => 7]]]],
+        ]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $entries = $api->getMediaByMalIds([7, 7, 7]);
+
+        $this->assertSame(['ids' => [7], 'perPage' => 1], $this->variablesOf($http));
+        $this->assertSame([7], array_keys($entries));
+    }
+
+    public function testGetMediaByMalIdsRejectsAListBeyondThePageCeiling(): void
+    {
+        $api = new AniListApi(new MockHttpClient([]), self::ACCESS_TOKEN, new NullLogger());
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('exceed');
+
+        $api->getMediaByMalIds(range(1, AniListApi::MAX_BATCH_IDS + 1));
+    }
+
+    public function testGetMediaByMalIdsRejectsNonIntegerMembers(): void
+    {
+        $api = new AniListApi(new MockHttpClient([]), self::ACCESS_TOKEN, new NullLogger());
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('must all be integers');
+
+        $api->getMediaByMalIds([1, 'two', 3]);
+    }
+
+    public function testGetMediaByIdsIsTheIdKeyedTwinPage(): void
+    {
+        $http = new MockHttpClient([[
+            'data' => ['Page' => ['media' => [
+                ['id' => 5, 'idMal' => 55],
+                ['id' => 6],
+            ]]],
+        ]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $entries = $api->getMediaByIds([5, 6]);
+
+        $query = $this->queryOf($http);
+        $this->assertStringContainsString('query GetMediaByIds($ids: [Int], $perPage: Int) {', $query);
+        $this->assertStringContainsString('media(id_in: $ids) {', $query);
+        $this->assertSame(['ids' => [5, 6], 'perPage' => 2], $this->variablesOf($http));
+        $this->assertSame([5, 6], array_keys($entries), 'the id twin keys by id');
+        $this->assertSame(55, $entries[5]['idMal']);
+    }
+
+    public function testBatchLookupsPropagateAFailedPageVerbatim(): void
+    {
+        // ANL-009: a thrown page proves nothing about the individual ids —
+        // unlike the single lookups' documented null-not-found, a batch fault
+        // must never launder itself into a per-id miss.
+        $http = new MockHttpClient([['errors' => [['message' => 'Internal server error']]]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $this->expectException(AniListApiException::class);
+        $api->getMediaByMalIds([1, 2]);
+    }
+
+    public function testGetMediaByIdsPropagatesAFailedPageToo(): void
+    {
+        $http = new MockHttpClient([['errors' => [['message' => 'Internal server error']]]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        $this->expectException(AniListApiException::class);
+        $api->getMediaByIds([1]);
+    }
+
     public function testGetUserAnimeListReturnsEntries(): void
     {
         $expectedList = [
@@ -1225,6 +1353,8 @@ final class MockHttpClient implements HttpClientInterface
     /** @var array<string, string> */
     public array $lastHeaders = [];
 
+    public int $postCount = 0;
+
     /** @var list<array<string, mixed>> */
     private array $responses;
 
@@ -1257,6 +1387,7 @@ final class MockHttpClient implements HttpClientInterface
         $this->lastUrl = $url;
         $this->lastData = $data;
         $this->lastHeaders = $headers;
+        $this->postCount++;
 
         return $this->getNextResponse();
     }

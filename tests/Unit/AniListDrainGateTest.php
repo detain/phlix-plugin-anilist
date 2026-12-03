@@ -156,6 +156,8 @@ final class AniListDrainGateTest extends TestCase
         $plugin = $this->makeDrainSpyPlugin();
         $api = $this->countingApi();
         $this->setProp($plugin, 'api', $api);
+        $repo = $this->repo();
+        $this->setProp($plugin, 'itemRepository', $repo);
 
         $this->enqueue($plugin, 'm1');
         $this->enqueue($plugin, 'm2');
@@ -163,9 +165,11 @@ final class AniListDrainGateTest extends TestCase
 
         $this->fire($plugin->drainArms[0]);
 
-        $this->assertSame(1, $api->lookups, 'the live tick must enrich one item');
-        $this->assertSame(['m2' => true], $this->getProp($plugin, 'enrichQueue'));
-        $this->assertCount(2, $plugin->drainArms, 'backlog remains, so the tick re-arms');
+        $this->assertSame(1, $api->lookups, 'a live tick spends ONE batched dial on the whole page (phlix-anilist-017)');
+        $this->assertSame([[1, 2]], $api->batchCalls, 'the page carries both queued ids in one request');
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'the page pops together');
+        $this->assertSame(['m1', 'm2'], array_column($repo->updateCalls, 'id'), 'both items persist their enrichment');
+        $this->assertCount(1, $plugin->drainArms, 'an emptied backlog must not re-arm');
     }
 
     public function test_on_disable_ends_the_drain_chain_explicitly(): void
@@ -466,14 +470,15 @@ final class AniListDrainGateTest extends TestCase
             'the deferred claim still reserves its slot — one spacing wasted at most per contention'
         );
 
-        // Once the account budget comes back, the same head drains normally.
+        // Once the account budget comes back, the same heads drain together
+        // on one batched page.
         $plugin->fakeNow = 1006.0;
         $this->fire($plugin->drainArms[1]);
 
-        $this->assertSame(1, $api->lookups, 'the restored dial goes to the same head');
-        $this->assertSame(['m2' => true], $this->getProp($plugin, 'enrichQueue'));
+        $this->assertSame(1, $api->lookups, 'the restored tick dials once for the whole deferred page');
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'the page pops together');
         $this->assertSame([], $this->getProp($plugin, 'enrichAttempts'));
-        $this->assertCount(3, $plugin->drainArms, 'the backlog re-arms at the floor interval');
+        $this->assertCount(2, $plugin->drainArms, 'the emptied backlog ends the chain — no re-arm follows');
 
         @unlink($slot);
         @rmdir($dir);
@@ -495,7 +500,10 @@ final class AniListDrainGateTest extends TestCase
         $this->enqueue($plugin, 'm2');
 
         // Three ticks bill three dialed attempts on the throwing head; the
-        // first two keep it queued (the old law dropped it on the first).
+        // first two keep it queued (the old law dropped it on the first). The
+        // survivor rides the FIRST page's single batched dial, so the bound
+        // exhausts on the third tick and the chain then ends honestly
+        // (phlix-anilist-017).
         $this->fire($plugin->drainArms[0]);
         $plugin->fakeNow = 1001.0;
         $this->fire($plugin->drainArms[1]);
@@ -503,21 +511,15 @@ final class AniListDrainGateTest extends TestCase
         $this->fire($plugin->drainArms[2]);
 
         $this->assertSame(
-            ['m2' => true],
+            [],
             $this->getProp($plugin, 'enrichQueue'),
             'the third failure exhausts the bound and the head drops'
         );
-
-        // The survivor drains on the next tick; the chain then ends honestly.
-        $plugin->fakeNow = 1003.0;
-        $this->fire($plugin->drainArms[3]);
-
-        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
         $this->assertSame([], $this->getProp($plugin, 'enrichAttempts'), 'attempt maps are cleaned per item');
-        $this->assertSame(1, $api->lookups, 'the throwing head never reached the API; the survivor did');
+        $this->assertSame(1, $api->lookups, 'the throwing head never reached the API; the page carrying the survivor did');
         $this->assertCount(1, $repo->updateCalls, 'exactly one persistence write, for the surviving item');
         $this->assertSame('m2', $repo->updateCalls[0]['id']);
-        $this->assertCount(4, $plugin->drainArms, 'no arm follows the tick that emptied the backlog');
+        $this->assertCount(3, $plugin->drainArms, 'no arm follows the tick that emptied the backlog');
 
         $retryWaits = array_values(array_filter(
             $logger->records,
@@ -684,6 +686,9 @@ final class DrainGateCountingApi extends AniListApi
 {
     public int $lookups = 0;
 
+    /** @var list<list<int>> every batched page's id list, in dial order */
+    public array $batchCalls = [];
+
     public function __construct()
     {
         parent::__construct(new DrainGateUnusedHttp(), 'test-token', new NullLogger());
@@ -697,6 +702,34 @@ final class DrainGateCountingApi extends AniListApi
         $this->lookups++;
 
         return ['id' => 100 + $malId, 'idMal' => $malId, 'title' => ['romaji' => 'T' . $malId]];
+    }
+
+    /**
+     * The batched page IS the dial under phlix-anilist-017; it counts once and
+     * answers every requested id, so a drain page costs exactly one lookup.
+     *
+     * @param array<array-key, mixed> $malIds
+     * @return array<int, array<array-key, mixed>>
+     */
+    public function getMediaByMalIds(array $malIds): array
+    {
+        $this->lookups++;
+
+        $ids = [];
+        foreach ($malIds as $malId) {
+            if (is_int($malId)) {
+                $ids[] = $malId;
+            }
+        }
+
+        $this->batchCalls[] = $ids;
+
+        $entries = [];
+        foreach ($ids as $malId) {
+            $entries[$malId] = ['id' => 100 + $malId, 'idMal' => $malId, 'title' => ['romaji' => 'T' . $malId]];
+        }
+
+        return $entries;
     }
 }
 

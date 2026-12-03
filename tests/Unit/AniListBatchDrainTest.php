@@ -1,0 +1,424 @@
+<?php
+
+/**
+ * Consequence tests for S-anilist-15 (phlix-anilist-017/-018).
+ *
+ * Laws pinned here:
+ * 1. a page of queued ids costs exactly ONE batched dial (getMediaByMalIds),
+ *    never a per-id lookup chain;
+ * 2. a lookup memo hit answers without any dial at all;
+ * 3. an id ABSENT from the answered page is a definitive miss: the item pops
+ *    with the same debug law the single path always logged;
+ * 4. a FAILED batch page answers nothing — no item pops, no memo is poisoned,
+ *    attempts are billed, and the bounded-retry/loud-drop laws run per item
+ *    (ANL-009: a transport fault is never laundered into a per-item miss);
+ * 5. carry-through (phlix-anilist-018): the enrichment chain reads each row
+ *    exactly once, and a watchlist write reuses the row resolve already
+ *    performed instead of re-fetching by id.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
+
+declare(strict_types=1);
+
+namespace Phlix\Tests\Unit\Plugins\Metadata\AniList;
+
+use Phlix\Media\Library\ItemRepository;
+use Phlix\Plugins\Metadata\AniList\AniListApi;
+use Phlix\Plugins\Metadata\AniList\AniListApiException;
+use Phlix\Plugins\Metadata\AniList\AniListPlugin;
+use Phlix\Plugins\Metadata\AniList\AniListSettings;
+use Phlix\Plugins\Metadata\AniList\HttpClientInterface;
+use PHPUnit\Framework\TestCase;
+use Psr\Log\NullLogger;
+
+final class AniListBatchDrainTest extends TestCase
+{
+    private function prop(object $obj, string $name): \ReflectionProperty
+    {
+        for ($class = new \ReflectionClass($obj); $class !== false; $class = $class->getParentClass()) {
+            if ($class->hasProperty($name)) {
+                return $class->getProperty($name);
+            }
+        }
+
+        throw new \RuntimeException("Property {$name} not found on " . $obj::class);
+    }
+
+    private function setProp(object $obj, string $name, mixed $value): void
+    {
+        $this->prop($obj, $name)->setValue($obj, $value);
+    }
+
+    private function getProp(object $obj, string $name): mixed
+    {
+        return $this->prop($obj, $name)->getValue($obj);
+    }
+
+    /**
+     * @param list<mixed> $args
+     */
+    private function invokePrivate(object $obj, string $method, array $args = []): mixed
+    {
+        return (new \ReflectionMethod($obj, $method))->invoke($obj, ...$args);
+    }
+
+    /**
+     * @param array<string, int> $idToMal
+     */
+    private function countingRepo(array $idToMal): BatchDrainCountingRepo
+    {
+        $repo = new BatchDrainCountingRepo();
+        foreach ($idToMal as $id => $malId) {
+            $repo->rows[$id] = [
+                'id' => $id,
+                'name' => 'Item ' . $id,
+                'type' => 'episode',
+                'path' => '/' . $id . '.mkv',
+                'metadata' => ['mal_id' => $malId],
+            ];
+        }
+
+        return $repo;
+    }
+
+    private function makePlugin(
+        ItemRepository $repo,
+        ?AniListApi $api,
+        RecordingAniListLogger $logger
+    ): BatchDrainSpyPlugin {
+        $plugin = new BatchDrainSpyPlugin();
+        $this->setProp($plugin, 'settings', new AniListSettings(
+            accessToken: 'test-token',
+            username: 'testuser',
+            syncEnabled: true,
+        ));
+        $this->setProp($plugin, 'enabled', true);
+        $this->setProp($plugin, 'logger', $logger);
+        $this->setProp($plugin, 'itemRepository', $repo);
+        if ($api !== null) {
+            $this->setProp($plugin, 'api', $api);
+        }
+
+        return $plugin;
+    }
+
+    /**
+     * @param list<string> $ids
+     */
+    private function queue(BatchDrainSpyPlugin $plugin, array $ids): void
+    {
+        $dict = [];
+        foreach ($ids as $id) {
+            $dict[$id] = true;
+        }
+        $this->setProp($plugin, 'enrichQueue', $dict);
+    }
+
+    public function test_a_page_of_queued_items_costs_exactly_one_batched_dial(): void
+    {
+        $repo = $this->countingRepo(['m1' => 1, 'm2' => 2, 'm3' => 3]);
+        $api = new BatchDrainAnsweringApi();
+        $plugin = $this->makePlugin($repo, $api, new RecordingAniListLogger());
+        $this->queue($plugin, ['m1', 'm2', 'm3']);
+
+        $this->invokePrivate($plugin, 'onDrainTick');
+
+        $this->assertSame(
+            [[1, 2, 3]],
+            $api->batchCalls,
+            'the whole queue page rides ONE id_list request (phlix-anilist-017)'
+        );
+        $this->assertSame(
+            0,
+            $api->singleLookups,
+            'a batched page must never fall back to per-id dials'
+        );
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
+        $this->assertSame(
+            ['m1', 'm2', 'm3'],
+            array_column($repo->updateCalls, 'id'),
+            'every page item applied its answered entry'
+        );
+        $this->assertSame(
+            3,
+            $repo->findByIdCalls,
+            'carry-through: exactly ONE row read per item, the write never re-fetches '
+            . '(phlix-anilist-018 — the old chain cost two reads each)'
+        );
+        $first = $repo->updateCalls[0]['data']['metadata_json'] ?? null;
+        $this->assertTrue(is_array($first), 'the persisted column must be a metadata array');
+        $this->assertSame(101, $first['anilist_id'] ?? null);
+    }
+
+    public function test_a_memo_hit_answers_the_queue_without_any_dial(): void
+    {
+        $repo = $this->countingRepo(['m1' => 1]);
+        $api = new BatchDrainAnsweringApi();
+        $plugin = $this->makePlugin($repo, $api, new RecordingAniListLogger());
+        $this->setProp($plugin, 'lookupMemo', [
+            1 => ['id' => 101, 'idMal' => 1, 'title' => ['romaji' => 'Memo']],
+        ]);
+        $this->queue($plugin, ['m1']);
+
+        $this->invokePrivate($plugin, 'onDrainTick');
+
+        $this->assertSame(0, $api->lookups, 'a memo answer must never re-dial AniList');
+        $this->assertSame([], $api->batchCalls);
+        $this->assertSame(0, $api->singleLookups);
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
+        $this->assertSame(['m1'], array_column($repo->updateCalls, 'id'));
+    }
+
+    public function test_an_absent_id_on_the_page_is_a_definitive_miss_and_pops(): void
+    {
+        $repo = $this->countingRepo(['m1' => 1, 'm2' => 2]);
+        $api = new BatchDrainAnsweringApi();
+        $api->answers = [
+            1 => ['id' => 101, 'idMal' => 1, 'title' => ['romaji' => 'T1']],
+        ];
+        $logger = new RecordingAniListLogger();
+        $plugin = $this->makePlugin($repo, $api, $logger);
+        $this->queue($plugin, ['m1', 'm2']);
+
+        $this->invokePrivate($plugin, 'onDrainTick');
+
+        $this->assertSame([[1, 2]], $api->batchCalls, 'the page asked once for both ids');
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'absence pops both items');
+        $this->assertSame(['m1'], array_column($repo->updateCalls, 'id'));
+        $misses = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r['level'] === 'debug'
+                && str_contains($r['message'], 'no entry found for external ID')
+        ));
+        $this->assertCount(1, $misses);
+        $this->assertSame('m2', $misses[0]['context']['media_item_id'] ?? null);
+        $this->assertSame(2, $misses[0]['context']['external_id'] ?? null);
+    }
+
+    public function test_a_failed_batch_page_keeps_every_item_queued_and_poisons_nothing(): void
+    {
+        $repo = $this->countingRepo(['m1' => 1, 'm2' => 2]);
+        $api = new BatchDrainThrowingApi();
+        $logger = new RecordingAniListLogger();
+        $plugin = $this->makePlugin($repo, $api, $logger);
+        $this->queue($plugin, ['m1', 'm2']);
+
+        $this->invokePrivate($plugin, 'onDrainTick');
+
+        $this->assertSame(
+            ['m1' => true, 'm2' => true],
+            $this->getProp($plugin, 'enrichQueue'),
+            'a thrown page proved nothing per-id: no item may be popped (ANL-009)'
+        );
+        $this->assertSame(
+            ['m1' => 1, 'm2' => 1],
+            $this->getProp($plugin, 'enrichAttempts'),
+            "the billed attempt is kept for each item on the page"
+        );
+        $this->assertSame([], $this->getProp($plugin, 'lookupMemo'), 'a fault is never memoized');
+
+        $pageFaults = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r['level'] === 'warning'
+                && str_contains($r['message'], 'batched lookup failed')
+        ));
+        $this->assertCount(1, $pageFaults, 'the page announces its own failure once');
+        $this->assertSame([1, 2], $pageFaults[0]['context']['mal_ids'] ?? null);
+        $stays = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => str_contains($r['message'], 'stays queued for bounded retry')
+        ));
+        $this->assertCount(2, $stays, 'each carried item keeps its own bounded-retry log');
+
+        // The per-item bound still ends LOUDLY (M-ANILIST-15 preserves the law).
+        $this->invokePrivate($plugin, 'onDrainTick');
+        $this->invokePrivate($plugin, 'onDrainTick');
+        $drops = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => str_contains($r['message'], 'dropped after exhausted retries')
+        ));
+        $this->assertCount(2, $drops, 'both items exhaust at the same bound the single chain used');
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'loud drops empty the queue');
+    }
+
+    public function test_watchlist_write_carries_the_resolved_row_with_zero_refetches(): void
+    {
+        $repo = new BatchDrainCountingRepo();
+        $repo->rows['m1'] = [
+            'id' => 'm1',
+            'name' => 'Item m1',
+            'type' => 'episode',
+            'path' => '/m1.mkv',
+            'metadata' => ['mal_id' => 12345, 'anilist_status' => 'PAUSED', 'tmdb_id' => 555],
+        ];
+        $logger = new RecordingAniListLogger();
+        $plugin = $this->makePlugin($repo, null, $logger);
+
+        $this->invokePrivate(
+            $plugin,
+            'updateWatchlistStatus',
+            [12345, 99, 'COMPLETED', ['score' => 9, 'progress' => 24]]
+        );
+
+        $this->assertSame(
+            0,
+            $repo->findByIdCalls,
+            'the row the resolve already fetched IS the write input (phlix-anilist-018)'
+        );
+        $this->assertCount(1, $repo->byMetadataCalls);
+        $this->assertCount(1, $repo->updateCalls);
+        $written = $repo->updateCalls[0]['data']['metadata_json'] ?? null;
+        $this->assertTrue(is_array($written), 'the write must land a metadata array');
+        $this->assertSame('COMPLETED', $written['anilist_status'] ?? null);
+        $this->assertSame(12345, $written['mal_id'] ?? null, 'foreign and identity keys survive');
+        $this->assertSame(555, $written['tmdb_id'] ?? null);
+    }
+}
+
+/**
+ * Drain timer sealed to a recorder; the budget ledger is pinned off so the
+ * dial path stays deterministic (same posture as AniListDrainGateTest).
+ */
+final class BatchDrainSpyPlugin extends AniListPlugin
+{
+    /** @var list<callable> */
+    public array $drainArms = [];
+
+    protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
+    {
+        $this->drainArms[] = $callback;
+
+        return true;
+    }
+
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+    {
+        return null;
+    }
+
+    protected function budgetSlotPath(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * Transport double: any real POST means the tested code escaped the double.
+ */
+final class BatchDrainUnusedHttp implements HttpClientInterface
+{
+    public function post(string $url, array $data, array $headers = []): array
+    {
+        throw new \LogicException('unused double');
+    }
+
+    public function get(string $url, array $params = [], array $headers = []): array
+    {
+        throw new \LogicException('unused double');
+    }
+}
+
+/**
+ * Batch-capable AniList double. The batch method is the ONLY dial the drain
+ * may use now; single lookups are counted separately so a fall-back to the
+ * per-id chain is visible as a law break.
+ */
+class BatchDrainAnsweringApi extends AniListApi
+{
+    public int $lookups = 0;
+    public int $singleLookups = 0;
+
+    /** @var list<list<int>> */
+    public array $batchCalls = [];
+
+    /** @var array<int, array<string, mixed>> when non-empty, ONLY these ids are answered */
+    public array $answers = [];
+
+    public function __construct()
+    {
+        parent::__construct(new BatchDrainUnusedHttp(), 'test-token', new NullLogger());
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getMediaByMalId(int $malId): array
+    {
+        $this->singleLookups++;
+
+        return self::fakeEntry($malId);
+    }
+
+    /**
+     * @param array<array-key, mixed> $malIds
+     *
+     * @return array<int, array<array-key, mixed>>
+     */
+    public function getMediaByMalIds(array $malIds): array
+    {
+        $this->lookups++;
+        $ids = [];
+        foreach ($malIds as $malId) {
+            if (is_int($malId) === true) {
+                $ids[] = $malId;
+            }
+        }
+        $this->batchCalls[] = $ids;
+
+        $entries = [];
+        foreach ($ids as $malId) {
+            if ($this->answers !== [] && array_key_exists($malId, $this->answers) === false) {
+                continue;
+            }
+            $entries[$malId] = $this->answers[$malId] ?? self::fakeEntry($malId);
+        }
+
+        return $entries;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public static function fakeEntry(int $malId): array
+    {
+        return [
+            'id' => 100 + $malId,
+            'idMal' => $malId,
+            'title' => ['romaji' => 'T' . $malId],
+        ];
+    }
+}
+
+final class BatchDrainThrowingApi extends BatchDrainAnsweringApi
+{
+    /**
+     * @param array<array-key, mixed> $malIds
+     *
+     * @return array<int, array<array-key, mixed>>
+     */
+    public function getMediaByMalIds(array $malIds): array
+    {
+        throw new AniListApiException('boom');
+    }
+}
+
+/**
+ * Row-read counter: findById is the only way the enrichment chain can look at
+ * a row, so its count pins the carry-through law directly.
+ */
+final class BatchDrainCountingRepo extends ItemRepository
+{
+    public int $findByIdCalls = 0;
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function findById(string $id): ?array
+    {
+        $this->findByIdCalls++;
+
+        return parent::findById($id);
+    }
+}
