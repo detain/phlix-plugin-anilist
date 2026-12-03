@@ -593,6 +593,18 @@ final class AniListUsernameGuardTest extends TestCase
             {
                 return null; // ledger-off venue: pacing is pinned by the fake-clock
             }
+
+            /**
+             * phlix-anilist-043: fake-clock venue. This file pins what the
+             * walk LOGS (scrub/cap of the username), not its pacing — so the
+             * per-page degraded usleep (0.05s x 99 boundaries on a cap-length
+             * walk) is pure incidental wall time here. microSleep() is the
+             * plugin's designated seam (phlix-anilist-040).
+             */
+            protected function microSleep(float $seconds): void
+            {
+                // recorded nowhere; pacing is pinned by AniListProgressPacingTest
+            }
         });
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();

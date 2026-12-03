@@ -42,58 +42,64 @@ final class HttpClientSeamTest extends TestCase
 
     public function testBackoffSleepNegativeSecondsReturnsEarly(): void
     {
+        // phlix-anilist-043: these seam tests used to override backoffSleep()
+        // themselves and then call parent::backoffSleep() for real — pinning a
+        // copy of the guard while burning genuine wall time in the usleep
+        // fallback. The real routing now runs end to end through the fakeable
+        // blockingSleep() primitive, so the actual guard has teeth and the
+        // suite never waits (workerman is suggested-only: the fallback branch
+        // is the only one a test host ever reaches).
         $client = new class (new NullLogger()) extends HttpClient {
-            public bool $parentCalled = false;
+            /** @var list<float> */
+            public array $blockedWith = [];
 
             public function publicBackoffSleep(float $seconds): void
             {
                 $this->backoffSleep($seconds);
             }
 
-            protected function backoffSleep(float $seconds): void
+            protected function blockingSleep(float $seconds): void
             {
-                if ($seconds <= 0.0) {
-                    return; // Early return - parent should NOT be called
-                }
-                $this->parentCalled = true;
-                parent::backoffSleep($seconds);
+                $this->blockedWith[] = $seconds;
             }
         };
 
         // Test negative
         $client->publicBackoffSleep(-1.0);
-        $this->assertFalse($client->parentCalled, 'parent backoffSleep should not be called for negative seconds');
-
         // Test zero
         $client->publicBackoffSleep(0.0);
-        $this->assertFalse($client->parentCalled, 'parent backoffSleep should not be called for zero seconds');
+
+        $this->assertSame(
+            [],
+            $client->blockedWith,
+            'the real guard must swallow non-positive intervals before any sleep primitive runs'
+        );
     }
 
     public function testBackoffSleepPositiveSecondsCallsParent(): void
     {
         $client = new class (new NullLogger()) extends HttpClient {
-            public bool $parentCalled = false;
-            public float $receivedSeconds = 0.0;
+            /** @var list<float> */
+            public array $blockedWith = [];
 
             public function publicBackoffSleep(float $seconds): void
             {
                 $this->backoffSleep($seconds);
             }
 
-            protected function backoffSleep(float $seconds): void
+            protected function blockingSleep(float $seconds): void
             {
-                if ($seconds <= 0.0) {
-                    return;
-                }
-                $this->parentCalled = true;
-                $this->receivedSeconds = $seconds;
-                parent::backoffSleep($seconds);
+                $this->blockedWith[] = $seconds;
             }
         };
 
         $client->publicBackoffSleep(1.5);
-        $this->assertTrue($client->parentCalled, 'parent backoffSleep should be called for positive seconds');
-        $this->assertSame(1.5, $client->receivedSeconds);
+
+        $this->assertSame(
+            [1.5],
+            $client->blockedWith,
+            'a positive interval must reach the sleep primitive with its value intact'
+        );
     }
 
     /**
@@ -140,28 +146,21 @@ final class HttpClientSeamTest extends TestCase
 
     public function testBackoffSleepProcessesPositiveSeconds(): void
     {
-        // This test checks that backoffSleep correctly processes positive seconds
-        // and attempts to call either Workerman Timer::sleep or usleep
+        // phlix-anilist-043: real routing through the fakeable primitive — on
+        // a workerman-less host the fallback branch is the only one a test can
+        // reach, and that fallback's wait now lands on the blockingSleep() seam.
         $client = new class (new NullLogger()) extends HttpClient {
-            public bool $pathExecuted = false;
-            public float $receivedSeconds = 0.0;
+            /** @var list<float> */
+            public array $blockedWith = [];
 
             public function publicBackoffSleep(float $seconds): void
             {
                 $this->backoffSleep($seconds);
             }
 
-            protected function backoffSleep(float $seconds): void
+            protected function blockingSleep(float $seconds): void
             {
-                if ($seconds <= 0.0) {
-                    return;
-                }
-
-                $this->pathExecuted = true;
-                $this->receivedSeconds = $seconds;
-
-                // Call parent's actual implementation
-                parent::backoffSleep($seconds);
+                $this->blockedWith[] = $seconds;
             }
         };
 
@@ -169,8 +168,7 @@ final class HttpClientSeamTest extends TestCase
         $client->publicBackoffSleep(0.001);
 
         // The key thing is the code path is exercised
-        $this->assertTrue($client->pathExecuted, 'backoffSleep should execute the positive seconds path');
-        $this->assertSame(0.001, $client->receivedSeconds);
+        $this->assertSame([0.001], $client->blockedWith, 'backoffSleep should execute the positive seconds path');
     }
 
     public function testTickIsProtectedAndCanBeOverridden(): void
@@ -250,26 +248,23 @@ final class HttpClientSeamTest extends TestCase
     public function testBackoffSleepHandlesZeroGracefully(): void
     {
         $client = new class (new NullLogger()) extends HttpClient {
-            public bool $parentCalled = false;
+            /** @var list<float> */
+            public array $blockedWith = [];
 
             public function publicBackoffSleep(float $seconds): void
             {
                 $this->backoffSleep($seconds);
             }
 
-            protected function backoffSleep(float $seconds): void
+            protected function blockingSleep(float $seconds): void
             {
-                if ($seconds <= 0.0) {
-                    return;
-                }
-                $this->parentCalled = true;
-                parent::backoffSleep($seconds);
+                $this->blockedWith[] = $seconds;
             }
         };
 
         // Should not throw and should return early
         $client->publicBackoffSleep(0.0);
-        $this->assertFalse($client->parentCalled);
+        $this->assertSame([], $client->blockedWith);
     }
 
     public function testTickRecordsCooperativeWaitBehavior(): void
@@ -332,20 +327,16 @@ final class HttpClientSeamTest extends TestCase
     {
         $client = new class (new NullLogger()) extends HttpClient {
             /** @var list<float> */
-            public array $calledWith = [];
+            public array $blockedWith = [];
 
             public function publicBackoffSleep(float $seconds): void
             {
                 $this->backoffSleep($seconds);
             }
 
-            protected function backoffSleep(float $seconds): void
+            protected function blockingSleep(float $seconds): void
             {
-                if ($seconds <= 0.0) {
-                    return;
-                }
-                $this->calledWith[] = $seconds;
-                parent::backoffSleep($seconds);
+                $this->blockedWith[] = $seconds;
             }
         };
 
@@ -353,6 +344,6 @@ final class HttpClientSeamTest extends TestCase
         $client->publicBackoffSleep(1.0);
         $client->publicBackoffSleep(2.5);
 
-        $this->assertSame([0.5, 1.0, 2.5], $client->calledWith);
+        $this->assertSame([0.5, 1.0, 2.5], $client->blockedWith);
     }
 }

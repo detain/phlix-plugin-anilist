@@ -171,7 +171,7 @@ final class AniListErrorBodySanitizationTest extends TestCase
      * Build a plugin whose status fetch is served by canned pages.
      *
      * @param array<int, list<array<string, mixed>>> $pages page number => entries
-     * @return array{0: AniListPlugin, 1: object{pagesRequested: list<int>, queries: list<string>}}
+     * @return array{0: AniListPlugin&object{microSleeps: list<float>}, 1: object{pagesRequested: list<int>, queries: list<string>}}
      */
     private function pluginWithPages(array $pages, ?RecordingAniListLogger $logger = null): array
     {
@@ -217,7 +217,13 @@ final class AniListErrorBodySanitizationTest extends TestCase
             syncEnabled: true,
         );
         $api = new AniListApi($http, 'token', new NullLogger());
-        $ref = new \ReflectionClass(new class extends AniListPlugin {
+        // Direct instantiation (the double's own no-op constructor skips the
+        // real one): reflection would erase the anonymous type and the
+        // microSleeps recorder below would be invisible to static analysis.
+        $plugin = new class extends AniListPlugin {
+            /** @var list<float> */
+            public array $microSleeps = [];
+
             public function __construct()
             {
                 // skip the real constructor: collaborators are seated per test
@@ -227,9 +233,20 @@ final class AniListErrorBodySanitizationTest extends TestCase
             {
                 return null; // ledger-off venue: pacing is pinned by the fake-clock
             }
-        });
-        /** @var AniListPlugin $plugin */
-        $plugin = $ref->newInstanceWithoutConstructor();
+
+            /**
+             * phlix-anilist-043: fake-clock venue. The degraded pacing floor
+             * is a real usleep(PAGE_SLEEP_BLOCK_CAP_SEC) per walked page, so a
+             * cap-length walk slept ~5s in every test that merely exercises the
+             * pagination SHAPE (microSleep() is the plugin's own seam for this,
+             * phlix-anilist-040); recording it keeps the pacing signal
+             * observable without the suite ever waiting.
+             */
+            protected function microSleep(float $seconds): void
+            {
+                $this->microSleeps[] = $seconds;
+            }
+        };
         $p = new \ReflectionProperty(AniListPlugin::class, 'settings');
         $p->setAccessible(true);
         $p->setValue($plugin, $settings);
@@ -311,6 +328,18 @@ final class AniListErrorBodySanitizationTest extends TestCase
             $logger->hasRecord('warning', 'pagination cap'),
             'hitting the cap must be a loud, visible truncation — never a silent one'
         );
+
+        // phlix-anilist-043: the walk's pacing is observable on the fake
+        // clock — every page boundary after the first waits, each degraded
+        // block clamped to the documented floor (never the full interval).
+        $floorConst = $ref->getConstant('PAGE_SLEEP_BLOCK_CAP_SEC');
+        $this->assertIsFloat($floorConst, 'PAGE_SLEEP_BLOCK_CAP_SEC must be a float literal');
+        $floor = $floorConst;
+        $this->assertGreaterThan(0.0, $floor, 'PAGE_SLEEP_BLOCK_CAP_SEC must be a positive literal');
+        $this->assertCount($cap - 1, $plugin->microSleeps, 'every page boundary after the first must pace');
+        foreach ($plugin->microSleeps as $slept) {
+            $this->assertSame($floor, $slept, 'the degraded pacing block is the cap, never more');
+        }
     }
 
     public function testAnimeListQueryCarriesAStableSortForPaging(): void

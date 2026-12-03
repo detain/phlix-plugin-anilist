@@ -892,6 +892,27 @@ class HttpClient implements HttpClientInterface
             return;
         }
 
+        $this->blockingSleep($seconds);
+    }
+
+    /**
+     * Raw blocking primitive behind the backoff fallback.
+     *
+     * Workerman is suggested-only, so on a test host (and in CI) the
+     * fallback is the ONLY branch a suite can reach — with the usleep
+     * inlined, pinning the backoff routing meant sleeping for real
+     * (phlix-anilist-043: the seam tests burned 5.5s of wall time this
+     * way). Extracting the wait into this protected seam mirrors the
+     * plugin's microSleep() posture (phlix-anilist-040): tests override
+     * it to record the requested interval, exercising the real guard and
+     * routing in backoffSleep() without any real time.
+     *
+     * @param float $seconds Seconds to block
+     *
+     * @return void
+     */
+    protected function blockingSleep(float $seconds): void
+    {
         usleep((int) ($seconds * 1_000_000));
     }
 
