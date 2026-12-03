@@ -223,6 +223,26 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private const LOCK_FAIL_CLOSED_ENV = 'PHLIX_ANILIST_ELECTION_FAIL_CLOSED';
 
+    /**
+     * Consecutive refused-bearer answers that trip the connection circuit
+     * (phlix-anilist-016). Counted per answered request at the dial call
+     * sites via {@see AniListApi::isAuthFailure()} — the transport never
+     * retries a 401/403, so crossing this limit means three separate
+     * requests the token was refused on: a firm, quick verdict that stops
+     * a revoked token from being re-dialed forever, while one transient
+     * edge/proxy auth blip cannot latch the circuit by itself.
+     */
+    private const AUTH_FAILURE_STREAK_LIMIT = 3;
+
+    /**
+     * Consecutive throwing periodic-sync ticks after which the per-tick
+     * warnings gain a named stall escalation (phlix-anilist-041). Ticks run
+     * at the configured interval, so the limit reads "the sync has failed
+     * for N intervals in a row" — past which every further walk is a stall,
+     * not a hiccup, and the log stream must say so.
+     */
+    private const TICK_FAILURE_STALL_LIMIT = 5;
+
     private ?ItemRepository $itemRepository = null;
 
     /**
@@ -263,6 +283,54 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * later enable cycle re-reports if the runtime still cannot yield.
      */
     private bool $pacingDegradeLogged = false;
+
+    /**
+     * Count of consecutive refused-bearer answers observed at the dial
+     * call sites (phlix-anilist-016). Advanced by {@see noteApiFailure()}
+     * on each auth-classified failure and reset by an answered call or an
+     * intervening non-auth failure — "consecutive" means adjacent auth
+     * answers, and a 5xx/transport fault in between proves nothing about
+     * the token. Cleared by operator action only (configure()/onDisable(),
+     * the same lifecycle as the latch it feeds).
+     */
+    private int $authFailureStreak = 0;
+
+    /**
+     * Connection-circuit latch (phlix-anilist-016): true from the moment
+     * {@see self::$authFailureStreak} crosses
+     * {@see self::AUTH_FAILURE_STREAK_LIMIT} until the OPERATOR acts. The
+     * pre-fix posture caught every 401/403 per call with a warning and
+     * null, then the sync timer and both drain chains re-dialed the dead
+     * bearer forever while the SPA still read has_token=true as
+     * "connected". While latched, the periodic tick and both drain ticks
+     * stop dialing, and {@see getSettingsForSpa()} projects
+     * `connection_failed`. The only resets are operator-side: a settings
+     * save reaches configure() (possibly with a fresh token) and a
+     * disable/enable cycle starts a clean slate — either way the next dial
+     * re-proves the connection honestly, so a suppression can never strand
+     * silently without an action being taken.
+     */
+    private bool $connectionFailed = false;
+
+    /**
+     * Count of consecutive THROWING periodic-sync ticks, whatever the cause
+     * (phlix-anilist-041): carried into every per-tick warning so a
+     * permanent stall reads as an escalating count in the log stream
+     * instead of N identical one-line warnings. Reset by any tick that
+     * completes without throwing.
+     */
+    private int $tickFailureStreak = 0;
+
+    /**
+     * Latch for the stall escalation (phlix-anilist-041): set when
+     * {@see self::$tickFailureStreak} first crosses
+     * {@see self::TICK_FAILURE_STALL_LIMIT} in one failure episode, so the
+     * named "sync is stalled" warning fires ONCE per episode (carrying the
+     * count) while the plain per-tick warnings continue at their own level.
+     * Cleared by a completed tick, configure(), and onDisable() — the
+     * once-per-cycle latch idiom of this class.
+     */
+    private bool $tickStallAnnounced = false;
 
     /**
      * Never null after construction: the constructor falls back to a
@@ -413,6 +481,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // sync path trusts it (phlix-anilist-022). configure() itself stays
         // network-free — the proof happens on the first sync path.
         $this->viewerVerified = false;
+        // Connection-circuit lifecycle (phlix-anilist-016): a settings save
+        // reaching configure() IS the operator action the latch waits for —
+        // it may carry a fresh token — so the circuit and both failure
+        // counters reset here and the next dial re-proves the connection.
+        // A save that did not fix the token simply re-trips the circuit
+        // after the next AUTH_FAILURE_STREAK_LIMIT answered refusals; the
+        // suppression never persists without an operator action.
+        $this->authFailureStreak = 0;
+        $this->connectionFailed = false;
+        $this->tickFailureStreak = 0;
+        $this->tickStallAnnounced = false;
         $this->reconcilePeriodicTimer();
     }
 
@@ -522,6 +601,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // token-account confirmation is dropped, so the confirmation goes
         // with it — a later enable cycle re-proves the pairing.
         $this->viewerVerified = false;
+
+        // Connection-circuit lifecycle (phlix-anilist-016): the latched
+        // suppression is worker state, not operator state — a later enable
+        // cycle starts clean and re-proves the connection from scratch (a
+        // token still revoked re-trips the circuit within
+        // AUTH_FAILURE_STREAK_LIMIT answered refusals; the tick-stall
+        // counters follow the same fresh-cycle reset).
+        $this->connectionFailed = false;
+        $this->authFailureStreak = 0;
+        $this->tickFailureStreak = 0;
+        $this->tickStallAnnounced = false;
 
         // Election-lock lifecycle (phlix-anilist-053): the per-tick release
         // normally unlinks the lock name itself, but a disable that lands
@@ -670,6 +760,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        if ($this->connectionFailed === true) {
+            // Auth circuit open (phlix-anilist-016): end the chain WITHOUT
+            // re-dialing the refused bearer. The backlog cannot enrich behind
+            // a dead token, and dropping it matches the established posture
+            // of the gate closing mid-chain just above (later events
+            // re-enqueue once an operator fix clears the latch). No re-arm —
+            // a tripped circuit also stops the one-shot timer's per-second
+            // no-op spin, not just the HTTP.
+            $this->enrichQueue = [];
+            $this->resetLookupMemo();
+
+            return;
+        }
+
         try {
             $this->drainOne();
         } catch (\Throwable $e) {
@@ -806,6 +910,16 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->progressDrainArmed = false;
 
         if ($this->syncGateOpen() === false) {
+            $this->progressQueue = [];
+
+            return;
+        }
+
+        if ($this->connectionFailed === true) {
+            // Auth circuit open (phlix-anilist-016): the drop-without-re-arm
+            // posture of onDrainTick() for the progress backlog — a refused
+            // bearer cannot accept writes, and the next playback stop
+            // re-enqueues the newest episode after an operator fix.
             $this->progressQueue = [];
 
             return;
@@ -1017,10 +1131,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         try {
             $entry = $this->api->getMediaByMalId($externalId);
+            $this->noteApiSuccess();
             $this->lookupMemo[$externalId] = $entry;
 
             return $entry;
         } catch (AniListApiException $e) {
+            $this->noteApiFailure($e);
             $this->logger->warning('AniList: failed to look up entry by MAL id', [
                 'mal_id' => $externalId,
                 'error' => $e->getMessage(),
@@ -1586,7 +1702,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private function syncProgressToAniList(int $anilistId, int $episodeNumber): void
     {
         $this->ensureApi();
-        if ($this->api === null) {
+        // Capture the client once for this write's probe+save ladder (the
+        // local idiom of syncStatusList()/usernameMatchesTokenAccount()):
+        // both dial stages run on the SAME client the pairing check just
+        // authenticated, and the narrow type survives the intervening calls.
+        $api = $this->api;
+        if ($api === null) {
             return;
         }
 
@@ -1598,13 +1719,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         try {
-            $savedProgress = $this->api->getMediaListProgress($anilistId);
+            $savedProgress = $api->getMediaListProgress($anilistId);
+            $this->noteApiSuccess();
         } catch (AniListApiException $e) {
             // Never write blind (phlix-anilist-055): with no answer from the
             // probe the remote progress is unknown, and SaveMediaListEntry
             // overwrites it blindly — skip the write (the item is already
             // popped; the next stop of the same series re-enqueues with the
             // newest episode, so a transient probe fault self-heals).
+            $this->noteApiFailure($e);
             $this->logger->warning('AniList: progress probe failed; skipping write (remote state unknown)', [
                 'anilist_id' => $anilistId,
                 'episode' => $episodeNumber,
@@ -1625,7 +1748,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         try {
-            $result = $this->api->saveEpisodeProgress($anilistId, $episodeNumber);
+            $result = $api->saveEpisodeProgress($anilistId, $episodeNumber);
+            $this->noteApiSuccess();
 
             // The SaveMediaListEntry answer is remote-controlled content:
             // log a bounded JSON projection, never the decoded array whole
@@ -1638,6 +1762,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 'result' => self::remoteJsonForLog($result),
             ]);
         } catch (AniListApiException $e) {
+            $this->noteApiFailure($e);
             $this->logger->warning('AniList: failed to sync episode progress', [
                 'anilist_id' => $anilistId,
                 'episode' => $episodeNumber,
@@ -1654,6 +1779,91 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private function isConfigured(): bool
     {
         return $this->enabled && $this->settings->isConfigured();
+    }
+
+    /**
+     * Record an exception caught at a dial call site (phlix-anilist-016).
+     *
+     * Only auth-classified answers feed the circuit: {@see
+     * AniListApi::isAuthFailure()} reads the typed 401/403 status, never
+     * message prose. Once the streak crosses
+     * {@see self::AUTH_FAILURE_STREAK_LIMIT} the circuit latches
+     * connection-failed — the periodic tick and both drain chains stop
+     * dialing, the SPA projection gains `connection_failed`, and the trip
+     * is announced ONCE at warning level carrying the streak count. A
+     * non-auth failure RESETS the streak (an intervening 5xx or transport
+     * fault breaks "consecutive auth answers") but never un-latches the
+     * circuit: clearing belongs to the operator alone (configure() /
+     * onDisable()), because re-dialing a refused bearer forever is exactly
+     * what the finding condemns.
+     */
+    private function noteApiFailure(AniListApiException $e): void
+    {
+        if (AniListApi::isAuthFailure($e) === false) {
+            $this->authFailureStreak = 0;
+
+            return;
+        }
+
+        $this->authFailureStreak++;
+
+        if (
+            $this->authFailureStreak >= self::AUTH_FAILURE_STREAK_LIMIT
+            && $this->connectionFailed === false
+        ) {
+            $this->connectionFailed = true;
+            $this->logger->warning(
+                'AniList: connection failed — token refused on ' . $this->authFailureStreak
+                . ' consecutive requests (HTTP 401/403); outbound sync is suppressed until the '
+                . 'access token or plugin settings are updated',
+                ['consecutive_auth_failures' => $this->authFailureStreak]
+            );
+        }
+    }
+
+    /**
+     * Record an answered call at a dial site (phlix-anilist-016): any
+     * successful exchange with AniList — a page, a viewer record, a write,
+     * even a definitive not-found answer — proves the bearer works, so the
+     * pre-trip streak resets. Cannot un-latch: post-trip the guards in
+     * runScheduledSync()/onDrainTick()/onProgressDrainTick() stop dialing
+     * entirely, so this is inert while the circuit is open by construction.
+     */
+    private function noteApiSuccess(): void
+    {
+        $this->authFailureStreak = 0;
+    }
+
+    /**
+     * Count and log a THROWING periodic-sync tick (phlix-anilist-041).
+     *
+     * The pre-fix form logged one identical generic warning per tick, so a
+     * permanently broken sync read in the log stream exactly like a once-a-
+     * week transient. The streak is counted into every per-tick warning,
+     * and the first tick past {@see self::TICK_FAILURE_STALL_LIMIT} adds
+     * the named stall escalation ONCE per episode (warning level, counted —
+     * the escalation is the label and the number, not a level change).
+     */
+    private function noteTickFailure(\Throwable $e): void
+    {
+        $this->tickFailureStreak++;
+
+        $this->logger->warning('AniList: periodic sync failed', [
+            'error' => $e->getMessage(),
+            'consecutive_failures' => $this->tickFailureStreak,
+        ]);
+
+        if (
+            $this->tickFailureStreak >= self::TICK_FAILURE_STALL_LIMIT
+            && $this->tickStallAnnounced === false
+        ) {
+            $this->tickStallAnnounced = true;
+            $this->logger->warning(
+                'AniList: periodic sync has failed ' . $this->tickFailureStreak
+                . ' consecutive ticks — the watchlist sync is stalled until the cause is fixed '
+                . '(check the access token, the username pairing, and the election lock directory)'
+            );
+        }
     }
 
     /**
@@ -1751,7 +1961,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         try {
             $viewer = $api->viewer();
+            $this->noteApiSuccess();
         } catch (AniListApiException $e) {
+            $this->noteApiFailure($e);
             $this->logger->warning('AniList: token-account check could not run; refusing sync until it can', [
                 'error' => $e->getMessage(),
             ]);
@@ -2083,6 +2295,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
+        if ($this->connectionFailed === true) {
+            // Auth circuit open (phlix-anilist-016): the token has been
+            // refused on AUTH_FAILURE_STREAK_LIMIT answered requests in a
+            // row; walking the watchlist would re-dial the dead bearer
+            // every interval forever. The tick no-ops until the operator
+            // acts (configure()/onDisable() clear the latch). The trip was
+            // already announced once, counted, at warning level — no
+            // per-tick re-announce here; that noise is finding -041's own
+            // complaint.
+            return;
+        }
+
         $this->ensureApi();
 
         $lock = $this->acquireSyncLock();
@@ -2116,10 +2340,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         try {
             $this->syncWatchlistFromAniList();
+            // A tick that completes without throwing is proof of life for
+            // the stall counters (phlix-anilist-041): the failure episode
+            // ends here. (Walks that refuse early — gate closed mid-walk,
+            // split-brain check — also land here; they log their own loud
+            // refusals and are not throwing ticks.)
+            $this->tickFailureStreak = 0;
+            $this->tickStallAnnounced = false;
         } catch (\Throwable $e) {
-            $this->logger->warning('AniList: periodic sync failed', [
-                'error' => $e->getMessage(),
-            ]);
+            $this->noteTickFailure($e);
         } finally {
             $this->releaseSyncLock($lock);
         }
@@ -2501,7 +2730,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
             try {
                 $entries = $api->getUserAnimeList($username, $status, $page, self::SYNC_PAGE_SIZE);
+                $this->noteApiSuccess();
             } catch (AniListApiException $e) {
+                $this->noteApiFailure($e);
                 $this->logger->warning('AniList: failed to sync status list', [
                     'username' => self::usernameForLog($username),
                     'status' => $status,
@@ -2714,10 +2945,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Get a REDACTED settings projection safe to return to the admin SPA.
      *
+     * Carries the connection circuit's verdict alongside the settings
+     * (phlix-anilist-016): has_token=true alone kept the SPA showing
+     * "connected" while every call answered 401/403 — the token's PRESENCE
+     * was reported, never its VERDICT. `connection_failed` is the latched
+     * auth-failure state; rendering it is host-side work (the SPA lives
+     * outside this repo — surfaced via this shape per the step and
+     * reported for closeout).
+     *
      * @return array<string, mixed>
      */
     public function getSettingsForSpa(): array
     {
-        return $this->settings->toSpaArray();
+        return $this->settings->toSpaArray() + [
+            'connection_failed' => $this->connectionFailed,
+        ];
     }
 }

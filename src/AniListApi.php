@@ -226,6 +226,29 @@ class AniListApi
     }
 
     /**
+     * Classify a caught dial failure as a REFUSED BEARER (phlix-anilist-016).
+     *
+     * 401 and 403 are the transport's typed answer to a revoked, expired,
+     * or otherwise invalid access token: the single auth-failure
+     * classification the plugin's connection circuit counts from. Every
+     * other arm is deliberately NOT auth — the 429/5xx ladder, transport
+     * faults, and the HTTP-200 GraphQL error envelopes (which carry no
+     * status at all, see {@see query()} above) all leave a working token
+     * working, and this file's own law forbids classifying from composed
+     * message prose (a revoked-token notice merely quoted into an envelope
+     * would otherwise launder transient faults into auth verdicts).
+     *
+     * @param \Throwable $e Exception caught at a dial call site
+     *
+     * @return bool True only when the answered HTTP status is 401 or 403
+     */
+    public static function isAuthFailure(\Throwable $e): bool
+    {
+        return $e instanceof AniListApiException
+            && in_array($e->httpStatus(), [401, 403], true);
+    }
+
+    /**
      * Whether a GraphQL errors envelope is the documented not-found answer.
      *
      * AniList answers "no such entry" with an HTTP 200 body whose error
