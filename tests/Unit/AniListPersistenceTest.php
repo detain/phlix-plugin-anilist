@@ -216,7 +216,7 @@ final class AniListPersistenceTest extends TestCase
         $plugin->onMediaItemAdded(new MediaItemAdded('m1', 'lib', '/x.mkv', 'episode'));
 
         $queue = $this->getProp($plugin, 'enrichQueue');
-        $this->assertSame(['m1'], $queue, 'the item must be queued');
+        $this->assertSame(['m1' => true], $queue, 'the item must be queued');
         $this->assertCount(0, $repo->updateCalls, 'the handler must NOT enrich inline (no scan flood)');
     }
 
@@ -244,7 +244,7 @@ final class AniListPersistenceTest extends TestCase
         $entry = ['id' => 99, 'idMal' => 1, 'title' => ['romaji' => 'X'], 'averageScore' => 70];
         $plugin = $this->makePlugin($repo, $entry, new NullLogger());
 
-        $this->setProp($plugin, 'enrichQueue', ['m1']);
+        $this->setProp($plugin, 'enrichQueue', ['m1' => true]);
         $this->invoke($plugin, 'onDrainTick');
 
         $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'the item must be popped');

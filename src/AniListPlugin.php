@@ -472,9 +472,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private ?AniListApi $api = null;
 
     /**
-     * Bounded FIFO of media item IDs awaiting enrichment.
+     * Bounded FIFO of media item IDs awaiting enrichment, keyed by the ID
+     * itself (phlix-anilist-047/048). The key set IS the pending set, so
+     * enqueue dedup is an O(1) isset, head peek is O(1) array_key_first,
+     * and pop is an O(1) unset — the old `list<string>` shape re-indexed
+     * the whole backlog on every array_shift and let a repeated event
+     * stack duplicate dials onto the same item. Insertion order of the
+     * keys preserves the FIFO law; an item re-added after a pop re-enters
+     * at the tail (same discipline as the {@see self::$progressQueue}
+     * coalesced backlog).
      *
-     * @var list<string>
+     * @var array<string, true> mediaItemId => pending
      */
     private array $enrichQueue = [];
 
@@ -866,12 +874,26 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Push a media item ID onto the bounded enrichment queue and ensure the
      * throttled drain timer is running.
      *
+     * Dedup law (phlix-anilist-047): an ID already pending is ignored — the
+     * key set is the pending set, so the check is O(1) and a repeated
+     * MediaItemAdded (rescan, re-add) can never stack a second dial onto
+     * the same item. Requeued items (the bounded-retry head of
+     * phlix-anilist-011) stay in the queue and therefore stay deduped.
+     *
      * @param string $mediaItemId Media item UUID
      *
      * @return void
      */
     private function enqueueForEnrichment(string $mediaItemId): void
     {
+        if (isset($this->enrichQueue[$mediaItemId])) {
+            $this->logger->debug('AniList: enrichment item already pending, deduped', [
+                'media_item_id' => $mediaItemId,
+                'queue_size' => count($this->enrichQueue),
+            ]);
+            return;
+        }
+
         if (count($this->enrichQueue) >= self::MAX_ENRICH_QUEUE) {
             $this->logger->warning('AniList: enrichment queue full, dropping item', [
                 'media_item_id' => $mediaItemId,
@@ -880,7 +902,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $this->enrichQueue[] = $mediaItemId;
+        $this->enrichQueue[$mediaItemId] = true;
         $this->armDrainTimer();
     }
 
@@ -978,7 +1000,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $mediaItemId = $this->enrichQueue[0] ?? null;
+        $mediaItemId = array_key_first($this->enrichQueue);
         if ($mediaItemId === null) {
             $this->resetLookupMemo();
 
@@ -1004,14 +1026,14 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         try {
             $this->ensureApi();
             $this->enrichMediaItem($mediaItemId);
-            array_shift($this->enrichQueue);
+            unset($this->enrichQueue[$mediaItemId]);
             unset($this->enrichAttempts[$mediaItemId]);
         } catch (\Throwable $e) {
             if ($attempts >= self::MAX_DRAIN_ATTEMPTS) {
                 // Bounded drop, announced LOUDLY: the item spent its whole
                 // retry budget dialing. The old pop-before-work law lost it
                 // on the FIRST failure — event fired once, never retried.
-                array_shift($this->enrichQueue);
+                unset($this->enrichQueue[$mediaItemId]);
                 unset($this->enrichAttempts[$mediaItemId]);
                 $this->logger->warning('AniList: enrichment item dropped after exhausted retries', [
                     'error' => $e->getMessage(),
@@ -1317,6 +1339,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     {
         $mediaItem = $this->findMediaItem($mediaItemId);
         if ($mediaItem === null) {
+            return;
+        }
+
+        // Already-enriched pre-check (phlix-anilist-047): a re-fired
+        // MediaItemAdded (rescan, re-add) for an item this plugin already
+        // matched pops with ZERO AniList dials — the anilist_id metadata
+        // key is written only by the successful path below, so its
+        // presence proves a past enrichment, and the local read costs
+        // nothing beside the network lookup it skips.
+        if (is_int($mediaItem->metadata['anilist_id'] ?? null)) {
+            $this->logger->debug('AniList: media item already enriched, skipping dial', [
+                'media_item_id' => $mediaItemId,
+                'anilist_id' => $mediaItem->metadata['anilist_id'],
+            ]);
             return;
         }
 

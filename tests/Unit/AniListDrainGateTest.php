@@ -26,6 +26,10 @@
  *    seam): starvation defers WITHOUT popping or billing, dialed failures
  *    requeue within MAX_DRAIN_ATTEMPTS and only then drop LOUDLY, and a
  *    refused ledger fails open once-announced (phlix-anilist-011).
+ * 8. the queue is its own pending set: a repeated event for an item already
+ *    awaiting enrichment is deduped instead of stacking a second dial, and
+ *    an item whose metadata already carries an anilist_id pops its drain
+ *    turn with zero network dials (phlix-anilist-047/048).
  *
  * The drain timer is observed through the protected addOneShotTimer() seam
  * (the addRepeatingTimer() posture): the spy records each arm and keeps the
@@ -194,7 +198,7 @@ final class AniListDrainGateTest extends TestCase
         $this->fire($plugin->drainArms[0]);
 
         $this->assertSame(1, $api->lookups, 'the live tick must enrich one item');
-        $this->assertSame(['m2'], $this->getProp($plugin, 'enrichQueue'));
+        $this->assertSame(['m2' => true], $this->getProp($plugin, 'enrichQueue'));
         $this->assertCount(2, $plugin->drainArms, 'backlog remains, so the tick re-arms');
     }
 
@@ -228,7 +232,7 @@ final class AniListDrainGateTest extends TestCase
         // Re-seat a live repository so the null-repo accident cannot be what
         // stops the chain: the generation gate must do it.
         $this->setProp($plugin, 'itemRepository', $this->repo());
-        $this->setProp($plugin, 'enrichQueue', ['m1']);
+        $this->setProp($plugin, 'enrichQueue', ['m1' => true]);
 
         $this->fire($tick);
 
@@ -236,7 +240,7 @@ final class AniListDrainGateTest extends TestCase
             $this->getProp($plugin, 'api'),
             'a stale tick must not rebuild the client — onDisable() dropped the bearer secret'
         );
-        $this->assertSame(['m1'], $this->getProp($plugin, 'enrichQueue'), 'a stale tick must not pop anything');
+        $this->assertSame(['m1' => true], $this->getProp($plugin, 'enrichQueue'), 'a stale tick must not pop anything');
         $this->assertCount(1, $plugin->drainArms, 'a stale tick must not re-arm');
     }
 
@@ -253,7 +257,7 @@ final class AniListDrainGateTest extends TestCase
         $repo = $this->repo();
         $this->setProp($plugin, 'api', $api);
         $this->setProp($plugin, 'itemRepository', $repo);
-        $this->setProp($plugin, 'enrichQueue', ['m1']);
+        $this->setProp($plugin, 'enrichQueue', ['m1' => true]);
 
         $this->fire($tick);
 
@@ -279,7 +283,7 @@ final class AniListDrainGateTest extends TestCase
         $this->fire($staleTick);
 
         $this->assertSame(0, $api->lookups, 'the stale tick must not drain the new cycle\'s backlog');
-        $this->assertSame(['m2'], $this->getProp($plugin, 'enrichQueue'));
+        $this->assertSame(['m2' => true], $this->getProp($plugin, 'enrichQueue'));
         $this->assertTrue($this->getProp($plugin, 'drainArmed'), 'the stale tick must not steal the new chain\'s flag');
         $this->assertCount(2, $plugin->drainArms, 'the stale tick must not arm a second concurrent chain');
 
@@ -509,7 +513,11 @@ final class AniListDrainGateTest extends TestCase
         $this->fire($plugin->drainArms[0]);
 
         $this->assertSame(0, $api->lookups, 'a starved tick must not dial');
-        $this->assertSame(['m1', 'm2'], $this->getProp($plugin, 'enrichQueue'), 'the head is NOT popped');
+        $this->assertSame(
+            ['m1' => true, 'm2' => true],
+            $this->getProp($plugin, 'enrichQueue'),
+            'the head is NOT popped'
+        );
         $this->assertSame([], $this->getProp($plugin, 'enrichAttempts'), 'deferral never bills a retry attempt');
         $this->assertCount(2, $plugin->drainArms, 'the chain re-arms for the wait instead of ending');
         $this->assertSame(
@@ -523,7 +531,7 @@ final class AniListDrainGateTest extends TestCase
         $this->fire($plugin->drainArms[1]);
 
         $this->assertSame(1, $api->lookups, 'the restored dial goes to the same head');
-        $this->assertSame(['m2'], $this->getProp($plugin, 'enrichQueue'));
+        $this->assertSame(['m2' => true], $this->getProp($plugin, 'enrichQueue'));
         $this->assertSame([], $this->getProp($plugin, 'enrichAttempts'));
         $this->assertCount(3, $plugin->drainArms, 'the backlog re-arms at the floor interval');
 
@@ -555,7 +563,7 @@ final class AniListDrainGateTest extends TestCase
         $this->fire($plugin->drainArms[2]);
 
         $this->assertSame(
-            ['m2'],
+            ['m2' => true],
             $this->getProp($plugin, 'enrichQueue'),
             'the third failure exhausts the bound and the head drops'
         );
@@ -616,5 +624,63 @@ final class AniListDrainGateTest extends TestCase
 
         @unlink($slot);
         @rmdir($dir);
+    }
+
+    public function test_repeated_event_for_a_pending_item_is_deduped_not_stacked(): void
+    {
+        $plugin = $this->makeDrainSpyPlugin();
+        $api = $this->countingApi();
+        $this->setProp($plugin, 'api', $api);
+        $logger = new RecordingAniListLogger();
+        $this->setProp($plugin, 'logger', $logger);
+
+        // The queue's key set IS the pending set: the same media item
+        // announced twice (rescan, re-add) gets one slot, never a stack of
+        // duplicate dials onto the same AniList lookup (phlix-anilist-047).
+        $this->enqueue($plugin, 'm1');
+        $this->enqueue($plugin, 'm1');
+
+        $this->assertSame(
+            ['m1' => true],
+            $this->getProp($plugin, 'enrichQueue'),
+            'a repeated MediaItemAdded cannot stack a second slot on one item'
+        );
+        $this->assertTrue(
+            $logger->hasRecord('debug', 'already pending, deduped'),
+            'the dedup is announced at debug, where a flood belongs'
+        );
+
+        $this->fire($plugin->drainArms[0]);
+
+        $this->assertSame(1, $api->lookups, 'the deduped backlog costs exactly one dial');
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
+    }
+
+    public function test_already_enriched_item_pops_its_drain_turn_without_a_dial(): void
+    {
+        $plugin = $this->makeDrainSpyPlugin();
+        $api = $this->countingApi();
+        $this->setProp($plugin, 'api', $api);
+        $logger = new RecordingAniListLogger();
+        $this->setProp($plugin, 'logger', $logger);
+
+        // metadata.anilist_id is written ONLY by the successful enrichment
+        // path, so its presence proves a past match: this drain turn must
+        // cost zero dials and zero metadata rewrites, yet still pop so the
+        // backlog moves forward (phlix-anilist-047/048).
+        $repo = $this->repo();
+        $repo->rows['m1']['metadata']['anilist_id'] = 777;
+        $this->setProp($plugin, 'itemRepository', $repo);
+        $this->setProp($plugin, 'enrichQueue', ['m1' => true]);
+
+        $this->invokePrivate($plugin, 'onDrainTick');
+
+        $this->assertSame(0, $api->lookups, 'an already-enriched item must cost zero AniList dials');
+        $this->assertSame([], $repo->updateCalls, 'the skip must not rewrite metadata it already has');
+        $this->assertSame([], $this->getProp($plugin, 'enrichQueue'), 'the skip still pops: the backlog moves forward');
+        $this->assertTrue(
+            $logger->hasRecord('debug', 'already enriched, skipping dial'),
+            'the skipped dial is visible at debug'
+        );
     }
 }

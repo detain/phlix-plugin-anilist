@@ -503,7 +503,7 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
         $plugin->onMediaItemAdded(new MediaItemAdded('m1', 'lib', '/x.mkv', 'episode'));
 
         $queue = $this->getProp($plugin, 'enrichQueue');
-        $this->assertContains('m1', $queue);
+        $this->assertArrayHasKey('m1', $queue);
     }
 
     public function testDrainTickDequeuesAndEnriches(): void
@@ -537,12 +537,12 @@ final class AniListPluginAdditionalCoverageTest extends TestCase
         $api = new AniListApi($http, 'token', new NullLogger());
         $plugin = $this->makePlugin(new AniListSettings(accessToken: 'token', username: 'user', syncEnabled: true), new NullLogger(), $api);
         $this->setProp($plugin, 'itemRepository', $repo);
-        $this->setProp($plugin, 'enrichQueue', ['m1', 'm2']);
+        $this->setProp($plugin, 'enrichQueue', ['m1' => true, 'm2' => true]);
 
         $this->invoke($plugin, 'onDrainTick');
 
         $queue = $this->getProp($plugin, 'enrichQueue');
-        $this->assertSame(['m2'], $queue);
+        $this->assertSame(['m2' => true], $queue);
         $this->assertCount(1, $repo->updateCalls);
     }
 

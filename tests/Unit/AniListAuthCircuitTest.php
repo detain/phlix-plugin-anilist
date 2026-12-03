@@ -245,7 +245,7 @@ final class AniListAuthCircuitTest extends TestCase
         $this->assertSame($before, $api->dialCalls, 'a latched circuit must not re-dial the dead bearer');
 
         // Enrichment chain: backlog dropped, no dial, no re-arm.
-        $this->setProp($plugin, 'enrichQueue', ['m1', 'm2']);
+        $this->setProp($plugin, 'enrichQueue', ['m1' => true, 'm2' => true]);
         $this->invoke($plugin, 'onDrainTick');
         $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
         $this->assertSame($before, $api->dialCalls, 'the drain tick must not dial while latched');

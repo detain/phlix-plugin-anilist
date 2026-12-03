@@ -354,7 +354,7 @@ final class AniListErrorBodySanitizationTest extends TestCase
         $p->setValue($plugin, $repo);
         $p = new \ReflectionProperty(AniListPlugin::class, 'enrichQueue');
         $p->setAccessible(true);
-        $p->setValue($plugin, ['m1', 'm2']);
+        $p->setValue($plugin, ['m1' => true, 'm2' => true]);
 
         $m = new \ReflectionMethod($plugin, 'onDrainTick');
         $m->setAccessible(true);
@@ -366,7 +366,7 @@ final class AniListErrorBodySanitizationTest extends TestCase
         );
 
         $this->assertSame(
-            ['m1', 'm2'],
+            ['m1' => true, 'm2' => true],
             $p->getValue($plugin),
             'the poison head survives its first failure (requeue-before-pop)'
         );

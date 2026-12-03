@@ -331,6 +331,13 @@ auditing a missed sync).** Both backlogs live in process memory only:
 - the enrichment backlog is capped (`MAX_ENRICH_QUEUE`): additions beyond
   the cap are dropped with a warning, and the same shape holds for the
   progress queue (`MAX_PROGRESS_QUEUE`);
+- the pending IDs are themselves the queue (a key-set, not a list): an
+  item already awaiting enrichment is never enqueued a second time, so a
+  repeated library event cannot stack duplicate dials on one item, and
+  each drain pop is O(1) rather than a re-indexing shift (phlix-anilist-
+  047/048). An item enriched and later re-added starts a fresh slot;
+  an item that still carries an `anilist_id` when its drain turn comes
+  skips the network dial entirely (the already-enriched pre-check);
 - a server restart loses everything still queued — nothing converges
   missed items retroactively. Playback stops and library events re-enter
   the queue when they next fire, and that re-entry is the ONLY

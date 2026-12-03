@@ -1055,7 +1055,7 @@ final class AniListPluginLifecycleTest extends TestCase
         $maxQueue = 5000;
         $filledQueue = [];
         for ($i = 0; $i < $maxQueue; $i++) {
-            $filledQueue[] = 'item_' . $i;
+            $filledQueue['item_' . $i] = true;
         }
         $this->setProp($plugin, 'enrichQueue', $filledQueue);
 
@@ -1065,7 +1065,7 @@ final class AniListPluginLifecycleTest extends TestCase
         // Queue should still be full (not grow beyond MAX_ENRICH_QUEUE)
         $queue = $this->getProp($plugin, 'enrichQueue');
         $this->assertCount($maxQueue, $queue);
-        $this->assertNotContains('overflow_item', $queue);
+        $this->assertArrayNotHasKey('overflow_item', $queue);
     }
 
     // ------------------------------------------------------------------
