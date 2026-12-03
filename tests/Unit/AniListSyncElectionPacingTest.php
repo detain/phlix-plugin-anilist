@@ -698,7 +698,13 @@ final class AniListSyncElectionPacingTest extends TestCase
 
     private function cursorIsFresh(?int $cursor): bool
     {
-        return is_int($cursor) && $cursor >= time() - 1 && $cursor <= time() + 1;
+        // Skew law (r1 cure): a clean walk stores walk-start minus the
+        // production margin, so freshness is a window centred on
+        // time() - WATERMARK_SKEW_MARGIN_SEC, not on wall-clock now.
+        $raw = (new \ReflectionClass(AniListPlugin::class))->getConstant('WATERMARK_SKEW_MARGIN_SEC');
+        $edge = time() - (is_int($raw) ? $raw : 0);
+
+        return is_int($cursor) && $cursor >= $edge - 2 && $cursor <= $edge + 2;
     }
 
     public function test_full_walk_wire_shape_carries_no_watermark_filter(): void
@@ -780,8 +786,12 @@ final class AniListSyncElectionPacingTest extends TestCase
 
         $stored = $this->readCursorOf($first);
         $this->assertIsInt($stored, 'a fully covered walk pays for its interval');
-        $this->assertGreaterThanOrEqual($before, $stored, 'the watermark is taken before the first dial');
-        $this->assertTrue($this->cursorIsFresh($stored));
+        $this->assertLessThanOrEqual(
+            $before,
+            $stored,
+            'the watermark never sits ahead of the first dial — the skew margin keeps it behind'
+        );
+        $this->assertTrue($this->cursorIsFresh($stored), 'behind, but only by the margin — not by a stale age');
 
         $secondApi = $this->api(0);
         $second = $this->plugin($secondApi, null, $dir);
@@ -881,6 +891,28 @@ final class AniListSyncElectionPacingTest extends TestCase
 
         $this->assertTrue($this->storeCursor($plugin, 123));
         $this->assertSame(0600, fileperms((string) $this->cursorPathOf($plugin)) & 0777, 'the cursor carries an account fingerprint');
+    }
+
+    public function test_mode_drift_heals_on_the_next_clean_pass(): void
+    {
+        $dir = $this->newScratchDir();
+        $plugin = $this->plugin($this->api(0), null, $dir);
+        $path = (string) $this->cursorPathOf($plugin);
+
+        $this->storeCursor($plugin, 123);
+        chmod($path, 0644);
+
+        $api = $this->api(0);
+        $healer = $this->plugin($api, null, $dir);
+        $this->runTick($healer);
+
+        $this->assertNull($api->lastUpdatedAtGe, 'the drifted cursor is not trusted for the healing walk');
+        $this->assertSame(
+            0600,
+            fileperms($path) & 0777,
+            'the store re-asserts the mode, so drift is not a life sentence for the delta'
+        );
+        $this->assertIsInt($this->readCursorOf($healer), 'and the healed file is trusted again');
     }
 
     public function test_untrusted_cursor_files_fall_back_to_the_full_walk(): void

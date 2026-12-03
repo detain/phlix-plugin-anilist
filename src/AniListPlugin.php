@@ -157,6 +157,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const SYNC_PAGE_PACING_SEC = 0.7;
 
     /**
+     * Host-clock safety margin subtracted from a walk watermark before it
+     * is stored (phlix-anilist-019, r1 cure).
+     *
+     * The watermark filters AniList-SERVER updatedAt stamps, but it is
+     * stamped on THIS host's clock. If the host runs ahead of upstream by
+     * D seconds, a walk-start stamp can sit above stamps the server has
+     * not issued yet, and edits in that sliver would hide below the
+     * watermark forever. Paying at most this many seconds of re-fetch per
+     * walk removes the loss window for any host leading upstream by less
+     * than the margin; a behind-skew host merely over-fetches, which is
+     * the harmless direction.
+     */
+    private const WATERMARK_SKEW_MARGIN_SEC = 300;
+
+    /**
      * Ceiling for ONE blocking page-pacing sleep, in seconds
      * (phlix-anilist-040).
      *
@@ -3138,10 +3153,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Store the walk watermark after a fully covered pass.
      *
-     * Written at 0600 in the private election directory (umask-created,
-     * like the budget ledger). An unwritable store costs the next walk
-     * one full re-pass and nothing more, so every failure warns in place
-     * and returns false — it never throws into the tick.
+     * Written at 0600 in the private election directory: umask-created for
+     * new files and mode re-asserted on every write, so a cursor file an
+     * outsider chmod-ed heals on the next clean pass instead of silently
+     * disarming the delta forever (r1 cure). An unwritable store costs the
+     * next walk one full re-pass and nothing more, so every failure warns
+     * in place and returns false — it never throws into the tick.
      */
     protected function storeSyncCursor(int $watermark): bool
     {
@@ -3171,6 +3188,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         if ($handle === false) {
             $this->logger->warning('AniList: cursor store unwritable; the next walk repeats in full', [
                 'reason' => 'cannot open the cursor file',
+            ]);
+
+            return false;
+        }
+
+        // The umask only governs CREATION; an existing file whose mode
+        // drifted must be pulled back to 0600, or the read-side trust
+        // gate would reject it forever and the delta would die in
+        // silence (r1 cure). A mode we cannot restore is a store that
+        // cannot be read back — report it as unwritable.
+        if (!@chmod($path, 0600)) {
+            fclose($handle);
+            $this->logger->warning('AniList: cursor store unwritable; the next walk repeats in full', [
+                'reason' => 'cannot restore the cursor file mode',
             ]);
 
             return false;
@@ -3595,12 +3626,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $statuses = ['CURRENT', 'COMPLETED', 'PLANNING', 'PAUSED', 'DROPPED'];
 
         // Delta law (phlix-anilist-019): the watermark is taken BEFORE the
-        // first dial, so an entry changed while this walk runs sits at or
-        // above it and the next delta catches it — a walk-end clock would
-        // let mid-walk edits vanish. With no trusted cursor (first run,
-        // healed file, account swap) this is the full walk of old; with
-        // one, every page asks only for what changed since the stamp.
-        $watermark = time();
+        // first dial and pushed back by the skew margin, so an entry
+        // changed while this walk runs — and anything the server stamped
+        // before walk start at all — sits at or above it and the next
+        // delta catches it; a walk-end clock would let mid-walk edits
+        // vanish. The margin (WATERMARK_SKEW_MARGIN_SEC) is the belt for
+        // a host clock running ahead of upstream, whose bare walk-start
+        // stamp could outpace the server's own clock and bury edits below
+        // the watermark. With no trusted cursor (first run, healed file,
+        // account swap) this is the full walk of old; with one, every page
+        // asks only for what changed since the stamp.
+        $watermark = time() - self::WATERMARK_SKEW_MARGIN_SEC;
         $cursor = $this->readSyncCursor();
         $walkCovered = true;
         foreach ($statuses as $index => $status) {
