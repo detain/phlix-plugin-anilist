@@ -13,7 +13,10 @@ parameters:
     # every use-site to class.notFound noise. Stubs are NOT composer-autoloaded
     # (tests/Stub/ has no psr-4 mapping) and are signature mirrors, not mocks;
     # drift between a stub and the host class is a bug in the stub. Posture
-    # follows the phlix-plugin-anidb precedent: stubs cure, zero suppressions.
+    # follows the phlix-plugin-anidb precedent: stubs cure, not suppressions —
+    # there are no inline suppressions in either analysed tree; the 3 entries
+    # in phpstan.baseline.neon are the whole allowance, each attributed to a
+    # concrete site in that file (state re-checked after S-anilist-03).
     # The tests tree is analysed alongside src (S-anilist-03 / finding 045):
     # a 15k-line suite that never sees a type-checker is where double/surface
     # rot hides — the Stub mirror contract is policed at runtime by
