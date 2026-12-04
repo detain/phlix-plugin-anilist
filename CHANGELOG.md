@@ -58,6 +58,33 @@ ever resolvable through the dev channel (default-branch HEAD pin, version
   carries it) may reach a wire — the host contract is now documented at the
   holder (M-ANILIST-11).
 
+
+- **Watchlist walk batches its local-id resolution (phlix-anilist-007).**
+  Each walked page now resolves its DISTINCT MyAnimeList ids once up front
+  instead of dialling the host's single-value `findByMetadataField()` once
+  per entry — a scan that is an unindexed `JSON_EXTRACT` full-table scan on
+  the host, so a worst-case walk (5 statuses x 100 pages x 50 entries) cost
+  ~25k table scans per tick. Repeated ids within a page now cost zero dials;
+  the per-entry inline path is preserved for 4-arg callers.
+- **Set-lookup seam arm.** When the host exposes the batch form
+  `findManyByMetadataField()` — a seam REQUESTED of phlix-server, absent from
+  host master today — one page is answered by a single set dial behind a
+  runtime `method_exists()` probe (deploy-matrix law: probed, never called
+  blind, phlix-anilist-002). A faulting seam is reported once per page and
+  degrades to the per-id fallback; `hostSetLookupByMalIds()` is the protected
+  seam the offline suites drive.
+- **Degrade and miss laws ride the batch.** An old host (pre-bfd4af98) still
+  gets exactly one warning per worker (same latch); genuine misses keep their
+  per-id debug lines; the unwired-repository leg stays silent.
+  REPORT (phlix-server, not executed here): the schema leg — a generated
+  column + index on `metadata_json.mal_id` — plus the set-lookup seam itself
+  are what collapse the walk to one indexed scan per page. The remaining
+  per-scan cost reduction is only provable against a live host
+  (needs-live-environment); correctness and dial-counting are offline-pinned
+  (AniListBatchLocalIdTest, 9 tests: one set dial per page, per-distinct-id
+  fallback counting, cross-page non-memoisation, carried rows, fault/old-host
+  legs, and source pins for the probe + optional-parameter contract).
+
 ### Fixed
 - ANL-2 — single-syncer flock election per tick + 0.7s page-walk pacing (d4dcc45).
 - ANL-12/13/14/21 — public-copy accuracy (anime-only wording, per-worker election clause, favourites-count re-word, sentence-case labels) (c7a0160).
@@ -391,6 +418,147 @@ ever resolvable through the dev channel (default-branch HEAD pin, version
     (`hrtime(true)`) instead of counting nominal 1ms ticks, which understated
     elapsed time on a loaded worker and stretched the real wait by the tick
     overrun factor (M-ANILIST-17).
+
+
+- **HttpClient transport law (phlix-anilist-001, phlix-anilist-023).** The
+  async-only Swoole gate was dead-on-arrival on deployed hosts:
+  `get_class_vars()` reports the *declared* value of
+  `Workerman\Worker::$eventLoopClass`, never the runtime-assigned loop class,
+  so `coroutineRuntimeAvailable()` returned false in production and every
+  AniList request threw "requires a Swoole coroutine runtime". Where the gate
+  did open (Swoole loop selected), https is the regime the host documents as
+  broken (phlix-server `EventLoopTls`): `Swoole\Event` epolls the raw socket
+  while OpenSSL buffers TLS records, so async reads never see bytes and every
+  request false-times out. `sendOnce()` now routes per the host law: blocking
+  cURL is the default transport; the cooperative `Workerman\Http\Client` path
+  is chosen only inside a live Swoole coroutine whose runtime hooks make the
+  1ms tick yield (`SWOOLE_HOOK_SLEEP` checked via
+  `Swoole\Runtime::getHookFlags`, phlix-anilist-023), and never for https
+  under Workerman's Swoole event loop (host branch mirrored via
+  current-value reflection). The cURL transport pins the same TLS law
+  (`CURLOPT_SSL_VERIFYPEER`, `VERIFYHOST=2`, HTTPS-only protocols, no
+  redirect following) and enforces the 8 MiB ceiling streaming. POST body
+  encoding moved into the router (anilist-026 law unchanged). `composer.json`
+  now declares `ext-curl` (the default transport) and suggests `ext-swoole`
+  honestly (async only); README gains a Requirements section.
+- Disclosure for the fold: `composer.lock` was NOT regenerated in-lane
+  (content hash stale vs the new require/suggest keys) — regen at publish time
+  via the normal release ritual.
+
+- fix(anilist): stop-event progress writes no longer dial AniList inline (phlix-anilist-006). `onPlaybackStopped()` now resolves the write locally (config guards + one repository read) and enqueues it onto a bounded, coalesced backlog — one slot per AniList series, newest completed episode wins, cap 100 distinct series with a loud drop warning — drained by a throttled one-shot timer (3s between dials, enrichQueue shape). The probe+mutation ladder (`syncProgressToAniList()`) keeps its inline semantics but now runs only from the drain tick. The shared drain generation makes one `onDisable()` bump end both chains; a stale tick never dials after a disable, and the sync gate is re-read at every tick so a closed gate drops the backlog instead of holding writes hostage. A throwing drain loses only its own entry and the chain continues.
+- fix(anilist): watchlist page pacing can no longer block the worker for ~69s per status walk (phlix-anilist-040). `pageSleep()` keeps the cooperative `Workerman\Timer::sleep()` path for coroutine hosts (full pacing interval, unchanged), but the non-yielding fallback is now bounded to 0.05s per page (worst sleep-induced block ~5s per 100-page status walk, down from ~70s; election-lock holder too) with the degradation announced once per enable cycle through the pacing latch. Cooperative-capability probing and the bounded blocking floor sit behind new protected seam pairs (`cooperativeSleepAvailable()`/`microSleep()`) mirroring the timer-seam test posture; strict rate discipline on non-yielding hosts stays with the transport's 429 ladder.
+- tests: `AniListPluginLifecycleTest` progress test updated to the off-event-path law (event enqueues with zero dials, backlog pinned, direct tick performs the write). New `AniListProgressPacingTest` pins the chain offline: burst coalescing, one-per-tick drain with re-arm, stale-tick-after-disable silence, closed-gate backlog drop, cap drop warning (coalesce still admitted at cap), arm-failure deferral, throwing-drain continuation, and every `pageSleep()` branch including the block cap and once-only degradation latch.
+- docs: class-header and walk docblocks made true — progress write-back joins the never-inline law, the blocking-cURL transport default (phlix-anilist-001) is named as the reason, and the checkpoint yield sentence reflects the bounded fallback.
+
+- Added a shared per-account request-budget ledger: every dial of every chain (enrichment drain, progress ladder, watchlist walk, token-account check) first claims a slot in a flock-guarded, username-keyed ledger file, so all workers and all families of one AniList account compose under the published ~90 req/min instead of each family privately spending the whole budget; per-chain intervals are now floors UNDER the ledger, a starved chain is deferred without popping or billing, a ledger that cannot run is announced once per enable cycle and fails open to the floor intervals (phlix-anilist-011).
+- Replaced the pop-before-work drain law in both chains: an enrichment head or progress entry whose dial throws now stays queued for a bounded number of retries (MAX_DRAIN_ATTEMPTS) with escalating backoff and is only dropped LOUDLY after the bound is exhausted, so a 429-ladder exhaustion no longer loses an event that fired once and was never retried (phlix-anilist-011, curing M-ANILIST-06).
+- syncProgressToAniList now reports PROGRESS_DONE/PROGRESS_FAILED/PROGRESS_DEFERRED outcomes so the drain tick, not the ladder, owns the pop; probe/mutation budget pauses requeue without billing an attempt.
+- Watchlist walk claims the shared budget at every page seam: a positive wait stretches SYNC_PAGE_PACING_SEC pacing, and a starved walk (wait > WALK_BUDGET_WAIT_MAX_SEC) aborts at the page seam like a checkpoint abort instead of holding the election lock while starved.
+- Documented the volatile, best-effort queue semantics in the README: disable/gate-close clears both backlogs, queue caps drop the newest items, a restart loses everything queued, and nothing converges missed items retroactively (phlix-anilist-049).
+- Tests: four new ledger/requeue convictions in AniListDrainGateTest (slot arithmetic incl. the exact %.6F stored value, starvation deferral without pop or attempt billing, bounded loud drop after exhausted retries, once-announced fail-open), three in AniListSyncElectionPacingTest (walk abort at the page seam, wait stretching page pacing, cross-chain spacing composition); old-law drain tests rewritten for the requeue law; every existing plugin factory now overrides budgetSlotPath() to null (ledger-off venue) and parent-private reflection anchors were re-cut to hierarchy walkers.
+
+- fix(anilist): refused-bearer answers now trip an operator-resettable connection circuit instead of re-dialing forever (phlix-anilist-016). 401/403 are classified from the typed HTTP status only (`AniListApi::isAuthFailure()` — the envelope arms carry no status and can never classify as auth, this class's no-prose law honored); every dial call site (pairing check, list pages, MAL lookups, progress probe+save) counts consecutive auth answers, and three of them latch `connection_failed`. While latched the periodic tick and BOTH drain chains stop dialing — drain backlogs drop in the established gate-close posture, later events re-enqueue after a fix — and `getSettingsForSpa()` projects the verdict so the admin UI stops showing "connected" (has_token=true) on a dead token. The only resets are operator actions: a settings save reaching `configure()` and the `onDisable()`/enable cycle clear the latch so the next dial re-proves the connection honestly; a non-auth failure or any answered success resets the pre-trip streak but cannot un-latch. The trip is announced once at warning level carrying the streak count. REPORT ROW: rendering `connection_failed` is host-SPA work outside this repo (phlix-server/phlix-ui admin view).
+- fix(anilist): throwing periodic-sync ticks are counted and a permanent stall is named (phlix-anilist-041). The per-tick warning carries `consecutive_failures`, and the first tick past five announces a named "the watchlist sync is stalled until the cause is fixed" escalation ONCE per episode (warning level, counted — the class's once-per-cycle latch idiom); a completed tick ends the episode.
+- tests: new `AniListAuthCircuitTest` pins the circuit offline through the scripted API double (counted dials as the no-network oracle): trip at three consecutive answers with once-only announcement, dial-silence across all three chains while latched, configure()/onDisable() clears with re-dial, non-auth and success resets (adjacency law), mid-walk once-only trip, the counted stall escalation with episode reset and re-announce, and the typed-status classification table.
+
+- **Performance:** the enrichment drain now walks page-sized id batches. New
+  `AniListApi::getMediaByMalIds()` / `getMediaByIds()` send one paged GraphQL
+  request for up to `MAX_BATCH_IDS` (50) ids via `media(idMal_in:)` /
+  `media(id_in:)`; the drain tick spends exactly ONE dial per page instead of
+  one per queued item (phlix-anilist-017 — the per-item chain needed ~83
+  minutes for a full 5000 backlog at the budget floor).
+- **Performance:** resolved rows are carried through the write paths. The
+  drain hands the metadata blob it already read into the enrichment apply,
+  and the watchlist resolve hands its hydrated row to the writer
+  (`updateMediaItemMetadata()` gained an explicit carried-metadata parameter;
+  `resolveMediaItemRowByMalId()` now returns the row, replacing the id-only
+  `resolveMediaItemIdByMalId()`). The hydrate-discard-refetch triple round
+  trip per enriched entry is one DB read (phlix-anilist-018).
+- **Fixed:** a failed batch page no longer laundered a transport/API fault
+  into per-item "no entry found" misses. A thrown page is no answer: every
+  carried item stays queued with its attempt billed, nothing is memoized, and
+  the existing bounded-retry / loud-drop law runs unchanged (ANL-009).
+- Admission is explicit: non-integer id members and beyond-a-page lists throw;
+  an empty list never dials. Single-id lookups keep their documented
+  not-found-to-null answers.
+
+- Watchlist delta sync: elected walks now dial `updated_at_ge` from a per-account
+  watermark file (private, identity-bound to username+token), advance it only after
+  a fully-covered pass, and fall back to the full walk on account change or any
+  doubt about the stored file — replacing the every-tick five-status full re-walk
+  once a clean baseline exists; the stored watermark keeps a five-minute host-clock
+  skew margin so a forward-skewed clock cannot bury edits below it, and the store
+  re-asserts the private file mode so an externally chmod-ed cursor heals on the
+  next clean pass instead of silently disarming the delta [phlix-anilist-019]
+
+- **Performance:** the per-drain-cycle `mal_id` lookup memo (M-ANILIST-15) held
+  the whole raw AniList entry — nested `title` / `coverImage` /
+  `nextAiringEpisode` fragments and every `MEDIA_FIELDS` byte beyond what the
+  consumers read — for each id a cycle resolved, up to a full backlog of
+  distinct series (tens of MB, phlix-anilist-046). Both write sites now
+  memoize `buildMetadataFromEntry()`'s output: the capped, scrubbed projection
+  the writer persists, keyed by `mal_id`, `null` still a definitive not-found.
+- Semantics preserved: `array_key_exists` memo hits resolve queued items
+  without any dial exactly as before, transient failures are still never
+  memoized, and the empty-queue cycle reset is untouched.
+  `lookupAniListEntry()` is renamed `lookupAniListMetadata()` to match what it
+  now returns (the projection, so `enrichMediaItem()` no longer rebuilds it);
+  `anilistIdFromMemo()` reads the projection's `anilist_id` instead of the raw
+  `id` key.
+- **Tests:** the batch-drain memo law is pinned shape-first: after a batched
+  page the memoized answer carries `anilist_id` / `mal_id` / `title_romaji`
+  and never a raw `id` / `idMal` / `title` / `coverImage` key (red-first on the
+  pre-fix source). Existing memo-hit, mal-fallback, sync-progress and lifecycle
+  seeds rotate to the projection shape; assertions unchanged.
+
+- Election lock hardened (phlix-anilist-027): the per-tick single-syncer flock moved from a world-visible predictable `/tmp` name into a `0700` per-UID `phlix-anilist-<uid>` directory with `0600` lockfiles, an optional `PHLIX_ANILIST_LOCK_SALT` path segment (set once host-wide so forked workers agree), and owner/mode verification before flocking — a planted or permissive file is now refused loudly instead of granting silent sync suppression or invisibly multiplying requests.
+- Election failure policy is now branch-distinguishing and visible: losing to a live sibling stays a quiet debug skip; an unusable election path warns once per enable cycle naming the directory (fail-open default kept) and honors `PHLIX_ANILIST_ELECTION_FAIL_CLOSED=1` to skip ticks instead.
+- Lock lifecycle (phlix-anilist-053): the lockfile unlinks itself at every release (while still holding the flock barrier) and `onDisable()` sweeps residue — zero between-tick leftovers; README gained an "Election lock" operator section and an "Uninstall & cleanup" section documenting the retained `anilist_*` metadata keys and the self-cleaning temp namespace.
+- Tests: election pins moved onto an offline temp-fs seam (`syncLockDir()` override) and cover the false-vs-null branch split — fail-open proceeds with exactly one warning per cycle, fail-closed skips, a foreign-mode plant is refused before flocking, release/disable leave no residue, and the salt only extends the per-UID directory digest-named.
+
+- Watchlist write-back on a host predating the metadata lookup hook (pre-phlix-server bfd4af98) now logs ONE warning per worker when the skip first fires instead of a debug line per list entry; genuine "no local item carries this MAL id" misses stay per-entry debug with an honest message. Latch clears on disable; protected hostHasMetadataLookup() seam makes the degrade testable offline (phlix-anilist-020).
+- README/plugin.json: per-feature host-requirement statement for the sync write-back leg (no release tag through v1.2.3 carries bfd4af98; phlix_min_server_version stays 1.2.0 until the first tagged release that does — bump leg held per plan).
+
+- **AniList username/token pairing guard (phlix-anilist-022, medium)** — list
+  sync read whichever username the settings carried (the GraphQL `userName`
+  argument — any token can read any public list) while progress writes followed
+  the token's OWNER account, so a typo'd or foreign name pulled a stranger's
+  list into the local library while playback writes silently landed on the real
+  account — split-brain. The plugin now verifies the pairing with one `Viewer`
+  query per client (case-insensitively, mirroring upstream `userName`
+  resolution) before either sync path runs, and refuses the walk or the
+  write-back on mismatch, on an unauthenticated/no-answer token, and on
+  transport failure — loudly logged, re-checked on the next path rather than
+  latched on refusal, and reset whenever the client is rebuilt (configure) or
+  disabled. The Viewer projection is pinned against the recorded live
+  introspection (tests/Fixtures/anilist-viewer-schema.json).
+
+- No wire changes, no new settings keys, no storage changes.
+- Test-side collateral only: five sync-path doubles in the plugin tests grew a
+  Viewer answer matching their settings username (they never received that
+  dial before); the SyncProgress transport recorder answers Viewer requests
+  without consuming its response queue — the first guard-red run exposed two
+  write-path assertions that had gone vacuous, and the interception restored
+  their teeth.
+
+- Loud diagnostics at the dirty-paste settings boundary: `AniListSettings::fromArray()` now accepts an optional PSR-3 logger and `AniListPlugin::configure()` passes its own, so a pasted `access_token` or `username` that the parse boundary refuses (dirty paste or non-string) emits exactly one warning per settings change instead of failing silently while the admin UI still shows the pasted value. The warning lines are content-free — they carry only the refused value's byte length or PHP type, never the bearer secret or a log-injection payload. Blank/absent values stay silent (that is the documented "unconfigured" state), and callers that pass no logger keep the pre-existing silent-parse behavior (phlix-anilist-024).
+- README gains a Troubleshooting section covering the three operational failure shapes an admin sees without an explanation — a dirty paste refused at the settings boundary (symptom: `has_token: false` despite a filled field; the warning line names it), a roughly-one-year personal-access-token expiry with no OAuth and no host-side renewal (symptom: periodic `AniList: periodic sync failed` warnings on a token that still looks configured; cure is a fresh token paste), and the rate-limit give-up ladder (AniList's ~90 req/min shared budget vs. the plugin's 1 s enrichment throttle, 0.7 s sync page pacing, single elected syncer per tick, and a 429 retry budget of three — `Retry-After` honored clamped to 1-60 s, else 2/4/8 s backoff — after which the request gives up loudly and the next scheduled tick retries).
+
+- HttpClient::sendOnce() now encodes the POST body at the boundary and fails loud: an invalid-UTF-8 payload used to make json_encode return false, the `(string)` cast turned it into an empty body, and the request was dispatched anyway (opaque upstream GraphQL parse error hiding the real fault). The encode + is_string guard runs before any vendor client / connection-pool construction, throwing AniListApiException naming the encode error and refusing the empty dispatch (phlix-anilist-026).
+- remoteJsonForLog() projections pass through the shared printableForLog() scrub instead of the raw cap: json_encode escapes most C0 controls but leaves DEL (0x7F) raw in its output, so the encoded form now gets the full control/bidi scrub, line-break strip, and 200-char cap; usernameForLog() delegates to the same projector (phlix-anilist-035).
+- The "no external ID found for media item" debug line no longer logs the raw filesystem-derived item name; it goes through printableForLog() like the remote fields (phlix-anilist-039).
+
+- Public-API pagination inputs are clamped at both ends: `searchAnime()`, `searchManga()`, `getUserAnimeList()` and `getUserMangaList()` now send `max(1, $page)` and `max(1, min($perPage, 50))`, so 0/negative values can no longer ride into the GraphQL variables (previously perPage carried only the 50 ceiling and page was unguarded) (phlix-anilist-037).
+- The client guards its own username admission: `getUserAnimeList()`/`getUserMangaList()` refuse, loudly before dispatch, any non-empty username the `AniListSettings` parse boundary would not store verbatim (sanitize-and-compare through the boundary — one pattern, no private copy in the client); `""` remains the documented no-username arm (phlix-anilist-038).
+
+- Removal convergence for deleted upstream entries (phlix-anilist-050): a fully covered FULL watchlist walk now retracts the mirrored `anilist_status` on rows whose AniList/MAL identities the walk never witnessed; delta, capped and faulted walks never sweep (absence proves nothing), identity and score fields are retained, and hosts without the metadata set-lookup seam degrade behind a once-per-cycle warning until the requested `findManyByMetadataField` seam lands. The clear-keys merge arm makes an explicitly named key the only way a write deletes anything. [S-anilist-37]
+
+- Progress writes no longer require prior enrichment to have stamped `anilist_id`: a stop event whose item carries a `mal_id` now resolves the AniList media id from the per-cycle lookup memo (a pure local read — the event path still never dials AniList, phlix-anilist-006). Both the fallback-proceeds and the eventual skip are logged at warning level; the skip was a silent debug line before, so progress lost to an unmapped item was invisible (phlix-anilist-051). README spells out the full stop-write requirement chain (reached end + episode type + integer episode_number + resolvable media id).
+
+- Fixed the enrichment drain chain ignoring the `auto_match` toggle mid-backlog: the setting was enforced only at enqueue, so a configure() that turned auto-match OFF while a drain tick was outstanding kept dialing AniList and writing metadata for the whole queued backlog. Every drain tick now re-reads the toggle (the master-enable posture): the outstanding tick ends the chain, drops the backlog, and never re-arms (phlix-anilist-010)
+- Clamped the progress mutation paths: an episode number below 1 is now refused loudly at queue admission (a 0/negative number on a completed stop is corrupt metadata, and SaveMediaListEntry persists whatever it receives — the old unclamped path let such values clobber real remote progress), and the API layer floors the wire at 1 as a belt; a failed monotonic-guard probe no longer falls through to a blind save — remote state unknown means nothing is written, and the next stop of the same series re-enqueues so a transient probe fault self-heals (phlix-anilist-055)
+
+- docs: README/plugin.json admin-facing prose pass — settings table split into a spec table with a Required/Tier semantics legend and per-setting descriptions mirroring plugin.json; mal_id provenance section added (who populates the key, fresh-library behavior); the pre-bfd4af98 write-back skip sentence rewritten to read unambiguously; the gate paragraph's dangling "behave the same way" clause completed; "sync/matching" slash-jargon replaced with plain wording on both surfaces; all six settings descriptions carry a consistent "Optional; default X" tail; username copy rewritten on both surfaces; sync_interval_minutes wording converged to one mirrored sentence in README and plugin.json; "Auto-match"/"Automatically match" drift unified; long lines wrapped (no README line exceeds 120 chars); new Attribution & AniList terms section (trademark, independent-consumer status, live-ToS-review operator duty) [S-anilist-43] (phlix-anilist-052, -057, -059, -060, -061, -063, -064, -065, -066, -067, -068)
 
 ### Added
 - This CHANGELOG (`anilist minors` docs-truth batch).
