@@ -119,7 +119,7 @@ final class AniListManifestTruthTest extends TestCase
             }
 
             if (($package['name'] ?? null) === 'detain/phlix-shared') {
-                $this->assertSame('v0.54.0', $package['version'] ?? null, 'the tracked lock must carry the estate-current shared era');
+                $this->assertSame('v0.60.0', $package['version'] ?? null, 'the tracked lock must carry the estate-current shared era');
             }
         }
     }
