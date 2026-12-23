@@ -437,43 +437,64 @@ class HttpClient implements HttpClientInterface
         $parsedHost = parse_url($url, PHP_URL_HOST);
         $hostKey = is_string($parsedHost) && $parsedHost !== '' ? $parsedHost : $url;
 
-        if (!isset($this->vendorClients[$hostKey])) {
-            $client = new \Workerman\Http\Client([
-                'timeout' => (int) self::MAX_WAIT_SEC,
-                'context' => self::strictTlsContext($url),
-            ]);
-            $this->vendorClients[$hostKey] = $client;
+        // The whole start leg — vendor client construction and the dispatch
+        // handoff — runs under the typed contract (anilist-023): a
+        // workerman/http-client throw for a bad URL or a closed loop used to
+        // escape as a vendor exception, breaking the documented
+        // @throws AniListApiException surface every caller programs against.
+        // The await leg already scrubs vendor prose through
+        // safeErrorBodySnippet(); the start leg now does the same, chained.
+        try {
+            if (!isset($this->vendorClients[$hostKey])) {
+                $client = new \Workerman\Http\Client([
+                    'timeout' => (int) self::MAX_WAIT_SEC,
+                    'context' => self::strictTlsContext($url),
+                ]);
+                $this->vendorClients[$hostKey] = $client;
+            }
+
+            $client = $this->vendorClients[$hostKey];
+
+            $options = [
+                'method' => $method,
+                'headers' => $headers,
+                'success' => function ($response) use (&$state): void {
+                    $state['status'] = (int) $response->getStatusCode();
+                    $state['body'] = (string) $response->getBody();
+                    $retryAfter = $response->getHeaderLine('Retry-After');
+                    // The vendor surface is untyped here (mixed); narrow the
+                    // header value to a string or null before storing.
+                    $state['retry_after'] = is_string($retryAfter) === true && $retryAfter !== ''
+                        ? $retryAfter
+                        : null;
+                    $state['done'] = true;
+                },
+                'error' => function ($error) use (&$state): void {
+                    $state['error'] = is_object($error) === true && method_exists($error, 'getMessage') === true
+                        ? $error->getMessage()
+                        : (is_scalar($error) === true ? (string) $error : 'unknown transport error');
+                    $state['done'] = true;
+                },
+            ];
+
+            if ($requestBody !== null) {
+                $options['data'] = $requestBody;
+            }
+
+            $client->request($url, $options);
+        } catch (AniListApiException $typed) {
+            // Our own refusals (e.g. strictTlsContext's no-parseable-host
+            // gate) are already typed: they surface as thrown, never
+            // re-wrapped.
+            throw $typed;
+        } catch (\Throwable $startFault) {
+            throw new AniListApiException(
+                'AniList HTTP async start failed: ' . self::safeErrorBodySnippet($startFault->getMessage()),
+                null,
+                false,
+                $startFault,
+            );
         }
-
-        $client = $this->vendorClients[$hostKey];
-
-        $options = [
-            'method' => $method,
-            'headers' => $headers,
-            'success' => function ($response) use (&$state): void {
-                $state['status'] = (int) $response->getStatusCode();
-                $state['body'] = (string) $response->getBody();
-                $retryAfter = $response->getHeaderLine('Retry-After');
-                // The vendor surface is untyped here (mixed); narrow the
-                // header value to a string or null before storing.
-                $state['retry_after'] = is_string($retryAfter) === true && $retryAfter !== ''
-                    ? $retryAfter
-                    : null;
-                $state['done'] = true;
-            },
-            'error' => function ($error) use (&$state): void {
-                $state['error'] = is_object($error) === true && method_exists($error, 'getMessage') === true
-                    ? $error->getMessage()
-                    : (is_scalar($error) === true ? (string) $error : 'unknown transport error');
-                $state['done'] = true;
-            },
-        ];
-
-        if ($requestBody !== null) {
-            $options['data'] = $requestBody;
-        }
-
-        $client->request($url, $options);
 
         // Cooperative wait — yields to the event loop so other tasks proceed.
         // The budget is measured against monotonic wall time, not a count of
@@ -637,7 +658,15 @@ class HttpClient implements HttpClientInterface
         }
 
         if ($transferred === false || $error !== '') {
-            throw new AniListApiException('AniList HTTP transport error (cURL): ' . $error);
+            // libcurl echoes request bytes and proxy prose into its error
+            // string: remote-influenced text, so it passes the same
+            // scrub-and-cap the async twin applies at its throw site
+            // (anilist-022). An empty error lands on the
+            // '(no printable body)' placeholder instead of the degenerate
+            // '(): ' tail.
+            throw new AniListApiException(
+                'AniList HTTP transport error (cURL): ' . self::safeErrorBodySnippet($error)
+            );
         }
 
         return [

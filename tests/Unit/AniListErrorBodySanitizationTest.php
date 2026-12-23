@@ -18,6 +18,14 @@
  *   a stable sort and a loud capped backstop, not just page 1 x 50.
  * - M-ANILIST-06 (majors): one drain-timer tick can never strand the queue —
  *   a throwing item is logged, dropped, and the walk re-arms.
+ * - anilist-022 (minors): the blocking-cURL transport error text passes the
+ *   same scrub-and-cap the async twin already applies.
+ * - anilist-023 (minors): a vendor throw on the async START leg (client
+ *   construction, dispatch handoff) surfaces as AniListApiException with the
+ *   fault chained, never as a raw vendor exception; our own typed refusals
+ *   pass through the wrap unchanged.
+ * - anilist-039 (minors): toggleFavorite()'s invalid-media-type rejection
+ *   scrubs the caller-supplied $mediaType out of the message.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -36,6 +44,40 @@ use Phlix\Plugins\Metadata\AniList\HttpClient;
 use Phlix\Plugins\Metadata\AniList\HttpClientInterface;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
+
+/**
+ * Stands in for a memoized \Workerman\Http\Client whose dispatch handoff
+ * throws a vendor fault carrying hostile prose — the situation anilist-023
+ * covers. Seeded directly into HttpClient::$vendorClients so the test rides
+ * the real async start leg regardless of which fake (if any) another suite
+ * file has aliased onto the vendor class name in this process.
+ */
+final class ThrowingAsyncStartDouble
+{
+    /** @param array<string, mixed> $options */
+    public function request(string $url, array $options = []): void
+    {
+        throw new \RuntimeException("vendor dial fault\x1b[31m\n forged");
+    }
+}
+
+/**
+ * Stands in for a memoized \Workerman\Http\Client whose dispatch handoff
+ * raises OUR typed refusal (the AniListApiException strictTlsContext()
+ * throws on a host-less URL). Seeded into HttpClient::$vendorClients so the
+ * pass-through arm is exercised without a process-wide class_alias — the
+ * suites owning the vendor name (TLS, request-encode) keep their own fakes.
+ */
+final class TypedRefusalStartDouble
+{
+    /** @param array<string, mixed> $options */
+    public function request(string $url, array $options = []): void
+    {
+        throw new AniListApiException(
+            'AniList HTTP transport error: refusing to dial a URL with no parseable host'
+        );
+    }
+}
 
 final class AniListErrorBodySanitizationTest extends TestCase
 {
@@ -427,6 +469,247 @@ final class AniListErrorBodySanitizationTest extends TestCase
         $this->assertTrue(
             $logger->hasRecord('debug', 'timer unavailable'),
             'the tick must ATTEMPT re-arm while backlog remains'
+        );
+    }
+
+    // ------------------------------------------------ anilist-022 (minors) --
+
+    public function testCurlTransportErrorTextPassesTheSharedScrubAndCap(): void
+    {
+        // anilist-022: curl_error() text is remote/host-influenced — libcurl
+        // echoes the dial target into its resolve errors and a hostile
+        // proxy's string rides the same channel — so the throw site must
+        // apply the exact scrub-and-cap the async twin already does. Pinned
+        // structurally (the call shape at the site, parity with the async
+        // regex pin in AniListPeriodicSyncTest) and behaviorally (a real
+        // dial failure must surface as one printable bounded line).
+        $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        self::assertSame(
+            1,
+            preg_match(
+                '/throw new AniListApiException\(\s*'
+                . "'AniList HTTP transport error \\(cURL\\): ' \\. self::safeErrorBodySnippet\\(/",
+                $src
+            ),
+            'the cURL throw site must scrub-and-cap through the shared helper'
+        );
+
+        $client = new class extends HttpClient {
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return false; // blocking transport — the shipped default
+            }
+
+            /** @return array{status: int, body: string, retry_after: string|null} */
+            public function dial(string $url): array
+            {
+                return $this->sendOnce('GET', $url, [], []);
+            }
+        };
+
+        $prefix = 'AniList HTTP transport error (cURL): ';
+
+        // Hostile string #1: ANSI + newline soup in the dial target. Whatever
+        // libcurl answers, the typed message must arrive as one printable
+        // line — never raw bytes, never the degenerate '(): ' tail.
+        try {
+            $client->dial("https://evil.invalid/\x1b[31m\nforged entry");
+            self::fail('expected AniListApiException for an undialable host');
+        } catch (AniListApiException $e) {
+            $message = $e->getMessage();
+        }
+
+        self::assertStringStartsWith($prefix, $message);
+        self::assertStringNotContainsString("\n", $message, 'newline in a logged message forges log entries');
+        self::assertStringNotContainsString("\x1b", $message, 'ANSI escapes poison terminal log viewers');
+        self::hasNoControlCharacters($message);
+        self::assertNotSame($prefix, $message, 'an empty error must land on the placeholder, not a bare tail');
+        self::assertLessThanOrEqual(
+            strlen($prefix) + 500 + strlen('[truncated]'),
+            strlen($message),
+            'the excerpt must respect the 500-character ceiling'
+        );
+
+        // Hostile string #2: the echo path. A clean oversized host is copied
+        // verbatim into libcurl's resolve error; the scrub keeps it as
+        // printable prose and the cap keeps it bounded.
+        try {
+            $client->dial('https://' . str_repeat('evil-proxy-soup', 60) . '.invalid/');
+            self::fail('expected AniListApiException for an unresolvable host');
+        } catch (AniListApiException $e) {
+            $message = $e->getMessage();
+        }
+
+        self::assertStringStartsWith($prefix, $message);
+        self::assertStringContainsString('Could not resolve host', $message, 'clean transport prose must survive the scrub');
+        self::hasNoControlCharacters($message);
+        self::assertLessThanOrEqual(
+            strlen($prefix) + 500 + strlen('[truncated]'),
+            strlen($message)
+        );
+    }
+
+    // ------------------------------------------------ anilist-023 (minors) --
+
+    public function testAsyncStartLegVendorThrowSurfacesTypedAndChained(): void
+    {
+        // anilist-023: the vendor client construction AND the dispatch
+        // handoff must sit inside the start-leg try (structural pin), and a
+        // throw there must surface as AniListApiException carrying scrubbed
+        // vendor prose with the original fault chained (behavioral pin driven
+        // through the dispatch leg by seeding the memoized-client map with a
+        // throwing double — no dependence on which fake, if any, holds the
+        // vendor class name in this process).
+        $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        $try = strpos($src, 'try {');
+        $construct = strpos($src, 'new \\Workerman\\Http\\Client([');
+        $dispatch = strpos($src, '$client->request($url, $options);');
+        $catch = strpos($src, 'catch (\\Throwable $startFault)');
+
+        self::assertIsInt($try, 'the start leg must open a try block');
+        self::assertIsInt($construct, 'the vendor construction site must exist');
+        self::assertIsInt($dispatch, 'the dispatch handoff site must exist');
+        self::assertIsInt($catch, 'the typed wrap must catch the start fault');
+        self::assertGreaterThan($try, $construct, 'vendor client construction must sit inside the try');
+        self::assertGreaterThan($try, $dispatch, 'the dispatch handoff must sit inside the try');
+        self::assertGreaterThan($dispatch, $catch, 'the catch must close the start leg');
+
+        $client = new class extends HttpClient {
+            protected function tick(): void
+            {
+            }
+        };
+
+        $map = new \ReflectionProperty(HttpClient::class, 'vendorClients');
+        $map->setValue($client, ['graphql.anilist.co' => new ThrowingAsyncStartDouble()]);
+
+        $async = new \ReflectionMethod(HttpClient::class, 'sendOnceAsync');
+        try {
+            $async->invoke($client, 'GET', 'https://graphql.anilist.co', null, []);
+            self::fail('expected AniListApiException when the vendor start leg throws');
+        } catch (AniListApiException $e) {
+            self::assertStringStartsWith('AniList HTTP async start failed: ', $e->getMessage());
+            self::assertStringContainsString('vendor dial fault', $e->getMessage(), 'the cause must stay readable');
+            self::assertStringNotContainsString("\n", $e->getMessage());
+            self::assertStringNotContainsString("\x1b", $e->getMessage());
+            self::hasNoControlCharacters($e->getMessage());
+            $previous = $e->getPrevious();
+            self::assertInstanceOf(\RuntimeException::class, $previous);
+            self::assertSame(
+                "vendor dial fault\x1b[31m\n forged",
+                $previous->getMessage(),
+                'the raw vendor fault stays chained for debugging; only the message is scrubbed'
+            );
+        }
+    }
+
+    public function testTypedStartRefusalPassesThroughTheWrapUnchanged(): void
+    {
+        // The wrap must not launder our OWN typed refusals: strictTlsContext()
+        // raises AniListApiException from inside the try block (pinned
+        // structurally below), and the AniListApiException catch arm rethrows
+        // it verbatim ahead of the \Throwable arm. Pinned behaviorally by
+        // seeding the memoized-client map with a double that throws the same
+        // typed refusal at the dispatch handoff — the identical arm, and no
+        // process-wide class_alias that would strand the other suites' fakes
+        // (binding the vendor name here once deadlocked the whole battery:
+        // every TLS/encode test then waited out the 30 s cooperative budget
+        // against the wrong double).
+        $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        $try = strpos($src, 'try {');
+        $tlsContext = strpos($src, "'context' => self::strictTlsContext(\$url),");
+        $catch = strpos($src, 'catch (\\Throwable $startFault)');
+
+        self::assertIsInt($try, 'the start leg must open a try block');
+        self::assertIsInt($tlsContext, 'the strict-context call site must exist');
+        self::assertIsInt($catch, 'the typed wrap must catch the start fault');
+        self::assertGreaterThan($try, $tlsContext, 'the strict-context refusal must sit inside the try');
+        self::assertGreaterThan($tlsContext, $catch, 'the catch must close the start leg');
+
+        $client = new class extends HttpClient {
+            protected function tick(): void
+            {
+            }
+        };
+
+        $map = new \ReflectionProperty(HttpClient::class, 'vendorClients');
+        $map->setValue($client, ['graphql.anilist.co' => new TypedRefusalStartDouble()]);
+
+        $async = new \ReflectionMethod(HttpClient::class, 'sendOnceAsync');
+        try {
+            $async->invoke($client, 'GET', 'https://graphql.anilist.co', null, []);
+            self::fail('expected the typed no-parseable-host refusal');
+        } catch (AniListApiException $e) {
+            self::assertSame(
+                'AniList HTTP transport error: refusing to dial a URL with no parseable host',
+                $e->getMessage(),
+                'a typed refusal must surface exactly as thrown'
+            );
+            self::assertStringNotContainsString(
+                'async start failed',
+                $e->getMessage(),
+                'a typed refusal must never be re-wrapped in the generic start prose'
+            );
+            self::assertNull($e->getPrevious(), 'the rethrow is the original exception, not a fresh wrap');
+        }
+    }
+
+    // ------------------------------------------------ anilist-039 (minors) --
+
+    public function testToggleFavoriteRejectionScrubsTheCallerSuppliedMediaType(): void
+    {
+        // anilist-039: $mediaType is caller-supplied and rides into a log
+        // line via the exception message; the rejection must carry it only
+        // as the shared scrubbed, capped excerpt.
+        $http = new class implements HttpClientInterface {
+            /**
+             * @param array<string, mixed> $data
+             * @param array<string, string> $headers
+             */
+            public function post(string $url, array $data, array $headers = []): array
+            {
+                self::fail('the refusal must happen before any request is dialed');
+            }
+
+            /**
+             * @param array<string, mixed> $params
+             * @param array<string, string> $headers
+             */
+            public function get(string $url, array $params = [], array $headers = []): array
+            {
+                self::fail('the refusal must happen before any request is dialed');
+            }
+        };
+        $api = new AniListApi($http, 'token', new NullLogger());
+
+        $hostile = "ANIM\x1b[31mE\n\u{202E}" . str_repeat('Z', 700);
+
+        try {
+            $api->toggleFavorite(42, $hostile);
+            self::fail('expected InvalidArgumentException for an unroutable media type');
+        } catch (\InvalidArgumentException $e) {
+            $message = $e->getMessage();
+        }
+
+        $prefix = 'toggleFavorite() routes the media id to animeId or mangaId; '
+            . '$mediaType must be ANIME or MANGA, got: ';
+
+        self::assertStringStartsWith($prefix, $message);
+        self::assertStringNotContainsString("\n", $message, 'newline in a logged message forges log entries');
+        self::assertStringNotContainsString("\x1b", $message, 'ANSI escapes poison terminal log viewers');
+        self::assertStringNotContainsString("\u{202E}", $message, 'bidi overrides spoof line readers');
+        self::hasNoControlCharacters($message);
+        // The printable skeleton survives, collapsed onto one line: the
+        // control bytes are gone, their printable neighbors are not.
+        self::assertStringContainsString('got: ANIM [31mE ', $message);
+        self::assertStringEndsWith('[truncated]', $message, 'a capped caller string must say so');
+        self::assertLessThanOrEqual(
+            strlen($prefix) + 500 + strlen('[truncated]'),
+            strlen($message),
+            'the excerpt must respect the 500-character ceiling'
         );
     }
 

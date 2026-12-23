@@ -1150,8 +1150,12 @@ class AniListApi
             'ANIME' => 'animeId',
             'MANGA' => 'mangaId',
             default => throw new \InvalidArgumentException(
+                // Caller-supplied text is untrusted input on the way into a
+                // log line: it rides the shared scrub-and-cap so control
+                // bytes never reach the log stream (anilist-039).
                 'toggleFavorite() routes the media id to animeId or mangaId; '
-                . '$mediaType must be ANIME or MANGA, got: ' . $mediaType
+                . '$mediaType must be ANIME or MANGA, got: '
+                . HttpClient::safeErrorBodySnippet($mediaType)
             ),
         };
 
