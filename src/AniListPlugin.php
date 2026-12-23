@@ -259,6 +259,35 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const MAX_STORED_URL_BYTES = 2048;
 
     /**
+     * Lowest remote `FuzzyDate.year` this plugin will store (inclusive).
+     *
+     * FuzzyDate.year is a plain GraphQL Int, so `is_int()` says nothing about
+     * whether the value is a year at all: a degenerate feed can post 999999999
+     * or -500 and have it ride into the projection, where downstream date
+     * construction reads it. AniList titles live in the modern era and the
+     * window is generous on both sides, so anything outside it is noise, not
+     * data (phlix-anilist-025).
+     */
+    private const MIN_STORED_DATE_YEAR = 1900;
+
+    /**
+     * Highest remote `FuzzyDate.year` this plugin will store (inclusive).
+     *
+     * The ceiling sits past any scheduled release so the guard rejects junk
+     * rather than legitimate future-dated entries.
+     */
+    private const MAX_STORED_DATE_YEAR = 2100;
+
+    /**
+     * Highest remote `airingAt` this plugin will store (inclusive).
+     *
+     * airingAt is a Unix timestamp in seconds and 2^31-1 is the largest value
+     * every consumer of it can represent; a negative or wider int is not a
+     * timestamp this plugin will vouch for (phlix-anilist-025).
+     */
+    private const MAX_STORED_AIRING_AT = 2147483647;
+
+    /**
      * Environment variable adding an unpredictable salt segment to the
      * election-lock PATH (phlix-anilist-027).
      *
@@ -2156,7 +2185,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Accepted: an array whose `year`/`month`/`day` sub-keys are each int or
      * null (AniList sends partial dates with null components). A string, a
      * non-array blob, or non-int components are contract violations: the field
-     * is logged away and stored as null, never raw.
+     * is logged away and stored as null, never raw. A present `year` must
+     * also lie inside the plausible-era window: `is_int()` alone let
+     * 999999999 through, and a year outside it is noise no date consumer
+     * downstream can build (phlix-anilist-025).
      *
      * @param mixed $value Raw remote `startDate`/`endDate` value
      * @param string $field Field name for the debug log
@@ -2174,7 +2206,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                 && (is_int($month) || $month === null)
                 && (is_int($day) || $day === null);
 
-            if ($componentsValid === true && ($year !== null || $month !== null || $day !== null)) {
+            $yearInBounds = $year === null
+                || ($year >= self::MIN_STORED_DATE_YEAR && $year <= self::MAX_STORED_DATE_YEAR);
+
+            if ($componentsValid === true && $yearInBounds === true
+                && ($year !== null || $month !== null || $day !== null)) {
                 return ['year' => $year, 'month' => $month, 'day' => $day];
             }
         }
@@ -2191,6 +2227,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * The queries fetch exactly `{ episode airingAt }`; anything else arriving
      * under that key is a contract violation and is dropped, not stored.
+     * `airingAt` is additionally clamped to a representable Unix timestamp:
+     * a negative or above-2^31-1 int passes is_int() but is not an airing
+     * time any consumer can format (phlix-anilist-025).
      *
      * @param mixed $value Raw remote `nextAiringEpisode` value
      *
@@ -2202,7 +2241,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             $episode = $value['episode'] ?? null;
             $airingAt = $value['airingAt'] ?? null;
 
-            if (is_int($episode) === true && is_int($airingAt) === true) {
+            if (is_int($episode) === true && is_int($airingAt) === true
+                && $airingAt >= 0 && $airingAt <= self::MAX_STORED_AIRING_AT) {
                 return ['episode' => $episode, 'airingAt' => $airingAt];
             }
         }

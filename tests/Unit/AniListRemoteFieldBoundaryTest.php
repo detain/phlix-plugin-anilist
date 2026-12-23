@@ -219,6 +219,83 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
         $this->assertNull($meta['next_airing_episode']);
     }
 
+    // ---------------------------------------------------------------
+    // S-anilist-011 / phlix-anilist-025 — remote numerics clamped:
+    // year 1900..2100, airingAt 0..2^31-1
+    // ---------------------------------------------------------------
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function outOfBoundsYearProvider(): array
+    {
+        return [
+            'nine-digit junk year' => [999999999],
+            'one below the window' => [1899],
+            'one above the window' => [2101],
+            'negative year' => [-500],
+            'PHP_INT_MAX year' => [\PHP_INT_MAX],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('outOfBoundsYearProvider')]
+    public function testOutOfBoundsYearsAreRejectedToNull(int $year): void
+    {
+        // is_int() alone accepted these: a 9-digit or negative "year" is
+        // not a date and must not reach the projection (anilist-025).
+        $meta = $this->buildMetadata([
+            'id' => 1,
+            'startDate' => ['year' => $year, 'month' => 1, 'day' => 1],
+        ]);
+
+        $this->assertNull($meta['start_date']);
+    }
+
+    public function testYearsAtTheWindowBoundsSurvive(): void
+    {
+        foreach ([1900, 2100] as $year) {
+            $meta = $this->buildMetadata(['id' => 1, 'startDate' => ['year' => $year]]);
+
+            $this->assertSame(['year' => $year, 'month' => null, 'day' => null], $meta['start_date'], $year . ' is inside the window');
+        }
+    }
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function outOfBoundsAiringAtProvider(): array
+    {
+        return [
+            'negative timestamp' => [-1],
+            'far-negative timestamp' => [-1700000000],
+            'one above the int32 ceiling' => [2147483648],
+            'PHP_INT_MAX timestamp' => [\PHP_INT_MAX],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('outOfBoundsAiringAtProvider')]
+    public function testOutOfBoundsAiringAtIsRejectedToNull(int $airingAt): void
+    {
+        $meta = $this->buildMetadata([
+            'id' => 1,
+            'nextAiringEpisode' => ['episode' => 5, 'airingAt' => $airingAt],
+        ]);
+
+        $this->assertNull($meta['next_airing_episode']);
+    }
+
+    public function testAiringAtWithinTheInt32WindowSurvives(): void
+    {
+        foreach ([0, 2147483647] as $airingAt) {
+            $meta = $this->buildMetadata([
+                'id' => 1,
+                'nextAiringEpisode' => ['episode' => 5, 'airingAt' => $airingAt],
+            ]);
+
+            $this->assertSame(['episode' => 5, 'airingAt' => $airingAt], $meta['next_airing_episode'], (string) $airingAt . ' is inside the window');
+        }
+    }
+
     public function testControlAndBidiCharactersAreScrubbedFromStoredTitles(): void
     {
         $meta = $this->buildMetadata([
