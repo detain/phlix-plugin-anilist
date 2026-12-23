@@ -4018,6 +4018,36 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * Guard the remote score at the watchlist write boundary (S-anilist-008).
+     *
+     * MediaList.score is a Float and a degenerate feed can carry numerics
+     * no JSON consumer survives: json_decode('1e999') answers INF, and both
+     * INF and NAN pass is_float() — yet json_encode() REFUSES them by
+     * default, so one stored non-finite score poisons the WHOLE merged
+     * metadata blob and every later read of the item fails, not just the
+     * score. Every AniList ScoreFormat caps at or below the POINT_100
+     * scale, so a finite value outside [0, 100] cannot be a score in any
+     * format either. Null is the only safe answer for all of them: the
+     * gap-fill merge never stores empty, so the key is simply not written.
+     *
+     * @param mixed $rawScore Decoded remote score value
+     *
+     * @return int|float|null The score, or null when it is not one
+     */
+    private static function sanitizeRemoteScore(mixed $rawScore): int|float|null
+    {
+        if (is_int($rawScore) === false && is_float($rawScore) === false) {
+            return null;
+        }
+
+        if (is_float($rawScore) === true && is_finite($rawScore) === false) {
+            return null; // INF / NAN: unencodable into metadata_json
+        }
+
+        return $rawScore >= 0 && $rawScore <= 100 ? $rawScore : null;
+    }
+
+    /**
      * Update watchlist status for a media item.
      *
      * @param int $malId MyAnimeList ID
@@ -4050,12 +4080,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // so the authoritative watchlist write carried no score at all.
         // Accept the decoded numeric (int|float); anything else is not a
         // score and contributes nothing (the merge never stores empty).
+        // The numeric is additionally guarded against INF/NAN and values
+        // outside the POINT_100 bounds — an unguarded one poisons the whole
+        // metadata blob at json_encode (S-anilist-008 / phlix-anilist-004).
         $rawScore = $entry['score'] ?? null;
 
         $metadata = [
             'anilist_id' => $anilistId,
             'anilist_status' => $status,
-            'anilist_score' => (is_int($rawScore) || is_float($rawScore)) === true ? $rawScore : null,
+            'anilist_score' => self::sanitizeRemoteScore($rawScore),
             // Stored alongside (not normalized): the raw score is only meaningful
             // with its scale (POINT_100 85 vs POINT_10_DECIMAL 8.5) — ANL-19.
             'anilist_score_format' => self::readScoreFormat($entry),

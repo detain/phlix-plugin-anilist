@@ -17,6 +17,7 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugins\Metadata\AniList;
 
+use Phlix\Media\Library\ItemRepository;
 use Phlix\Plugins\Metadata\AniList\AniListApi;
 use Phlix\Plugins\Metadata\AniList\AniListApiException;
 use Phlix\Plugins\Metadata\AniList\AniListPlugin;
@@ -248,6 +249,112 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
         $this->assertNull($meta['cover_image_large']);
         $this->assertSame('https://example.com/secure.jpg', $meta['cover_image_extralarge']);
         $this->assertNull($meta['banner_image']);
+    }
+
+    // ---------------------------------------------------------------
+    // S-anilist-008 / phlix-anilist-004 — anilist_score guarded
+    // against INF / out-of-range remote numerics
+    // ---------------------------------------------------------------
+
+    /**
+     * Drive the watchlist write with one remote score and return the merged
+     * metadata blob the plugin handed the host (the runtime spy records it).
+     *
+     * @return array<string, mixed>
+     */
+    private function watchlistBlobForScore(mixed $rawScore): array
+    {
+        $repo = new ItemRepository();
+        $repo->rows['m1'] = [
+            'id' => 'm1',
+            'name' => 'Test',
+            'type' => 'episode',
+            'path' => '/x.mkv',
+            'metadata' => ['mal_id' => 12345],
+        ];
+
+        $pluginClass = new \ReflectionClass(AniListPlugin::class);
+        $ref = new \ReflectionClass(new class extends AniListPlugin {
+            public function __construct()
+            {
+                // skip the real constructor: collaborators are seated per test
+            }
+
+            protected function budgetSlotPath(): ?string
+            {
+                return null; // ledger-off venue: pacing is pinned by the fake-clock
+            }
+        });
+        /** @var AniListPlugin $plugin */
+        $plugin = $ref->newInstanceWithoutConstructor();
+        $logger = $pluginClass->getProperty('logger');
+        $logger->setAccessible(true);
+        $logger->setValue($plugin, new NullLogger());
+        $itemRepository = $pluginClass->getProperty('itemRepository');
+        $itemRepository->setAccessible(true);
+        $itemRepository->setValue($plugin, $repo);
+
+        $this->invokePrivate($plugin, 'updateWatchlistStatus', 12345, 99, 'COMPLETED', [
+            'score' => $rawScore,
+        ]);
+
+        $this->assertCount(1, $repo->updateCalls, 'the watchlist write must reach the host');
+        $written = $repo->updateCalls[0]['data']['metadata_json'];
+        $this->assertIsArray($written, 'the persisted metadata_json column must be an array');
+
+        return $written;
+    }
+
+    /**
+     * @return array<string, array{mixed}>
+     */
+    public static function poisonedScoreProvider(): array
+    {
+        return [
+            // The exact shape a degenerate feed produces: json_decode()
+            // answers float INF for an overflowing numeric literal.
+            '1e999 (json-decoded INF)' => [json_decode('1e999')],
+            'INF literal' => [\INF],
+            'negative INF literal' => [-\INF],
+            'NAN literal' => [\NAN],
+            'above POINT_100 bound' => [100.1],
+            'far above bound' => [1e6],
+            'negative score' => [-0.5],
+            'string score rejected' => ['8.5'],
+            'missing score' => [null],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('poisonedScoreProvider')]
+    public function testPoisonedRemoteScoresAreDroppedFromTheBlob(mixed $rawScore): void
+    {
+        $blob = $this->watchlistBlobForScore($rawScore);
+
+        // Null contributes nothing: the gap-fill merge never stores empty,
+        // so the key is simply absent from the write.
+        $this->assertArrayNotHasKey('anilist_score', $blob);
+
+        // The acceptance law: the merged blob must survive json_encode().
+        // A stored INF/NAN poisons the WHOLE item metadata, not just the
+        // score slot — the host's UPDATE json_encodes the merged blob, so
+        // one non-finite value fails every later read of the row.
+        $this->assertNotFalse(
+            json_encode($blob),
+            'metadata_json must encode: ' . json_last_error_msg()
+        );
+    }
+
+    public function testScoresWithinThePoint100BoundsSurviveUnharmed(): void
+    {
+        // Half-points, whole floats, ints and both bounds are real scores
+        // (the ANL-19 law: raw value + its format are stored, not normalized).
+        foreach ([8.5, 9.0, 9, 0, 0.0, 100, 100.0] as $score) {
+            $blob = $this->watchlistBlobForScore($score);
+
+            $this->assertArrayHasKey('anilist_score', $blob, var_export($score, true) . ' is a valid score');
+            $this->assertSame($score, $blob['anilist_score']);
+            $this->assertNotFalse(json_encode($blob));
+        }
     }
 
     // ---------------------------------------------------------------
