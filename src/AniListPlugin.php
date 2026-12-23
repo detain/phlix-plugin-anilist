@@ -210,6 +210,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const MAX_LOG_FIELD_CHARS = 200;
 
     /**
+     * Byte ceiling on the json_encode inside remoteJsonForLog().
+     *
+     * The projection keeps at most MAX_LOG_FIELD_CHARS of the encoded
+     * form, so materializing a multi-megabyte encode buys nothing but a
+     * memory spike the cap then throws away: beyond this ceiling the
+     * payload is refused outright and the line logs the '<oversized>'
+     * marker instead (anilist-026).
+     */
+    private const MAX_LOG_ENCODE_BYTES = 16384;
+
+    /**
      * Ceiling (characters) for a remote title stored into metadata_json.
      *
      * The 8 MiB whole-response ceiling bounds one fetch, not one field: a
@@ -1997,13 +2008,63 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * breaks and applies the cap that bounds the flood axis. An
      * unserializable value is named, never imploded into empty prose.
      *
+     * A payload beyond MAX_LOG_ENCODE_BYTES never reaches the encoder:
+     * the size guard runs the bounded walk first and the line logs the
+     * '<oversized>' marker instead of the full encode (anilist-026).
+     *
      * @param array<array-key, mixed> $value Remote-derived array
      */
     private static function remoteJsonForLog(array $value): string
     {
+        if (self::logPayloadOversized($value) === true) {
+            return '<oversized>';
+        }
+
         $encoded = json_encode($value);
 
         return self::printableForLog(is_string($encoded) === true ? $encoded : '(unserializable)');
+    }
+
+    /**
+     * Decide whether a remote payload would overflow the encode budget
+     * — measured on a bounded walk, never on the encoded string.
+     *
+     * Sums a rough per-element byte estimate (key text, string-leaf
+     * bytes, a fixed allowance for the other scalars plus JSON
+     * punctuation) and stops at the first byte past the ceiling: the
+     * walk costs at most the budget, never the whole flood. The
+     * estimate is a guard, not a serializer — the scrub-then-cap
+     * ordering in printableForLog() still does the bounding (ANL-6).
+     *
+     * @param array<array-key, mixed> $value Remote-derived array
+     */
+    private static function logPayloadOversized(array $value): bool
+    {
+        /** @var list<array<array-key, mixed>> $stack */
+        $stack = [$value];
+        $bytes = 0;
+
+        while ($stack !== []) {
+            /** @var array<array-key, mixed> $frame */
+            $frame = array_pop($stack);
+            foreach ($frame as $key => $element) {
+                $bytes += strlen((string) $key) + 8;
+
+                if (is_array($element) === true) {
+                    $stack[] = $element;
+                } elseif (is_string($element) === true) {
+                    $bytes += strlen($element) + 4;
+                } else {
+                    $bytes += 8;
+                }
+
+                if ($bytes > self::MAX_LOG_ENCODE_BYTES) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**

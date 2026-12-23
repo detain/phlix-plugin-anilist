@@ -78,6 +78,82 @@ final class AniListLogScrubTest extends TestCase
     }
 
     /**
+     * anilist-026: a payload beyond the encode budget is refused before
+     * json_encode runs — the line logs the marker, not a truncation of a
+     * multi-megabyte encode.
+     */
+    public function testRemoteJsonProjectionRefusesAnOversizedPayloadWithTheMarker(): void
+    {
+        $projected = self::invokeString('remoteJsonForLog', ['data' => str_repeat('a', 20000)]);
+
+        self::assertSame('<oversized>', $projected, 'beyond the budget the marker is the whole line value');
+        self::assertStringNotContainsString('[truncated]', $projected, 'no encode was cut — no encode ran');
+    }
+
+    /**
+     * The guard walks nested arrays: an oversized leaf buried one level
+     * down is refused exactly like a top-level one.
+     */
+    public function testRemoteJsonProjectionRefusesOversizedNestedPayloads(): void
+    {
+        self::assertSame(
+            '<oversized>',
+            self::invokeString('remoteJsonForLog', ['a' => ['b' => str_repeat('x', 20000)]])
+        );
+    }
+
+    /**
+     * The guard walks a flood-shaped list too: many small elements that
+     * together bust the budget are refused without the encoder running.
+     */
+    public function testRemoteJsonProjectionRefusesAFloodShapedList(): void
+    {
+        $payload = ['items' => array_fill(0, 3000, 'v')];
+
+        self::assertSame('<oversized>', self::invokeString('remoteJsonForLog', $payload));
+    }
+
+    /**
+     * The budget boundary: an estimate landing exactly on the ceiling is
+     * still encodable (the guard fires beyond it), and one byte more is
+     * refused. The under-budget side then behaves like any long payload —
+     * scrub, then the 200-char cap.
+     */
+    public function testRemoteJsonProjectionGuardFiresOnlyBeyondTheEncodeBudget(): void
+    {
+        $budget = self::invokeStatic('logPayloadOversized', []);
+        self::assertFalse($budget, 'the guard itself reports false for an empty payload');
+
+        // strlen('x') + 8 + N + 4 <= 16384  <=>  N <= 16371
+        $atCeiling = self::invokeString('remoteJsonForLog', ['x' => str_repeat('a', 16371)]);
+        self::assertSame(211, mb_strlen($atCeiling), 'at the budget the encode still runs and the cap cuts');
+        self::assertStringEndsWith('[truncated]', $atCeiling);
+
+        self::assertSame(
+            '<oversized>',
+            self::invokeString('remoteJsonForLog', ['x' => str_repeat('a', 16372)]),
+            'one byte past the budget and the encoder is skipped'
+        );
+    }
+
+    /**
+     * ANL-6 invariant, restated at the guard's edge: the scrub runs on the
+     * encoded form BEFORE the cap cuts, so a secret-shaped control byte can
+     * never hide in the truncated-out tail. A payload that passes the size
+     * guard keeps the old scrub-then-cap behavior byte for byte.
+     */
+    public function testGuardedPayloadsKeepTheScrubBeforeCapOrdering(): void
+    {
+        $dirty = ['x' => "\x7F" . str_repeat('a', 16000) . "\x7F"];
+
+        $projected = self::invokeString('remoteJsonForLog', $dirty);
+
+        self::assertStringNotContainsString("\x7F", $projected, 'DEL is scrubbed even when the cap fires');
+        self::assertSame(211, mb_strlen($projected));
+        self::assertStringEndsWith('[truncated]', $projected);
+    }
+
+    /**
      * printableForLog() is THE shared single-line projector: DEL stripped,
      * the line-breaking tab/LF/CR collapsed out, nothing else touched.
      */
