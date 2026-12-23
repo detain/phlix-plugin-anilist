@@ -542,7 +542,11 @@ final class AniListErrorBodySanitizationTest extends TestCase
         }
 
         self::assertStringStartsWith($prefix, $message);
-        self::assertStringContainsString('Could not resolve host', $message, 'clean transport prose must survive the scrub');
+        self::assertStringContainsString(
+            'Could not resolve host',
+            $message,
+            'clean transport prose must survive the scrub'
+        );
         self::hasNoControlCharacters($message);
         self::assertLessThanOrEqual(
             strlen($prefix) + 500 + strlen('[truncated]'),
@@ -563,7 +567,12 @@ final class AniListErrorBodySanitizationTest extends TestCase
         // vendor class name in this process).
         $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
 
-        $try = strpos($src, 'try {');
+        // Anchor the pin on the wrap's own comment: strpos() returns the
+        // FIRST match, so keying on a bare 'try {' would silently re-pin to
+        // any earlier block added later and stop guarding this one.
+        $anchor = strpos($src, 'runs under the typed contract');
+        self::assertIsInt($anchor, 'the start-leg wrap must carry its anchor comment');
+        $try = strpos($src, 'try {', $anchor);
         $construct = strpos($src, 'new \\Workerman\\Http\\Client([');
         $dispatch = strpos($src, '$client->request($url, $options);');
         $catch = strpos($src, 'catch (\\Throwable $startFault)');
@@ -619,7 +628,11 @@ final class AniListErrorBodySanitizationTest extends TestCase
         // against the wrong double).
         $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
 
-        $try = strpos($src, 'try {');
+        // Same anchor as the sibling pin: the try must be the start-leg
+        // wrap, not the first 'try {' in the file.
+        $anchor = strpos($src, 'runs under the typed contract');
+        self::assertIsInt($anchor, 'the start-leg wrap must carry its anchor comment');
+        $try = strpos($src, 'try {', $anchor);
         $tlsContext = strpos($src, "'context' => self::strictTlsContext(\$url),");
         $catch = strpos($src, 'catch (\\Throwable $startFault)');
 
@@ -671,7 +684,11 @@ final class AniListErrorBodySanitizationTest extends TestCase
              */
             public function post(string $url, array $data, array $headers = []): array
             {
-                self::fail('the refusal must happen before any request is dialed');
+                // This double implements an interface, it does not extend
+                // TestCase — self::fail() would resolve to the anonymous
+                // class and die on an undefined method. Assert::fail() is
+                // static on the real class and returns never.
+                \PHPUnit\Framework\Assert::fail('the refusal must happen before any request is dialed');
             }
 
             /**
@@ -680,7 +697,7 @@ final class AniListErrorBodySanitizationTest extends TestCase
              */
             public function get(string $url, array $params = [], array $headers = []): array
             {
-                self::fail('the refusal must happen before any request is dialed');
+                \PHPUnit\Framework\Assert::fail('the refusal must happen before any request is dialed');
             }
         };
         $api = new AniListApi($http, 'token', new NullLogger());
