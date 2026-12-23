@@ -3581,6 +3581,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *    silent-proceed posture kept its outcome, lost its invisibility),
      *    fail CLOSED under {@see self::LOCK_FAIL_CLOSED_ENV}.
      *
+     * No native return type: the success arm is a stream resource, and
+     * resource is not a type a PHP signature can name — the docblock union
+     * below is the signature truth for this method (phlix-anilist-046).
+     *
      * @return resource|false|null handle, false = no usable lockfile (policy decides), null = lost election
      */
     protected function acquireSyncLock()
@@ -3666,7 +3670,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * The net effect is zero residue in the election directory between
      * ticks. A false or null (never-acquired) handle is a no-op.
      *
-     * @param resource|false $handle
+     * @param resource|false|null $handle handle from {@see acquireSyncLock()}; false/null are no-ops
      */
     protected function releaseSyncLock($handle): void
     {

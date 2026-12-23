@@ -26,6 +26,8 @@ interface HttpClientInterface
      * @param array<string, string> $headers HTTP headers
      *
      * @return array<string, mixed> Decoded JSON response
+     *
+     * @throws AniListApiException On request failure or after retries are exhausted
      */
     public function post(string $url, array $data, array $headers = []): array;
 
@@ -40,6 +42,8 @@ interface HttpClientInterface
      * @param array<string, string> $headers HTTP headers
      *
      * @return array<string, mixed> Decoded JSON response
+     *
+     * @throws AniListApiException On request failure or after retries are exhausted
      */
     public function get(string $url, array $params = [], array $headers = []): array;
 }
