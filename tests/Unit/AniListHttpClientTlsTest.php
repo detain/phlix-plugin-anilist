@@ -282,6 +282,48 @@ final class AniListHttpClientTlsTest extends TestCase
     }
 
     /**
+     * Fail-fast law (phlix-anilist-024): a BASE_URL override whose host cannot
+     * be parsed carries no peer identity, so the strict TLS context refuses it
+     * as a typed AniListApiException BEFORE the dial. The old fallback pinned
+     * the constant AniList host as peer_name, which would run the verification
+     * against the wrong certificate on whatever channel the override actually
+     * dialed — a bypass wearing a verification's clothes. The refusal must be
+     * local (no HTTP status) and must never construct the vendor client.
+     */
+    public function testAnUnparseableHostIsRefusedBeforeTheDial(): void
+    {
+        $client = new class extends HttpClient {
+            protected function tick(): void
+            {
+            }
+
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return true;
+            }
+        };
+
+        foreach (['https://:8080/graphql', 'not-a-url'] as $url) {
+            try {
+                $this->invokeSendOnce($client, $url);
+                self::fail('a URL with no parseable host must be refused before the dial: ' . $url);
+            } catch (AniListApiException $exception) {
+                self::assertStringContainsString('no parseable host', $exception->getMessage());
+                self::assertNull(
+                    $exception->httpStatus(),
+                    'the refusal is transport-level and pre-dial: no answer exists (' . $url . ')'
+                );
+            }
+        }
+
+        self::assertSame(
+            0,
+            FakeWorkermanHttpClientForTls::$constructCount,
+            'the refusal must land before any vendor client (and so any dial) is constructed'
+        );
+    }
+
+    /**
      * Structural law: exactly one vendor-client construction site exists in
      * HttpClient.php and it carries the strict context. A future lax sibling
      * (second site without context) reddens this pin.

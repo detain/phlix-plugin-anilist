@@ -655,19 +655,33 @@ class HttpClient implements HttpClientInterface
      * a different host cannot silently inherit this context, and SNI is sent
      * explicitly (the vendor only auto-sets peer_name on proxy paths).
      *
+     * That pin has no default: a URL whose host cannot be parsed carries no
+     * peer identity, and falling back to the constant AniList host would run
+     * the name check against the wrong certificate on whatever channel an
+     * endpoint override actually dialed — a verification bypass wearing a
+     * verification's clothes. Such a URL is refused before the dial.
+     *
      * @param string $url The request URL whose host anchors the peer identity.
      * @return array{ssl: array<string, mixed>} A complete `ssl` stream context.
+     *
+     * @throws AniListApiException When the URL carries no parseable host
      */
     private static function strictTlsContext(string $url): array
     {
         $host = parse_url($url, PHP_URL_HOST);
+
+        if (is_string($host) === false || $host === '') {
+            throw new AniListApiException(
+                'AniList HTTP transport error: refusing to dial a URL with no parseable host'
+            );
+        }
 
         return ['ssl' => [
             'verify_peer' => true,
             'verify_peer_name' => true,
             'allow_self_signed' => false,
             'SNI_enabled' => true,
-            'peer_name' => is_string($host) && $host !== '' ? $host : 'graphql.anilist.co',
+            'peer_name' => $host,
         ]];
     }
 
