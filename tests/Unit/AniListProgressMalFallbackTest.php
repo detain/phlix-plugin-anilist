@@ -1,7 +1,8 @@
 <?php
 
 /**
- * Consequence tests for phlix-anilist-051.
+ * Consequence tests for phlix-anilist-051, widened by phlix-anilist-001
+ * and phlix-anilist-040.
  *
  * The progress-sync stop path used to require prior enrichment to have
  * stamped `anilist_id` on the media row: without it the stop died on a
@@ -9,12 +10,24 @@
  * though the drain cycle's `mal_id` lookup memo may already hold the built
  * metadata projection. The path now (a) falls back to that memo — a pure local
  * read, so the phlix-anilist-006 event-path no-dial law still holds —
- * warning when a write is rescued this way, and (b) logs the eventual
- * skip at warning level so lost progress is visible.
+ * and (b) logs the eventual skip at warning level so lost progress is
+ * visible.
+ *
+ * phlix-anilist-001: the episode gate used to accept only an integer
+ * `episode_number`, a key the host never writes (the scanner's canonical
+ * key is `episode`, admitted by is_numeric, so it may arrive as a numeric
+ * string; `episode_number` is only ever stamped by the sibling anidb
+ * plugin). The gate now reads `episode` first, `episode_number` second,
+ * casts numeric strings to int, and skips LOUDLY when neither is present —
+ * an invisible inert write-back was the original symptom.
+ *
+ * phlix-anilist-040: a memo hit is the normal success leg, not a degraded
+ * one, so the "resolved from memo" line moved from warning to debug;
+ * warnings stay reserved for the genuinely degraded legs (the skips).
  *
  * Laws pinned here:
  * 1. a stop whose item carries only `mal_id` resolves the media id from
- *    the lookup memo, warns once (resolved), and enqueues;
+ *    the lookup memo, logs the resolution once at debug, and enqueues;
  * 2. a memo miss skips and warns — and NEVER dials getMediaByMalId (the
  *    event path stays dial-free; the override would throw if reached);
  * 3. an item without `mal_id` at all skips loudly with mal_id context
@@ -23,8 +36,12 @@
  *    integer anilist_id both skip loudly, never dialing;
  * 5. a row that already carries an integer `anilist_id` keeps the old
  *    quiet direct path (zero log records);
- * 6. the episode_number guard still precedes the fallback: an unnumbered
- *    stop is silent and enqueues nothing.
+ * 6. the episode gate precedes the fallback: a stop carrying neither
+ *    `episode` nor `episode_number` skips loudly and enqueues nothing;
+ * 7. the canonical `episode` key wins — an int or numeric-string value
+ *    schedules the write-back, and when both spellings are present the
+ *    canonical one is the one enqueued;
+ * 8. metadata carrying only `episode_number` still writes (secondary).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -47,6 +64,7 @@ final class AniListProgressMalFallbackTest extends TestCase
 {
     private const RESOLVED_MESSAGE = 'AniList: progress write resolved from mal_id lookup memo';
     private const SKIP_MESSAGE = 'AniList: no anilist_id on media item, skipping progress sync';
+    private const EPISODE_SKIP_MESSAGE = 'AniList: no episode number on media item, skipping progress sync';
 
     // ------------------------------------------------------------- helpers
 
@@ -140,18 +158,18 @@ final class AniListProgressMalFallbackTest extends TestCase
     }
 
     /**
-     * Assert the single warning record carries the expected message and
+     * Assert the single record carries the expected level, message and
      * context subset; returns the record for any extra assertions.
      *
      * @param array<string, mixed> $expectedContext
      *
      * @return array{level: string, message: string, context: array<string, mixed>}
      */
-    private function assertOneWarning(ProgressMalRecordingLogger $logger, string $message, array $expectedContext): array
+    private function assertOneRecord(ProgressMalRecordingLogger $logger, string $level, string $message, array $expectedContext): array
     {
         $records = $logger->records;
         $this->assertCount(1, $records, 'exactly one log line per stop event outcome');
-        $this->assertSame('warning', $records[0]['level'], 'proceed-or-skip outcome must be loud');
+        $this->assertSame($level, $records[0]['level']);
         $this->assertSame($message, $records[0]['message']);
         foreach ($expectedContext as $key => $value) {
             $this->assertArrayHasKey($key, $records[0]['context']);
@@ -161,15 +179,31 @@ final class AniListProgressMalFallbackTest extends TestCase
         return $records[0];
     }
 
+    /**
+     * Assert the single warning record (a loud skip) carries the expected
+     * message and context subset.
+     *
+     * @param array<string, mixed> $expectedContext
+     *
+     * @return array{level: string, message: string, context: array<string, mixed>}
+     */
+    private function assertOneWarning(ProgressMalRecordingLogger $logger, string $message, array $expectedContext): array
+    {
+        return $this->assertOneRecord($logger, 'warning', $message, $expectedContext);
+    }
+
     // ------------------------------------------------------- 051: fallback
 
-    public function testMemoHitResolvesLoudlyAndEnqueuesWithoutDialing(): void
+    public function testMemoHitResolvesAtDebugAndEnqueuesWithoutDialing(): void
     {
         [$plugin, $api, $logger] = $this->makeWiredPlugin([], [1 => ['anilist_id' => 999, 'mal_id' => 1]]);
 
         $plugin->onPlaybackStopped($this->stopEvent());
 
-        $this->assertOneWarning($logger, self::RESOLVED_MESSAGE, [
+        // phlix-anilist-040: a memo hit is the NORMAL success leg, not a
+        // degraded one — the resolution line rides at debug and the warning
+        // channel stays reserved for the skips.
+        $this->assertOneRecord($logger, 'debug', self::RESOLVED_MESSAGE, [
             'media_item_id' => 'm1',
             'mal_id' => 1,
             'anilist_id' => 999,
@@ -249,7 +283,7 @@ final class AniListProgressMalFallbackTest extends TestCase
         $this->assertCount(1, $plugin->oneShotArms);
     }
 
-    public function testMissingEpisodeNumberGuardPrecedesTheFallback(): void
+    public function testStopWithoutEitherEpisodeKeySkipsLoudly(): void
     {
         [$plugin, $api, $logger] = $this->makeWiredPlugin([
             'metadata' => ['mal_id' => 1],
@@ -257,10 +291,79 @@ final class AniListProgressMalFallbackTest extends TestCase
 
         $plugin->onPlaybackStopped($this->stopEvent());
 
-        $this->assertCount(0, $logger->records, 'unnumbered stops were never the finding');
+        // phlix-anilist-001: the guard still precedes the fallback, but its
+        // silent early return is what made the inert write-back invisible —
+        // a stop carrying neither episode key now skips loudly (051 idiom).
+        $this->assertOneWarning($logger, self::EPISODE_SKIP_MESSAGE, ['media_item_id' => 'm1']);
         $this->assertSame(0, $api->malIdCalls);
         $this->assertSame([], $this->getProp($plugin, 'progressQueue'));
         $this->assertCount(0, $plugin->oneShotArms);
+    }
+
+    // ------------------------------------------- 001: canonical episode key
+
+    public function testCanonicalEpisodeIntSchedulesTheWriteBack(): void
+    {
+        [$plugin, $api, $logger] = $this->makeWiredPlugin([
+            'metadata' => ['mal_id' => 1, 'anilist_id' => 123, 'episode' => 7],
+        ]);
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $this->assertCount(0, $logger->records, 'a canonical-key stop proceeds on the quiet direct path');
+        $this->assertSame(0, $api->malIdCalls);
+        $this->assertSame([123 => 7], $this->getProp($plugin, 'progressQueue'));
+        $this->assertCount(1, $plugin->oneShotArms);
+    }
+
+    public function testNumericStringEpisodeIsCastToIntAndScheduled(): void
+    {
+        [$plugin, $api, $logger] = $this->makeWiredPlugin([
+            'metadata' => ['mal_id' => 1, 'anilist_id' => 123, 'episode' => '7'],
+        ]);
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $this->assertCount(0, $logger->records, 'the scanner admits numeric strings (is_numeric), so they must schedule');
+        $queue = $this->getProp($plugin, 'progressQueue');
+        $this->assertSame([123 => 7], $queue);
+        $this->assertIsInt($queue[123], 'the queued episode is an int, not a string');
+    }
+
+    public function testCanonicalKeyWinsOverTheSecondarySpelling(): void
+    {
+        [$plugin, $api, $logger] = $this->makeWiredPlugin([
+            'metadata' => ['mal_id' => 1, 'anilist_id' => 123, 'episode' => 9, 'episode_number' => 4],
+        ]);
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $this->assertCount(0, $logger->records);
+        $this->assertSame([123 => 9], $this->getProp($plugin, 'progressQueue'), 'the host-canonical key is authoritative');
+    }
+
+    public function testSecondaryEpisodeNumberStillWritesWithoutTheCanonicalKey(): void
+    {
+        [$plugin, $api, $logger] = $this->makeWiredPlugin([
+            'metadata' => ['mal_id' => 1, 'anilist_id' => 123, 'episode_number' => 6],
+        ]);
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $this->assertCount(0, $logger->records);
+        $this->assertSame([123 => 6], $this->getProp($plugin, 'progressQueue'), 'the anidb spelling remains a fallback');
+    }
+
+    public function testNonNumericEpisodeFallsThroughToLoudSkip(): void
+    {
+        [$plugin, $api, $logger] = $this->makeWiredPlugin([
+            'metadata' => ['mal_id' => 1, 'anilist_id' => 123, 'episode' => 'seven'],
+        ]);
+
+        $plugin->onPlaybackStopped($this->stopEvent());
+
+        $this->assertOneWarning($logger, self::EPISODE_SKIP_MESSAGE, ['media_item_id' => 'm1']);
+        $this->assertSame([], $this->getProp($plugin, 'progressQueue'));
     }
 }
 

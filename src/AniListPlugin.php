@@ -1612,24 +1612,46 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $episodeNumber = $mediaItem->metadata['episode_number'] ?? null;
-        if (!is_int($episodeNumber)) {
+        // The host scanner's canonical key is `episode` (and it may arrive
+        // as a numeric string, MediaScanner's own is_numeric admission);
+        // `episode_number` is only ever stamped by the sibling anidb plugin,
+        // so requiring it made this flagship write-back silently inert on
+        // every deployment without anidb (phlix-anilist-001). Canonical key
+        // first, secondary spelling after; either wins as an int or a
+        // numeric string. A stop carrying neither is loud — an invisible
+        // lost write is indistinguishable from a disabled feature, the
+        // phlix-anilist-051 law applied to this guard.
+        $episodeNumber = null;
+        foreach (['episode', 'episode_number'] as $episodeKey) {
+            $episodeCandidate = $mediaItem->metadata[$episodeKey] ?? null;
+            if (is_numeric($episodeCandidate)) {
+                $episodeNumber = (int) $episodeCandidate;
+
+                break;
+            }
+        }
+        if ($episodeNumber === null) {
+            $this->logger->warning('AniList: no episode number on media item, skipping progress sync', [
+                'media_item_id' => $event->mediaItemId,
+            ]);
+
             return;
         }
 
         // Resolve the AniList media id locally: the item's own stamped
         // anilist_id wins; an un-enriched item falls back to the per-cycle
         // mal_id lookup memo (a pure array read — reading it never dials
-        // AniList, phlix-anilist-006). Both outcomes of an unresolved id are
-        // loud: the skip used to be a silent debug line, so progress lost to
-        // an unmappable stop was invisible (phlix-anilist-051).
+        // AniList, phlix-anilist-006). The skip is loud: it used to be a
+        // silent debug line, so progress lost to an unmappable stop was
+        // invisible (phlix-anilist-051). A memo hit is the normal success
+        // leg, not a degraded one, and stays at debug (phlix-anilist-040).
         $anilistId = $mediaItem->metadata['anilist_id'] ?? null;
         $malId = $mediaItem->metadata['mal_id'] ?? null;
 
         if (is_int($anilistId) === false && is_int($malId)) {
             $anilistId = $this->anilistIdFromMemo($malId);
             if (is_int($anilistId)) {
-                $this->logger->warning('AniList: progress write resolved from mal_id lookup memo', [
+                $this->logger->debug('AniList: progress write resolved from mal_id lookup memo', [
                     'media_item_id' => $event->mediaItemId,
                     'mal_id' => $malId,
                     'anilist_id' => $anilistId,
