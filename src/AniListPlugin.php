@@ -4002,11 +4002,24 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Read the list owner's score format from a media-list entry.
+     * Read the list owner's score format from a media-list entry, gated
+     * through the enum discipline at the write boundary (phlix-anilist-005).
+     *
+     * ScoreFormat is a GraphQL enum: every legal value is ASCII
+     * uppercase letters, digits and underscores (POINT_100,
+     * POINT_10_DECIMAL). The whitelist match IS the scrub and the cap in
+     * one — a degenerate feed cannot store control-char soup, markup or a
+     * megabyte payload into metadata_json, because anything not
+     * enum-shaped is dropped whole (null) rather than stored raw. The
+     * storedEnum scrub/cap idiom was NOT used here: it would keep a
+     * 100-char residue of such a payload, and an enum slot holds one of
+     * a closed set of short tokens, not prose. \z anchors at true string
+     * end — PCRE $ alone also matches before a trailing newline.
      *
      * @param array<string, mixed> $entry Media list entry
      *
-     * @return string|null e.g. POINT_100, POINT_10_DECIMAL; null when absent
+     * @return string|null e.g. POINT_100, POINT_10_DECIMAL; null when
+     *                     absent or not enum-shaped
      */
     private static function readScoreFormat(array $entry): ?string
     {
@@ -4014,7 +4027,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $options = is_array($user) ? ($user['mediaListOptions'] ?? null) : null;
         $format = is_array($options) ? ($options['scoreFormat'] ?? null) : null;
 
-        return is_string($format) && $format !== '' ? $format : null;
+        if (is_string($format) === false) {
+            return null;
+        }
+
+        return preg_match('/^[A-Z0-9_]{1,64}\z/', $format) === 1 ? $format : null;
     }
 
     /**

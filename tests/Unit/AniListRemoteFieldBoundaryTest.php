@@ -257,12 +257,14 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
     // ---------------------------------------------------------------
 
     /**
-     * Drive the watchlist write with one remote score and return the merged
+     * Drive the watchlist write with one remote entry and return the merged
      * metadata blob the plugin handed the host (the runtime spy records it).
+     *
+     * @param array<string, mixed> $entry
      *
      * @return array<string, mixed>
      */
-    private function watchlistBlobForScore(mixed $rawScore): array
+    private function watchlistBlobForEntry(array $entry): array
     {
         $repo = new ItemRepository();
         $repo->rows['m1'] = [
@@ -294,9 +296,7 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
         $itemRepository->setAccessible(true);
         $itemRepository->setValue($plugin, $repo);
 
-        $this->invokePrivate($plugin, 'updateWatchlistStatus', 12345, 99, 'COMPLETED', [
-            'score' => $rawScore,
-        ]);
+        $this->invokePrivate($plugin, 'updateWatchlistStatus', 12345, 99, 'COMPLETED', $entry);
 
         $this->assertCount(1, $repo->updateCalls, 'the watchlist write must reach the host');
         $written = $repo->updateCalls[0]['data']['metadata_json'];
@@ -328,7 +328,7 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
     #[\PHPUnit\Framework\Attributes\DataProvider('poisonedScoreProvider')]
     public function testPoisonedRemoteScoresAreDroppedFromTheBlob(mixed $rawScore): void
     {
-        $blob = $this->watchlistBlobForScore($rawScore);
+        $blob = $this->watchlistBlobForEntry(['score' => $rawScore]);
 
         // Null contributes nothing: the gap-fill merge never stores empty,
         // so the key is simply absent from the write.
@@ -349,12 +349,85 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
         // Half-points, whole floats, ints and both bounds are real scores
         // (the ANL-19 law: raw value + its format are stored, not normalized).
         foreach ([8.5, 9.0, 9, 0, 0.0, 100, 100.0] as $score) {
-            $blob = $this->watchlistBlobForScore($score);
+            $blob = $this->watchlistBlobForEntry(['score' => $score]);
 
             $this->assertArrayHasKey('anilist_score', $blob, var_export($score, true) . ' is a valid score');
             $this->assertSame($score, $blob['anilist_score']);
             $this->assertNotFalse(json_encode($blob));
         }
+    }
+
+    // ---------------------------------------------------------------
+    // S-anilist-009 / phlix-anilist-005 — anilist_score_format gated
+    // through the enum whitelist at the write boundary
+    // ---------------------------------------------------------------
+
+    /**
+     * @param mixed $scoreFormat Raw remote scoreFormat value
+     *
+     * @return array<string, mixed>
+     */
+    private function watchlistBlobForScoreFormat(mixed $scoreFormat): array
+    {
+        return $this->watchlistBlobForEntry([
+            'score' => 8.5,
+            'user' => ['mediaListOptions' => ['scoreFormat' => $scoreFormat]],
+        ]);
+    }
+
+    public function testWellFormedScoreFormatsPassThroughTheGate(): void
+    {
+        foreach (['POINT_100', 'POINT_10_DECIMAL', 'POINT_5', 'POINT_3'] as $format) {
+            $blob = $this->watchlistBlobForScoreFormat($format);
+
+            $this->assertArrayHasKey('anilist_score_format', $blob, $format . ' is a legal enum value');
+            $this->assertSame($format, $blob['anilist_score_format']);
+            $this->assertNotFalse(json_encode($blob));
+        }
+    }
+
+    /**
+     * @return array<string, array{mixed}>
+     */
+    public static function poisonedScoreFormatProvider(): array
+    {
+        return [
+            '1 MB control-char soup' => [str_repeat("\x00\x1B\x7F\u{202E}", 262144)],
+            'embedded NUL' => ["POINT\x00_100"],
+            'bidi override' => ["POINT_100\u{202E}"],
+            'lowercase' => ['point_100'],
+            'markup' => ['<script>'],
+            'over the 64-char cap' => [str_repeat('A', 65)],
+            'trailing newline' => ["POINT_100\n"],
+            'empty string' => [''],
+            'non-string array' => [['POINT_100']],
+            'non-string int' => [100],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('poisonedScoreFormatProvider')]
+    public function testPoisonedRemoteScoreFormatsAreDroppedFromTheBlob(mixed $scoreFormat): void
+    {
+        $blob = $this->watchlistBlobForScoreFormat($scoreFormat);
+
+        // Null contributes nothing: the gap-fill merge never stores empty,
+        // so the key is simply absent — nothing raw persists.
+        $this->assertArrayNotHasKey('anilist_score_format', $blob);
+
+        $this->assertNotFalse(
+            json_encode($blob),
+            'metadata_json must encode: ' . json_last_error_msg()
+        );
+    }
+
+    public function testTheScoreSlotIsUnharmedByARejectedFormat(): void
+    {
+        // The gate is per-field: a poisoned format must not take the
+        // well-formed score down with it.
+        $blob = $this->watchlistBlobForScoreFormat("POINT\x00_100");
+
+        $this->assertArrayHasKey('anilist_score', $blob);
+        $this->assertSame(8.5, $blob['anilist_score']);
     }
 
     // ---------------------------------------------------------------
