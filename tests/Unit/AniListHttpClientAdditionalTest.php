@@ -175,4 +175,28 @@ final class AniListHttpClientAdditionalTest extends TestCase
 
         $client->get('https://example.com/api');
     }
+
+    /**
+     * phlix-anilist-030: the blocking cURL transport must force a direct
+     * dial with an explicit empty CURLOPT_PROXY inside its option matrix.
+     *
+     * Left unset, libcurl honors http_proxy/ALL_PROXY from the environment,
+     * so a host-env proxy would silently terminate TLS mid-path and see the
+     * bearer token — while the async vendor path never reads those variables
+     * and always dials direct. The empty-string option is the parity law;
+     * dropping it (or pointing it at a config value) reddens this pin.
+     */
+    public function testTheCurlPathForcesADirectDialWithAnExplicitEmptyProxy(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        $start = strpos($source, 'protected function sendOnceCurl');
+        self::assertIsInt($start, 'the blocking cURL transport seam must exist');
+
+        self::assertSame(
+            1,
+            preg_match('/CURLOPT_PROXY\s*=>\s*\'\'/', substr($source, $start)),
+            'sendOnceCurl() must set CURLOPT_PROXY explicitly to the empty string (force direct dial)'
+        );
+    }
 }

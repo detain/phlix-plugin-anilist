@@ -72,6 +72,10 @@ same way.
   check, no self-signed acceptance, HTTPS-only protocols, no redirects) and
   cannot be turned off — the bearer token in the `Authorization` header makes
   an unverified channel a token-theft vector.
+- Both transports dial **direct**: the cURL path sets `CURLOPT_PROXY` to the
+  empty string explicitly, so `http_proxy`/`ALL_PROXY` in the host environment
+  cannot silently route AniList traffic (and its bearer token) through a MITM
+  proxy, and the async path never reads those variables either.
 
 ## Install
 

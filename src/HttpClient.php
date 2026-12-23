@@ -584,6 +584,14 @@ class HttpClient implements HttpClientInterface
             CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
             CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
             CURLOPT_FOLLOWLOCATION => false,
+            // Proxy posture (phlix-anilist-030): explicit empty string forces
+            // a direct dial. Left unset, libcurl honors http_proxy/ALL_PROXY
+            // from the environment, so a host-env proxy would silently
+            // terminate TLS mid-path and see the bearer token — while the
+            // async vendor path never reads those variables and always dials
+            // direct. Empty-on-cURL is the parity law; an operator who wants
+            // a proxy must say so on the option, not through the ambient env.
+            CURLOPT_PROXY => '',
             CURLOPT_WRITEFUNCTION => static function (mixed $handle, string $chunk) use (&$bodyState): int {
                 if ($bodyState['buffered'] + strlen($chunk) > self::MAX_RESPONSE_BYTES) {
                     $bodyState['overflow'] = true;
