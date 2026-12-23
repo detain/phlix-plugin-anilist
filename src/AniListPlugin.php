@@ -2209,8 +2209,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             $yearInBounds = $year === null
                 || ($year >= self::MIN_STORED_DATE_YEAR && $year <= self::MAX_STORED_DATE_YEAR);
 
-            if ($componentsValid === true && $yearInBounds === true
-                && ($year !== null || $month !== null || $day !== null)) {
+            if (
+                $componentsValid === true
+                && $yearInBounds === true
+                && ($year !== null || $month !== null || $day !== null)
+            ) {
                 return ['year' => $year, 'month' => $month, 'day' => $day];
             }
         }
@@ -2241,8 +2244,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             $episode = $value['episode'] ?? null;
             $airingAt = $value['airingAt'] ?? null;
 
-            if (is_int($episode) === true && is_int($airingAt) === true
-                && $airingAt >= 0 && $airingAt <= self::MAX_STORED_AIRING_AT) {
+            if (
+                is_int($episode) === true
+                && is_int($airingAt) === true
+                && $airingAt >= 0
+                && $airingAt <= self::MAX_STORED_AIRING_AT
+            ) {
                 return ['episode' => $episode, 'airingAt' => $airingAt];
             }
         }

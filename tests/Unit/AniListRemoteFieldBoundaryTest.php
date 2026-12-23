@@ -251,13 +251,27 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
         $this->assertNull($meta['start_date']);
     }
 
-    public function testYearsAtTheWindowBoundsSurvive(): void
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function inBoundsYearProvider(): array
     {
-        foreach ([1900, 2100] as $year) {
-            $meta = $this->buildMetadata(['id' => 1, 'startDate' => ['year' => $year]]);
+        return [
+            'bottom of the window' => [1900],
+            'top of the window' => [2100],
+        ];
+    }
 
-            $this->assertSame(['year' => $year, 'month' => null, 'day' => null], $meta['start_date'], $year . ' is inside the window');
-        }
+    #[\PHPUnit\Framework\Attributes\DataProvider('inBoundsYearProvider')]
+    public function testYearsAtTheWindowBoundsSurvive(int $year): void
+    {
+        $meta = $this->buildMetadata(['id' => 1, 'startDate' => ['year' => $year]]);
+
+        $this->assertSame(
+            ['year' => $year, 'month' => null, 'day' => null],
+            $meta['start_date'],
+            $year . ' is inside the window',
+        );
     }
 
     /**
@@ -284,16 +298,30 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
         $this->assertNull($meta['next_airing_episode']);
     }
 
-    public function testAiringAtWithinTheInt32WindowSurvives(): void
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function inBoundsAiringAtProvider(): array
     {
-        foreach ([0, 2147483647] as $airingAt) {
-            $meta = $this->buildMetadata([
-                'id' => 1,
-                'nextAiringEpisode' => ['episode' => 5, 'airingAt' => $airingAt],
-            ]);
+        return [
+            'epoch floor' => [0],
+            'int32 ceiling' => [2147483647],
+        ];
+    }
 
-            $this->assertSame(['episode' => 5, 'airingAt' => $airingAt], $meta['next_airing_episode'], (string) $airingAt . ' is inside the window');
-        }
+    #[\PHPUnit\Framework\Attributes\DataProvider('inBoundsAiringAtProvider')]
+    public function testAiringAtWithinTheInt32WindowSurvives(int $airingAt): void
+    {
+        $meta = $this->buildMetadata([
+            'id' => 1,
+            'nextAiringEpisode' => ['episode' => 5, 'airingAt' => $airingAt],
+        ]);
+
+        $this->assertSame(
+            ['episode' => 5, 'airingAt' => $airingAt],
+            $meta['next_airing_episode'],
+            (string) $airingAt . ' is inside the window',
+        );
     }
 
     public function testControlAndBidiCharactersAreScrubbedFromStoredTitles(): void
