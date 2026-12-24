@@ -138,15 +138,20 @@ final class AniListSyncElectionPacingTest extends TestCase
      * Plugin whose election lives in a scratch temp-fs seam (null = default
      * real election dir, used only by the pure path-derivation pins which
      * create nothing).
+     *
+     * $watermarkNow pins the walk's watermark clock (anilist-067) so a scenario
+     * that also asserts freshness can reuse ONE clock read on both sides of the
+     * ±2 s window instead of reading the wall clock twice.
      */
     /**
      * @return ElectionPlainSpyPlugin|ElectionScratchSpyPlugin
      */
-    private function plugin(AniListApi $api, ?object $logger = null, ?string $lockDir = null): AniListPlugin
+    private function plugin(AniListApi $api, ?object $logger = null, ?string $lockDir = null, ?int $watermarkNow = null): AniListPlugin
     {
         $plugin = $lockDir === null
             ? new ElectionPlainSpyPlugin()
             : new ElectionScratchSpyPlugin($lockDir);
+        $plugin->fakeWatermarkNow = $watermarkNow;
         $set = function (string $n, mixed $v) use ($plugin): void {
             $r = new \ReflectionProperty(AniListPlugin::class, $n);
             $r->setValue($plugin, $v);
@@ -696,11 +701,15 @@ final class AniListSyncElectionPacingTest extends TestCase
         );
     }
 
-    private function cursorIsFresh(?int $cursor): bool
+    private function cursorIsFresh(?int $cursor, int $now): bool
     {
         // Skew law (r1 cure): a clean walk stores walk-start minus the
         // production margin, so freshness is a window centred on
         // time() - WATERMARK_SKEW_MARGIN_SEC, not on wall-clock now.
+        //
+        // anilist-067: $now is the scenario's ONE clock read — the same number
+        // pinned into the walk's watermarkNow() seam — so the window can never
+        // be measured against a second, drifting real-clock read.
         $raw = (new \ReflectionClass(AniListPlugin::class))->getConstant('WATERMARK_SKEW_MARGIN_SEC');
         $margin = is_int($raw) ? $raw : 0;
         // Anti-shrink tooth (r2 minor): the window arithmetic below adapts
@@ -714,7 +723,7 @@ final class AniListSyncElectionPacingTest extends TestCase
             $margin,
             'the watermark skew margin must stay inside the recommended band'
         );
-        $edge = time() - $margin;
+        $edge = $now - $margin;
 
         return is_int($cursor) && $cursor >= $edge - 2 && $cursor <= $edge + 2;
     }
@@ -790,9 +799,14 @@ final class AniListSyncElectionPacingTest extends TestCase
     {
         $dir = $this->newScratchDir();
 
-        $firstApi = $this->api(0);
-        $first = $this->plugin($firstApi, null, $dir);
+        // anilist-067: ONE clock read for the whole scenario. The walk's stored
+        // watermark and the freshness window below are the same number, so a
+        // >2 s scheduler stall can no longer flip an expected-current cursor to
+        // stale between the two reads.
         $before = time();
+
+        $firstApi = $this->api(0);
+        $first = $this->plugin($firstApi, null, $dir, $before);
         $this->runTick($first);
         $this->assertNull($firstApi->lastUpdatedAtGe, 'with no cursor the first walk is a full walk');
 
@@ -803,10 +817,10 @@ final class AniListSyncElectionPacingTest extends TestCase
             $stored,
             'the watermark never sits ahead of the first dial — the skew margin keeps it behind'
         );
-        $this->assertTrue($this->cursorIsFresh($stored), 'behind, but only by the margin — not by a stale age');
+        $this->assertTrue($this->cursorIsFresh($stored, $before), 'behind, but only by the margin — not by a stale age');
 
         $secondApi = $this->api(0);
-        $second = $this->plugin($secondApi, null, $dir);
+        $second = $this->plugin($secondApi, null, $dir, $before);
         $this->runTick($second);
         $this->assertSame(
             $stored,
@@ -946,11 +960,14 @@ final class AniListSyncElectionPacingTest extends TestCase
         $this->assertNull($this->readCursorOf($plugin), 'a cursor that fails to parse is no cursor at all');
 
         // The walk then heals itself: full walk, fresh trusted cursor.
+        // anilist-067: the scenario's single clock read is shared by the walk
+        // and by the freshness window, so no stall can drift them apart.
+        $now = time();
         $api = $this->api(0);
-        $healed = $this->plugin($api, null, $dir);
+        $healed = $this->plugin($api, null, $dir, $now);
         $this->runTick($healed);
         $this->assertNull($api->lastUpdatedAtGe, 'no trusted cursor means the safe full walk');
-        $this->assertTrue($this->cursorIsFresh($this->readCursorOf($healed)), 'and the clean pass re-buys the watermark');
+        $this->assertTrue($this->cursorIsFresh($this->readCursorOf($healed), $now), 'and the clean pass re-buys the watermark');
     }
 
     public function test_account_without_a_token_has_no_cursor_and_walks_full(): void
@@ -1045,9 +1062,17 @@ final class ElectionPlainSpyPlugin extends AniListPlugin
     /** @var list<float> */
     public array $sleeps = [];
 
+    /** Pinned watermark clock (anilist-067); null = the real wall clock. */
+    public ?int $fakeWatermarkNow = null;
+
     protected function pageSleep(float $seconds): void
     {
         $this->sleeps[] = $seconds;
+    }
+
+    protected function watermarkNow(): int
+    {
+        return $this->fakeWatermarkNow ?? parent::watermarkNow();
     }
 
     protected function budgetSlotPath(): ?string
@@ -1062,6 +1087,9 @@ final class ElectionScratchSpyPlugin extends AniListPlugin
     /** @var list<float> */
     public array $sleeps = [];
 
+    /** Pinned watermark clock (anilist-067); null = the real wall clock. */
+    public ?int $fakeWatermarkNow = null;
+
     public function __construct(private string $electedDir)
     {
         parent::__construct();
@@ -1070,6 +1098,11 @@ final class ElectionScratchSpyPlugin extends AniListPlugin
     protected function pageSleep(float $seconds): void
     {
         $this->sleeps[] = $seconds;
+    }
+
+    protected function watermarkNow(): int
+    {
+        return $this->fakeWatermarkNow ?? parent::watermarkNow();
     }
 
     protected function syncLockDir(): string

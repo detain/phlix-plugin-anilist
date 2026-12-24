@@ -3256,6 +3256,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * The watermark's view of "now", in whole seconds since the epoch.
+     *
+     * Protected seam for the offline freshness pins (phlix-anilist-067),
+     * mirroring {@see budgetNow()}: a scenario takes ONE clock value through
+     * this seam, so the ±2 s watermark window is never measured against a
+     * second, mixed real-clock read that a scheduler stall could drift away
+     * from the walk's own stamp. Production reads the wall clock — the
+     * walk-start-minus-margin delta law is unchanged either way.
+     */
+    protected function watermarkNow(): int
+    {
+        return time();
+    }
+
+    /**
      * Path of this install's per-account walk-watermark file.
      *
      * Beside the election lock and the budget slot, in the same private
@@ -3842,7 +3857,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // the watermark. With no trusted cursor (first run, healed file,
         // account swap) this is the full walk of old; with one, every page
         // asks only for what changed since the stamp.
-        $watermark = time() - self::WATERMARK_SKEW_MARGIN_SEC;
+        $watermark = $this->watermarkNow() - self::WATERMARK_SKEW_MARGIN_SEC;
         $cursor = $this->readSyncCursor();
 
         // Full-set trust law (S-anilist-37 / phlix-anilist-050): a delta walk

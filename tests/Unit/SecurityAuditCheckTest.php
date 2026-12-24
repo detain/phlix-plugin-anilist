@@ -104,6 +104,26 @@ final class SecurityAuditCheckTest extends TestCase
 
     private const MIN_DEV_PACKAGES = 24;
 
+    /**
+     * Hard cap on what ONE scenario may retain from a child pipe (anilist-068).
+     *
+     * The gate's own report is a few hundred bytes, so this is a runaway-tool
+     * allowance rather than an expected-size budget. Past the cap the bytes are
+     * still DRAINED — a child must never block on a pipe nobody is reading —
+     * but they are not kept, and the shortfall is named in the merged output so
+     * a truncation can never masquerade as a clean run.
+     */
+    private const MAX_PIPE_BYTES = 1_048_576;
+
+    /**
+     * Wall-clock bound for one gate spawn (anilist-068 backstop).
+     *
+     * Measured cost is ~0.116 s per spawn, so 30 s is three orders of magnitude
+     * of headroom: it can only fire on a child that stopped making progress,
+     * and a hung child must not be able to hang phpunit.
+     */
+    private const GATE_SPAWN_TIMEOUT_SEC = 30.0;
+
     private string $workDir = '';
 
     protected function setUp(): void
@@ -778,12 +798,91 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertNotFalse($process, 'could not start the gate script');
 
         fclose($pipes[0]);
-        $stdout = (string) stream_get_contents($pipes[1]);
-        $stderr = (string) stream_get_contents($pipes[2]);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        // Bounded interleaved drain (anilist-068): both pipes are pumped with
+        // stream_select() so a child can never fill one while the parent waits
+        // on the other, each read is capped at MAX_PIPE_BYTES, and the whole
+        // spawn is bounded by GATE_SPAWN_TIMEOUT_SEC. Past the cap the bytes
+        // are still drained — so the child never blocks on a pipe nobody is
+        // reading — but they are not kept, and the shortfall is named in the
+        // merged output: a truncated report must not masquerade as a clean run.
+        $deadline = microtime(true) + self::GATE_SPAWN_TIMEOUT_SEC;
+        $open     = [1 => $pipes[1], 2 => $pipes[2]];
+        $kept     = [1 => '', 2 => ''];
+        $dropped  = [1 => 0, 2 => 0];
+        $timedOut = false;
+
+        while ($open !== []) {
+            $remaining = $deadline - microtime(true);
+
+            if ($remaining <= 0.0) {
+                $timedOut = true;
+                break;
+            }
+
+            $read   = $open;
+            $write  = null;
+            $except = null;
+
+            if (@stream_select($read, $write, $except, (int) $remaining, min(999_999, (int) round(($remaining - (int) $remaining) * 1_000_000))) === false) {
+                continue;
+            }
+
+            foreach ($read as $fd => $stream) {
+                $chunk = fread($stream, 8192);
+
+                if ($chunk === false) {
+                    unset($open[$fd]);
+                    continue;
+                }
+
+                $room         = self::MAX_PIPE_BYTES - strlen($kept[$fd]);
+                $kept[$fd]   .= $room > 0 ? substr($chunk, 0, $room) : '';
+                $dropped[$fd] += max(0, strlen($chunk) - $room);
+
+                if (feof($stream)) {
+                    unset($open[$fd]);
+                }
+            }
+        }
+
+        if (!$timedOut) {
+            $status = proc_get_status($process);
+
+            while ($status['running'] === true && microtime(true) < $deadline) {
+                usleep(20_000);
+                $status = proc_get_status($process);
+            }
+
+            $timedOut = $status['running'] === true;
+        }
+
+        if ($timedOut) {
+            proc_terminate($process);
+            usleep(100_000);
+        }
+
         fclose($pipes[1]);
         fclose($pipes[2]);
 
-        return ['exit' => proc_close($process), 'output' => $stdout . $stderr];
+        $stdout = $kept[1];
+        $stderr = $kept[2];
+
+        if ($dropped[1] > 0) {
+            $stdout .= sprintf("\n[pipe cap: %d stdout byte(s) dropped past MAX_PIPE_BYTES]", $dropped[1]);
+        }
+
+        if ($dropped[2] > 0) {
+            $stderr .= sprintf("\n[pipe cap: %d stderr byte(s) dropped past MAX_PIPE_BYTES]", $dropped[2]);
+        }
+
+        if ($timedOut) {
+            $stderr .= sprintf("\n[gate spawn exceeded %ds wall bound and was terminated]", self::GATE_SPAWN_TIMEOUT_SEC);
+        }
+
+        return ['exit' => $timedOut ? -1 : proc_close($process), 'output' => $stdout . $stderr];
     }
 
     /**
