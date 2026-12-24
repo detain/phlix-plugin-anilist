@@ -505,7 +505,9 @@ class AniListApi
      * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
      * inside the plugin's own internals, and none were found in the host's
      * PHP or any sibling plugin. It is kept as public API surface on
-     * purpose — documented contract, not unnoticed internal dead code.
+     * purpose — documented contract, not unnoticed internal dead code
+     * (adopted for S-anilist-022: request shape and error mapping are
+     * pinned in tests/Unit/AniListPublicSurfaceContractTest.php).
      *
      * @param string $search Search query
      * @param int $page Page number (1-indexed; values below 1 clamp to 1)
@@ -544,7 +546,9 @@ class AniListApi
      * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
      * inside the plugin's own internals, and none were found in the host's
      * PHP or any sibling plugin. It is kept as public API surface on
-     * purpose — documented contract, not unnoticed internal dead code.
+     * purpose — documented contract, not unnoticed internal dead code
+     * (adopted for S-anilist-022: request shape and error mapping are
+     * pinned in tests/Unit/AniListPublicSurfaceContractTest.php).
      *
      * @param string $search Search query
      * @param int $page Page number (1-indexed; values below 1 clamp to 1)
@@ -583,7 +587,9 @@ class AniListApi
      * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
      * inside the plugin's own internals, and none were found in the host's
      * PHP or any sibling plugin. It is kept as public API surface on
-     * purpose — documented contract, not unnoticed internal dead code.
+     * purpose — documented contract, not unnoticed internal dead code
+     * (adopted for S-anilist-022: request shape and error mapping are
+     * pinned in tests/Unit/AniListPublicSurfaceContractTest.php).
      *
      * A not-found answer — the GraphQL "Not found" error or an HTTP 404 from
      * the transport — is the documented `null` outcome, not an exception;
@@ -725,6 +731,9 @@ class AniListApi
      * A page of Media entries for AniList ids in ONE request — the
      * id_in twin of {@see self::getMediaByMalIds()}, carrying its admission,
      * absence-is-a-key, and failed-request-throws laws unchanged.
+     *
+     * Adopted for S-anilist-022: request shape and error mapping are pinned
+     * in tests/Unit/AniListPublicSurfaceContractTest.php.
      *
      * @param array<array-key, mixed> $ids AniList media ids; every member
      *                                     must be an int
@@ -1013,7 +1022,9 @@ class AniListApi
      * 2026-12-01 for phlix-anilist-058: this wrapper has zero call sites
      * inside the plugin's own internals, and none were found in the host's
      * PHP or any sibling plugin. It is kept as public API surface on
-     * purpose — documented contract, not unnoticed internal dead code.
+     * purpose — documented contract, not unnoticed internal dead code
+     * (adopted for S-anilist-022: request shape and error mapping are
+     * pinned in tests/Unit/AniListPublicSurfaceContractTest.php).
      *
      * The one page fetched per call is sorted by MEDIA_ID, mirroring
      * {@see self::getUserAnimeList()}: a host consumer that stitches pages
