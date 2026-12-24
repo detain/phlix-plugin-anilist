@@ -194,19 +194,27 @@ class AniListApi
     }
 
     /**
-     * Execute a GraphQL query against the AniList API.
+     * Execute a GraphQL document — query or mutation — against the AniList API.
      *
-     * @param string $query The GraphQL query string
-     * @param array<string, mixed> $variables Query variables
+     * Dual role, stated plainly (phlix-anilist-043): the read wrappers pass
+     * query documents through here, and the write paths
+     * ({@see self::saveEpisodeProgress()}, {@see self::toggleFavorite()} et
+     * al.) pass mutation documents through the same transport entry. The
+     * wire field is named `query` because the GraphQL protocol names it so;
+     * that is the envelope key, not a claim about the operation of the
+     * document riding inside it.
+     *
+     * @param string $document The GraphQL query or mutation document
+     * @param array<string, mixed> $variables Document variables
      *
      * @return array<string, mixed> Decoded response data
      *
      * @throws AniListApiException On GraphQL errors
      */
-    public function query(string $query, array $variables = []): array
+    public function execute(string $document, array $variables = []): array
     {
         $response = $this->http->post(self::BASE_URL, [
-            'query' => $query,
+            'query' => $document,
             'variables' => $variables,
         ], $this->headers());
 
@@ -246,7 +254,7 @@ class AniListApi
      * classification the plugin's connection circuit counts from. Every
      * other arm is deliberately NOT auth — the 429/5xx ladder, transport
      * faults, and the HTTP-200 GraphQL error envelopes (which carry no
-     * status at all, see {@see query()} above) all leave a working token
+     * status at all, see {@see execute()} above) all leave a working token
      * working, and this file's own law forbids classifying from composed
      * message prose (a revoked-token notice merely quoted into an envelope
      * would otherwise launder transient faults into auth verdicts).
@@ -301,8 +309,12 @@ class AniListApi
      * `$e->getMessage()`. The HTTP-status path already got the transport's
      * scrub-and-cap (HttpClient); the HTTP-200 GraphQL errors envelope gets
      * the SAME treatment now, per message, and the number of composed
-     * messages is capped with the overflow named, so a thousand-entry
-     * `errors` array cannot turn one exception into a thousand log segments.
+     * messages is capped, so a thousand-entry `errors` array cannot turn
+     * one exception into a thousand log segments. Drops are counted in two
+     * distinct classes (phlix-anilist-041): malformed entries (non-array or
+     * message-less) and MAX overflow, each named by its own tail — one
+     * shared counter told an operator "2 more errors" identically for a
+     * 2-entry shape problem and a 200-entry flood.
      *
      * @param array<mixed, mixed> $errors Raw decoded `errors` fragment
      *
@@ -311,16 +323,17 @@ class AniListApi
     private static function formatGraphQLErrors(array $errors): string
     {
         $messages = [];
-        $dropped = 0;
+        $malformed = 0;
+        $overflow = 0;
 
         foreach ($errors as $error) {
             if (is_array($error) === false || isset($error['message']) === false) {
-                $dropped++;
+                $malformed++;
                 continue;
             }
 
             if (count($messages) >= self::MAX_GRAPHQL_ERROR_MESSAGES) {
-                $dropped++;
+                $overflow++;
                 continue;
             }
 
@@ -349,8 +362,12 @@ class AniListApi
             return 'AniList GraphQL error';
         }
 
-        if ($dropped > 0) {
-            $messages[] = '(+' . $dropped . ' more errors)';
+        if ($overflow > 0) {
+            $messages[] = '(+' . $overflow . ' more errors)';
+        }
+
+        if ($malformed > 0) {
+            $messages[] = '(+' . $malformed . ' malformed errors dropped)';
         }
 
         return implode('; ', $messages);
@@ -511,7 +528,7 @@ class AniListApi
         }
         GRAPHQL;
 
-        $data = $this->query($query, [
+        $data = $this->execute($query, [
             'search' => $search,
             'page' => max(1, $page),
             'perPage' => max(1, min($perPage, 50)),
@@ -550,7 +567,7 @@ class AniListApi
         }
         GRAPHQL;
 
-        $data = $this->query($query, [
+        $data = $this->execute($query, [
             'search' => $search,
             'page' => max(1, $page),
             'perPage' => max(1, min($perPage, 50)),
@@ -590,7 +607,7 @@ class AniListApi
         GRAPHQL;
 
         try {
-            $data = $this->query($query, ['id' => $id]);
+            $data = $this->execute($query, ['id' => $id]);
         } catch (AniListApiException $e) {
             if ($e->isNotFound() === false) {
                 throw $e;
@@ -629,7 +646,7 @@ class AniListApi
         GRAPHQL;
 
         try {
-            $data = $this->query($query, ['idMal' => $malId]);
+            $data = $this->execute($query, ['idMal' => $malId]);
         } catch (AniListApiException $e) {
             if ($e->isNotFound() === false) {
                 throw $e;
@@ -699,7 +716,7 @@ class AniListApi
         }
         GRAPHQL;
 
-        $data = $this->query($query, ['ids' => $ids, 'perPage' => count($ids)]);
+        $data = $this->execute($query, ['ids' => $ids, 'perPage' => count($ids)]);
 
         return self::keyPageList($data, 'media', 'idMal');
     }
@@ -738,7 +755,7 @@ class AniListApi
         }
         GRAPHQL;
 
-        $data = $this->query($query, ['ids' => $admitted, 'perPage' => count($admitted)]);
+        $data = $this->execute($query, ['ids' => $admitted, 'perPage' => count($admitted)]);
 
         return self::keyPageList($data, 'media', 'id');
     }
@@ -847,7 +864,7 @@ class AniListApi
         }
         GRAPHQL;
 
-        $data = $this->query($query);
+        $data = $this->execute($query);
 
         /** @var mixed $viewer */
         $viewer = $data['Viewer'] ?? null;
@@ -870,7 +887,7 @@ class AniListApi
      *                  answer is malformed (a missing entry and junk shape are
      *                  both "nothing to compare against")
      *
-     * @throws AniListApiException Transport/API failure (caller fail-sots)
+     * @throws AniListApiException Transport/API failure (caller fail-safes)
      */
     public function getMediaListProgress(int $mediaId): ?int
     {
@@ -884,7 +901,7 @@ class AniListApi
         }
         GRAPHQL;
 
-        $data = $this->query($query, ['id' => $mediaId]);
+        $data = $this->execute($query, ['id' => $mediaId]);
 
         /** @var mixed $media */
         $media = $data['Media'] ?? null;
@@ -984,7 +1001,7 @@ class AniListApi
         }
         GRAPHQL;
 
-        $data = $this->query($query, $variables);
+        $data = $this->execute($query, $variables);
 
         return self::readPageList($data, 'mediaList');
     }
@@ -1052,7 +1069,7 @@ class AniListApi
         }
         GRAPHQL;
 
-        $data = $this->query($query, $variables);
+        $data = $this->execute($query, $variables);
 
         return self::readPageList($data, 'mediaList');
     }
@@ -1103,7 +1120,7 @@ class AniListApi
             $variables['status'] = $status;
         }
 
-        $data = $this->query($mutation, $variables);
+        $data = $this->execute($mutation, $variables);
 
         return self::readMutationPayload($data, 'SaveMediaListEntry');
     }
@@ -1182,7 +1199,7 @@ class AniListApi
         }
         GRAPHQL;
 
-        $data = $this->query($mutation, [$argument => $mediaId]);
+        $data = $this->execute($mutation, [$argument => $mediaId]);
 
         return self::readMutationPayload($data, 'ToggleFavourite');
     }
@@ -1232,7 +1249,7 @@ class AniListApi
             $variables['progress'] = $progress;
         }
 
-        $data = $this->query($mutation, $variables);
+        $data = $this->execute($mutation, $variables);
 
         return self::readMutationPayload($data, 'SaveMediaListEntry');
     }

@@ -678,6 +678,60 @@ final class AniListApiTest extends TestCase
         $api->getMediaById(1);
     }
 
+    public function testFormatGraphQLErrorsNamesMalformedDropsDistinctly(): void
+    {
+        // phlix-anilist-041: a shape problem used to report through the SAME
+        // '(+N more errors)' tail as a MAX overflow, so an operator reading
+        // "2 more errors" could not tell a two-entry junk envelope from a
+        // two-hundred-entry flood. Malformed entries (non-array / message-
+        // less) get their own named tail and never borrow the overflow's.
+        $http = new MockHttpClient([[
+            'errors' => [
+                ['message' => 'Real error'],
+                'junk-not-an-array',
+                ['status' => 500],
+            ],
+        ]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        try {
+            $api->getMediaById(1);
+            $this->fail('expected AniListApiException for the GraphQL error envelope');
+        } catch (AniListApiException $e) {
+            $message = $e->getMessage();
+        }
+
+        $this->assertStringContainsString('Real error', $message);
+        $this->assertStringContainsString('(+2 malformed errors dropped)', $message, 'the shape drop is named');
+        $this->assertStringNotContainsString('more errors)', $message, 'no overflow tail without an overflow');
+    }
+
+    public function testFormatGraphQLErrorsReportsOverflowAndShapeDropsSeparately(): void
+    {
+        // Both classes at once: 12 well-formed messages overflow the cap by
+        // 7 and 2 junk entries are dropped for shape — the two counts ride
+        // their own tails and never collapse into one number.
+        $errors = [];
+        for ($i = 0; $i < 12; $i++) {
+            $errors[] = ['message' => "err $i"];
+        }
+        $errors[] = 'junk-not-an-array';
+        $errors[] = ['status' => 500];
+
+        $http = new MockHttpClient([['errors' => $errors]]);
+        $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
+
+        try {
+            $api->getMediaById(1);
+            $this->fail('expected AniListApiException for the GraphQL error envelope');
+        } catch (AniListApiException $e) {
+            $message = $e->getMessage();
+        }
+
+        $this->assertStringContainsString('(+7 more errors)', $message, 'the overflow is named');
+        $this->assertStringContainsString('(+2 malformed errors dropped)', $message, 'the shape drop is named');
+    }
+
     public function testFormatGraphQLErrorsNamesAnUnserializableMessage(): void
     {
         // json_encode() is string|false. A remote-controlled non-string
@@ -727,7 +781,7 @@ final class AniListApiTest extends TestCase
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         try {
-            $api->query('query { Media { id } }');
+            $api->execute('query { Media { id } }');
             $this->fail('a present errors key is a fault, never a silent success');
         } catch (AniListApiException $e) {
             $this->assertStringContainsString('malformed errors envelope', $e->getMessage());
@@ -763,7 +817,7 @@ final class AniListApiTest extends TestCase
         $api = new AniListApi($http, self::ACCESS_TOKEN, new NullLogger());
 
         try {
-            $api->query('query { Media { id } }');
+            $api->execute('query { Media { id } }');
             $this->fail('expected the malformed envelope to throw');
         } catch (AniListApiException $e) {
             $message = $e->getMessage();
