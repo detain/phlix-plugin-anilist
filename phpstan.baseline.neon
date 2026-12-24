@@ -28,7 +28,7 @@ parameters:
 			# in the released v1.2.x tags: the probe is deploy-matrix defense and
 			# the fallback debug-skip is live code on release hosts — phpstan
 			# analyses against the modern-surface mirror in tests/Stub/, so the
-			# probe "always" passes (same posture as the Timer::sleep entry).
+			# probe "always" passes.
 			message: '#^Call to function method_exists\(\) with Phlix\\Media\\Library\\ItemRepository and ''findByMetadataField'' will always evaluate to true\.$#'
 			identifier: function.alreadyNarrowedType
 			count: 1
@@ -40,8 +40,8 @@ parameters:
 			# host master at all. The probe is deploy-matrix defense and the
 			# per-id fallback arm is the only live path on every current host;
 			# phpstan analyses against the mirror in tests/Stub/, so the probe
-			# "always" passes (same posture as the findByMetadataField and
-			# Timer::sleep entries above).
+			# "always" passes (same posture as the findByMetadataField entry
+			# above).
 			# S-anilist-37 added the second probe site — hostSetLookupByStatuses,
 			# the removal-convergence enumeration, same requested seam and same
 			# deploy-matrix posture — so the count was re-blessed 1 -> 2 from the
@@ -50,17 +50,6 @@ parameters:
 			identifier: function.alreadyNarrowedType
 			count: 2
 			path: src/AniListPlugin.php
-
-		-
-			# Runtime version-drift guard (workerman hosts older than the
-			# v5.2.3 mirror behind tests/Stub/ lack Timer::sleep): phpstan
-			# analyses against the stub, so the probe "always" passes. The
-			# fallback usleep() branch is live code on old hosts — guard and
-			# baseline entry both stay.
-			message: '#^Call to function method_exists\(\) with ''Workerman\\\\Timer'' and ''sleep'' will always evaluate to true\.$#'
-			identifier: function.alreadyNarrowedType
-			count: 1
-			path: src/HttpClient.php
 
 		-
 			# json_decode(..., true) yields array<mixed,mixed>; the declared

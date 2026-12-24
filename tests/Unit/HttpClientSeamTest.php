@@ -169,6 +169,8 @@ final class HttpClientSeamTest extends TestCase
         $ref = new \ReflectionClass(HttpClient::class);
         $tickSec = $ref->getConstant('TICK_SEC');
         $cap = $ref->getConstant('TICK_MAX_SEC');
+        $this->assertIsFloat($tickSec);
+        $this->assertIsFloat($cap);
 
         $this->assertSame($tickSec, $interval->getValue($client), 'a fresh client starts the wait at the responsive floor');
 

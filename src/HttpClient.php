@@ -959,14 +959,17 @@ class HttpClient implements HttpClientInterface
      *
      * The old gate was class_exists()+method_exists() followed by an UNGUARDED
      * {@see \Workerman\Timer::sleep()}. A present-but-throwing runtime (no
-     * coroutine to suspend in) then escaped the typed AniListApiException
+     * suspension to hand control to) then escaped the typed AniListApiException
      * contract every caller programs against, and a present-but-non-yielding
      * runtime (Workerman's default loop usleeps the whole interval inside
-     * Timer::sleep) blocked the worker silently. Now the coroutine-context
-     * gate refuses the second regime — the same law the transport router
-     * applies — and the {@see self::cooperativeSleepAvailable()} try/catch
-     * proof absorbs the first; either failure falls to the bounded blocking
-     * primitive, whose interval is itself capped at MAX_BACKOFF_SEC by
+     * Timer::sleep) blocked the worker silently. The coroutine-context gate
+     * narrows which runtimes the probe is even asked, and the
+     * {@see self::cooperativeSleepAvailable()} try/catch proof absorbs the
+     * throw — it cannot detect a call that neither throws nor yields, so on a
+     * loop class that usleeps inline the wall-clock block equals what the
+     * bounded fallback would have paid anyway (no regression, no yield claim);
+     * either failure falls to the bounded blocking primitive, whose interval
+     * is itself capped at MAX_BACKOFF_SEC by
      * {@see retryAfterSeconds()} upstream. Protected so tests can assert the
      * backoff was invoked without actually waiting.
      *
@@ -999,12 +1002,15 @@ class HttpClient implements HttpClientInterface
      * Whether {@see \Workerman\Timer::sleep()} actually yields this runtime.
      *
      * The proof is the call itself under try/catch, mirroring the plugin's
-     * cooperativeSleepAvailable() (phlix-anilist-002): outside a coroutine
-     * the vendored sleep throws (no suspension to hand control to), and a
-     * workerman build without sleep() lands in the same catch (the thrown
-     * Error is a Throwable), so no method_exists() probe is needed. The
-     * regime where the call neither throws nor yields is not this arm's
-     * question — callers gate on coroutineRuntimeAvailable() first.
+     * cooperativeSleepAvailable() (phlix-anilist-002): the vendored sleep
+     * throws when there is no suspension to hand control to, and a workerman
+     * build without sleep() lands in the same catch (the thrown Error is a
+     * Throwable), so no method_exists() probe is needed. What the proof
+     * absorbs is the THROW only: a loop class whose sleep usleeps inline
+     * returns normally and answers true here — callers gate on
+     * coroutineRuntimeAvailable() first, and even when that gate opens onto
+     * such a loop the block equals what the blockingSleep() fallback would
+     * have paid, so the wall-clock cost is unchanged.
      *
      * Protected so tests pin the outcome without a real Workerman runtime;
      * no test binds the Workerman\Timer name in-process (the pacing suite's
