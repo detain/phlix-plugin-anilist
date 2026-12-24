@@ -310,35 +310,72 @@ Uninstalling from the admin UI (or
 `php bin/phlix plugin:uninstall phlix-plugin-anilist`) removes
 the plugin's `plugins` row and its `settings_json` — which contains the
 plaintext `access_token`, so deleting the row deletes the stored credential.
-Two classes of data deliberately **survive** an uninstall:
+Three classes of data deliberately **survive** an uninstall:
 
-- **`anilist_*` metadata keys already written into media items'
-  `metadata_json`** — `anilist_id`, `anilist_status`, `anilist_score`,
-  `anilist_score_format`, `anilist_progress`. They are plain item metadata
-  (the same shape the MyAnimeList path stores as `mal_id`), nothing reads
-  them once the plugin is gone, and the plugin never bulk-deletes library
-  data. Removing them is a manual, per-item or `UPDATE`-level library
-  cleanup decision for the host operator.
+- **The plugin-namespaced `anilist_*` keys the watchlist write-back stores
+  in media items' `metadata_json`** — `anilist_id`, `anilist_status`,
+  `anilist_score`, `anilist_score_format`, `anilist_progress`. These are
+  plain item metadata, nothing on the host reads them once the plugin is
+  gone, and the plugin never bulk-deletes library data. Removing them is a
+  manual, per-item or `UPDATE`-level library cleanup decision for the host
+  operator.
+- **The host-canonical keys the enrichment gap-fill merge writes into the
+  top level of `metadata_json`.** This is the larger footprint, and unlike
+  the keys above it is made of the host's OWN names: `mal_id`,
+  `title_romaji`, `title_english`, `title_native`, `description`,
+  `average_score`, `popularity`, `favourites`, `genres`, `format`,
+  `status`, `episodes`, `duration`, `chapters`, `volumes`, `season`,
+  `season_year`, `cover_image_large`, `cover_image_extralarge`,
+  `banner_image`, `start_date`, `end_date`, `next_airing_episode` (plus
+  `anilist_id`, shared with the watchlist keys above). These ARE read by
+  host code: the library's genre extraction consumes `genres`, feed and UI
+  readers consume `description`, and `season` lands in the slot the
+  scanner reads (numeric-guarded there today, so AniList's string value
+  sits inert-but-present). The merge is gap-fill only — a key another
+  provider already filled with a non-empty value is never overwritten —
+  but whatever it does fill becomes permanent library data: AniList's
+  `genres` or `description` landing where another provider left a gap
+  survives the uninstall and keeps being read as if it came from the
+  gap's own provider. The exact set of canonical keys the merge may write
+  is pinned by `tests/Unit/AniListPersistenceTest.php`
+  (`test_gap_fill_merge_writes_exactly_the_pinned_canonical_key_set`);
+  change the projection and that pin fails, and this list must be kept
+  current with it.
 - **The election lock directory itself** — the private per-UID directory
-  named in **Election lock** above: lockfiles self-unlink at release and
-  `onDisable()`, so a clean uninstall leaves at most an empty directory,
-  subject to the same `PrivateTmp`/shared-`/tmp` disposition described there.
-  If you configured `PHLIX_ANILIST_LOCK_SALT` in an environment file, that
-  file is owner-managed and removed by you, not by the plugin.
+  named in **Election lock** above: the lockfile self-unlinks at release,
+  and `onDisable()` sweeps the whole residue set beside it — the shared
+  per-account budget-slot ledger and the walk-watermark cursor file
+  (S-anilist-015) — so a clean uninstall leaves at most an empty
+  directory, subject to the same `PrivateTmp`/shared-`/tmp` disposition
+  described there. If you configured `PHLIX_ANILIST_LOCK_SALT` in an
+  environment file, that file is owner-managed and removed by you, not by
+  the plugin.
 
 ## Troubleshooting
 
 **A pasted token or username is refused ("dirty paste").**
 A trailing newline from a normal paste is trimmed and accepted. Anything
 still dirty after the trim — an interior space, a tab, a control or ANSI
-escape sequence carried along with the value — is refused at the settings
-boundary: nothing is stored, the plugin reports `has_token: false` (or an
-empty username), and sync stays off until a clean value is saved. Since the
-admin UI keeps showing what you pasted, the refusal is announced once per
+escape sequence carried along with the value — is refused at the plugin's
+parse boundary. **Refused does not mean unsaved**: the current host
+persists the submitted settings blob to `plugins.settings_json` *before*
+the plugin ever validates it, so the dirty value — control and escape
+sequences included, by this paragraph's own definition of dirty — IS at
+rest in the database and in every raw backup, exactly where the
+plaintext-token notice under **Settings** above warns such values live.
+What the refusal means is that at load time the plugin drops the value
+from its in-memory projection: it reports `has_token: false` (or an empty
+username) and runs unconfigured — sync stays off — until a clean value
+replaces the dirty one in the store. The admin UI keeps showing what you
+pasted precisely because it was stored; the refusal is announced once per
 save with a warning log line naming the refused field
 (`AniList: stored access_token refused at the settings boundary …`); the
-warning never echoes the value itself. Self-check: re-paste the token from
-the developer page (not from a terminal or chat app that can inject
+warning never echoes the value itself. Closing the at-rest half is a
+host-side gap this plugin cannot fix: the save path would have to
+sanitize before persist — reject dirty secrets at save, or strip control
+characters there — rather than trusting the plugin's load-time refusal to
+keep them out of the database. Self-check: re-paste the token from the
+developer page (not from a terminal or chat app that can inject
 characters), save, and confirm the warning is gone.
 
 **Sync stopped working about a year after setup (expired token).**

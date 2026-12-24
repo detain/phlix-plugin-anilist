@@ -361,6 +361,94 @@ final class AniListPersistenceTest extends TestCase
 
         $this->assertSame(99, $metadata['anilist_id']);
     }
+
+    /**
+     * S-anilist-027 / phlix-anilist-003: the enrichment projection is merged
+     * into the TOP LEVEL of metadata_json under the HOST's own canonical key
+     * names (`genres`, `description`, `season`, ...) — not under an
+     * `anilist_*` namespace — so those keys survive an uninstall as live
+     * library data. The README's Uninstall section enumerates exactly this
+     * footprint; this test pins the set it must enumerate. If
+     * buildMetadataFromEntry gains, drops or renames a key, the merge may
+     * write a different footprint than the README promises and this
+     * assertion fails first.
+     */
+    public function test_gap_fill_merge_writes_exactly_the_pinned_canonical_key_set(): void
+    {
+        $repo = new ItemRepository();
+        $plugin = $this->makePlugin($repo, null, new NullLogger());
+
+        // Maximally populated raw entry: every projection field non-empty, so
+        // the merge is offered every key it could ever be asked to write
+        // (an EMPTY incoming value never contributes — that half is pinned
+        // by the removal-law tests, not here).
+        $entry = [
+            'id' => 99,
+            'idMal' => 1,
+            'title' => ['romaji' => 'R', 'english' => 'E', 'native' => 'N'],
+            'description' => 'A synopsis.',
+            'averageScore' => 85,
+            'popularity' => 1000,
+            'favourites' => 5,
+            'genres' => ['Action'],
+            'format' => 'TV',
+            'status' => 'FINISHED',
+            'episodes' => 12,
+            'duration' => 24,
+            'chapters' => 3,
+            'volumes' => 2,
+            'season' => 'WINTER',
+            'seasonYear' => 1998,
+            'coverImage' => ['large' => 'https://cdn.example/cover.png', 'extraLarge' => 'https://cdn.example/cover-xl.png'],
+            'bannerImage' => 'https://cdn.example/banner.png',
+            'startDate' => ['year' => 1998, 'month' => 4, 'day' => 2],
+            'endDate' => ['year' => 1999, 'month' => 4, 'day' => 24],
+            'nextAiringEpisode' => ['episode' => 13, 'airingAt' => 1000000],
+        ];
+
+        $projection = $this->invoke($plugin, 'buildMetadataFromEntry', $entry);
+
+        // Gap-fill against an empty row: every non-empty incoming key lands.
+        $merged = $this->invoke($plugin, 'gapFillMerge', [], $projection, false, []);
+
+        /** The exact written-key set the README Uninstall section enumerates. */
+        $expected = [
+            'anilist_id',
+            'mal_id',
+            'title_romaji',
+            'title_english',
+            'title_native',
+            'description',
+            'average_score',
+            'popularity',
+            'favourites',
+            'genres',
+            'format',
+            'status',
+            'episodes',
+            'duration',
+            'chapters',
+            'volumes',
+            'season',
+            'season_year',
+            'cover_image_large',
+            'cover_image_extralarge',
+            'banner_image',
+            'start_date',
+            'end_date',
+            'next_airing_episode',
+        ];
+        sort($expected);
+
+        $written = array_keys($merged);
+        sort($written);
+
+        $this->assertSame(
+            $expected,
+            $written,
+            'the gap-fill merge must write exactly the canonical key set the README documents'
+        );
+    }
 }
 
 /**
