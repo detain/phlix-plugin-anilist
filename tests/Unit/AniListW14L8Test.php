@@ -316,9 +316,10 @@ final class AniListW14L8Test extends TestCase
         );
         $this->assertMatchesRegularExpression(
             '/@var array\{done: bool, status: int, body: string, '
-                . 'retry_after: string\|null, error: string\|null\} \$state/',
+                . 'retry_after: string\|null, error: string\|null, overflow: bool, streamed: int\} \$state/',
             $httpSrc,
-            'the wait-state shape was only ever proven by the happy path; it is now declared'
+            'the wait-state shape was only ever proven by the happy path; it is now declared '
+                . '(phlix-anilist-040 widened it with the streaming-ceiling keys)'
         );
         $this->assertMatchesRegularExpression(
             '/is_string\(\$retryAfter\) === true/',

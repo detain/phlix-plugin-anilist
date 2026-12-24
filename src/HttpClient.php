@@ -125,10 +125,18 @@ class HttpClient implements HttpClientInterface
      * or compromised upstream answering 200 with a gigabyte JSON inflates
      * the resident worker through both the decoder (decode multiplies
      * memory several-fold) and the retained copy. Strict TLS to a fixed
-     * endpoint keeps this defense-in-depth, and the vendor buffers the
-     * message before this seam sees it — what the ceiling guarantees is
-     * that no response above it is ever decoded, duplicated into handler
-     * state, or kept alive in a resident worker.
+     * endpoint keeps this defense-in-depth. Both transports now enforce the
+     * ceiling while streaming: the cURL WRITEFUNCTION sink refuses the
+     * delivery chunk that breaches it, and the async path counts the
+     * vendor's per-chunk `progress` event and aborts the transfer at the
+     * same point (phlix-anilist-040, closing finding anilist-029); the
+     * buffered check in request() stays the final backstop. What the
+     * ceiling guarantees is that no response above it is ever decoded,
+     * duplicated into handler state, or kept alive in a resident worker.
+     * The honest slack is one delivery chunk: the abort lands at the chunk
+     * that breaches the cap, and on a chunked-encoding upstream the
+     * vendor's own parse accumulator can hold one declared HTTP chunk
+     * before the first progress event fires.
      */
     private const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
@@ -429,6 +437,16 @@ class HttpClient implements HttpClientInterface
      * {@see self::sendOnceCurl()} instead — usleep() on a non-yielding loop
      * would block the whole worker for up to MAX_WAIT_SEC.
      *
+     * The size ceiling rides the stream: the vendor emits every delivery
+     * chunk through the `progress` option BEFORE writing it to the response
+     * body, and a throwing listener is routed through emitError, which
+     * destroys the connection — so an oversized answer is aborted at the
+     * breaching chunk instead of being fully buffered first
+     * (phlix-anilist-040, finding anilist-029; parity with the cURL
+     * WRITEFUNCTION sink). The honest slack is one delivery chunk: on a
+     * chunked-encoding upstream the vendor's own parse accumulator can
+     * hold one declared HTTP chunk before the first progress event fires.
+     *
      * @param string $method HTTP method
      * @param string $url Request URL
      * @param string|null $requestBody Pre-encoded POST body (null for GET)
@@ -447,7 +465,11 @@ class HttpClient implements HttpClientInterface
          * happy path, and the closures below wrote whatever the vendor
          * handed them into it.
          *
-         * @var array{done: bool, status: int, body: string, retry_after: string|null, error: string|null} $state
+         * `streamed` counts the bytes the progress listener has accepted and
+         * `overflow` latches the refusal, so the ceiling survives the whole
+         * wait — see the `progress` arm below (phlix-anilist-040).
+         *
+         * @var array{done: bool, status: int, body: string, retry_after: string|null, error: string|null, overflow: bool, streamed: int} $state
          */
         $state = [
             'done' => false,
@@ -455,6 +477,8 @@ class HttpClient implements HttpClientInterface
             'body' => '',
             'retry_after' => null,
             'error' => null,
+            'overflow' => false,
+            'streamed' => 0,
         ];
 
         $parsedHost = parse_url($url, PHP_URL_HOST);
@@ -482,6 +506,15 @@ class HttpClient implements HttpClientInterface
                 'method' => $method,
                 'headers' => $headers,
                 'success' => function ($response) use (&$state): void {
+                    if ($state['overflow'] === true) {
+                        // The ceiling already spoke mid-stream: a late
+                        // success must not launder a truncated body into
+                        // the decoder. Close the wait anyway — the
+                        // overflow arm below names the fault.
+                        $state['done'] = true;
+
+                        return;
+                    }
                     $state['status'] = (int) $response->getStatusCode();
                     $state['body'] = (string) $response->getBody();
                     $retryAfter = $response->getHeaderLine('Retry-After');
@@ -497,6 +530,32 @@ class HttpClient implements HttpClientInterface
                         ? $error->getMessage()
                         : (is_scalar($error) === true ? (string) $error : 'unknown transport error');
                     $state['done'] = true;
+                },
+                // The vendor emits EVERY delivery chunk through this
+                // listener before writing it to the response body
+                // (workerman/http-client Request::writeToResponse), and
+                // routes a throwing listener through emitError — which
+                // destroys the connection. Counting here aborts the
+                // transfer at the chunk that breaches the ceiling instead
+                // of waiting for the whole body to materialize (finding
+                // anilist-029; parity with the cURL WRITEFUNCTION sink).
+                'progress' => function ($chunk) use (&$state): void {
+                    if (is_string($chunk) === false) {
+                        // Unmeasurable buffer: fail closed — a chunk whose
+                        // size cannot be counted must not slip past the
+                        // ceiling unmeasured.
+                        $state['overflow'] = true;
+
+                        throw new \RuntimeException('unmeasurable response chunk');
+                    }
+
+                    if ($state['streamed'] + strlen($chunk) > self::MAX_RESPONSE_BYTES) {
+                        $state['overflow'] = true;
+
+                        throw new \RuntimeException('AniList response body exceeded the ceiling');
+                    }
+
+                    $state['streamed'] += strlen($chunk);
                 },
             ];
 
@@ -534,6 +593,17 @@ class HttpClient implements HttpClientInterface
         $deadlineNs = $this->monotonicNs() + (int) (self::MAX_WAIT_SEC * 1_000_000_000);
         while ($state['done'] === false && $this->monotonicNs() < $deadlineNs) {
             $this->tick();
+        }
+
+        if ($state['overflow'] === true) {
+            // The streaming ceiling fired mid-transfer. Speak the same size
+            // law the cURL sink's overflow re-raise and the request()
+            // backstop carry — never the generic transport wrap the
+            // vendor-abort text would land in (anilist-029).
+            throw new AniListApiException(
+                'AniList response body exceeded the '
+                . intdiv(self::MAX_RESPONSE_BYTES, 1024 * 1024) . ' MiB response ceiling'
+            );
         }
 
         if ($state['error'] !== null) {
