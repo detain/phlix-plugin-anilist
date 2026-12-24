@@ -50,6 +50,13 @@
  *     the SAME walk under the SAME delta watermark. A cooperative host pays
  *     the wait in-process and never defers; a long fixture walk finishes
  *     across ticks, advancing page by page, never restarting.
+ * 13. the coverage verdict of the statuses a prior hop walked travels in the
+ *     saved position (S-anilist-018 round 1): the resume hop SKIPS everything
+ *     ahead of the saved page, so a capped or API-faulted status ahead of it
+ *     must still hold the delta watermark and must still bar the removal sweep
+ *     — a skipped status is not a covered one. The armed hop itself is refused
+ *     by the generation guard (a stale cycle) and by the cleared-position
+ *     guard, and dials its saved page when neither refuses.
  *
  * The drain timer is observed through the protected addOneShotTimer() seam
  * (the AniListDrainGateTest posture); the pacing branches through the
@@ -77,6 +84,13 @@ final class AniListProgressPacingTest extends TestCase
 {
     /** The block cap shipped for degraded page pacing (PAGE_SLEEP_BLOCK_CAP_SEC). */
     private const BLOCK_CAP_SEC = 0.05;
+
+    /**
+     * The pagination cap shipped for a status walk (MAX_SYNC_PAGES). Mirrored
+     * here as the fixture's dial count; drift is policed by the pins that
+     * assert the cap warning really fired.
+     */
+    private const MAX_SYNC_PAGES = 100;
 
     // ------------------------------------------------------------- helpers
 
@@ -107,6 +121,21 @@ final class AniListProgressPacingTest extends TestCase
 
         if (!is_array($value)) {
             $this->fail(sprintf('reflected property %s must be an array, got %s', $name, get_debug_type($value)));
+        }
+
+        return $value;
+    }
+
+    /**
+     * Typed boundary for reflection reads the test increments — narrowing
+     * happens with a real is_int check, never a cast of mixed (phpstan L9).
+     */
+    private function getIntProp(object $obj, string $name): int
+    {
+        $value = $this->getProp($obj, $name);
+
+        if (!is_int($value)) {
+            $this->fail(sprintf('reflected property %s must be an int, got %s', $name, get_debug_type($value)));
         }
 
         return $value;
@@ -830,6 +859,148 @@ final class AniListProgressPacingTest extends TestCase
         $this->assertNull($this->getProp($plugin, 'walkResume'), 'a completed walk holds no resume position');
     }
 
+    public function test_aCappedStatusAheadOfADeferralStillHoldsTheCursorAcrossTheResume(): void
+    {
+        // S-anilist-018 round 1, critical. CURRENT exhausts MAX_SYNC_PAGES — its
+        // coverage verdict is false — and the SAME hop then defers the first
+        // COMPLETED page. The resume hop skips CURRENT, so the skip must carry
+        // the prior verdict: the delta watermark holds over the 5,000 entries
+        // nobody fetched and the removal sweep stays barred.
+        [$plugin, $api, $logger] = $this->makeWalkPlugin(false, 2);
+        $api->fullPagesByStatus['CURRENT'] = self::MAX_SYNC_PAGES;
+
+        $repo = new ItemRepository();
+        // A stamped row whose identity no page of this walk can witness: only a
+        // fully covered FULL walk may retract it.
+        $repo->rows['ghost'] = [
+            'id' => 'ghost',
+            'name' => 'Ghost',
+            'type' => 'episode',
+            'path' => '/media/ghost',
+            'metadata' => ['anilist_status' => 'CURRENT', 'anilist_id' => 999],
+        ];
+        $this->setProp($plugin, 'itemRepository', $repo);
+        $this->plantDeferSlot($this->deferSlotPath($plugin->dir, 'defer-user'), '1005.000000');
+
+        $hops = 0;
+        $maxHops = 400;
+        while (!$this->hasRecord($logger->records, 'watchlist sync completed') && $hops < $maxHops) {
+            $this->runScheduledSync($plugin);
+            $arms = $plugin->oneShotArms;
+            if (count($arms) <= $hops) {
+                break; // no fresh hop armed (walk finished or aborted)
+            }
+
+            $plugin->fakeNow += $arms[$hops]['delay'];
+            $hops++;
+        }
+
+        $this->assertTrue(
+            $this->hasRecord($logger->records, 'watchlist sync completed'),
+            'the walk finishes across hops (got ' . $api->listCalls . ' dials in ' . $hops . ' hops)'
+        );
+        $cappedDials = 0;
+        foreach ($api->calls as [$status, $page]) {
+            if ($status === 'CURRENT') {
+                $cappedDials++;
+            }
+        }
+
+        $this->assertGreaterThanOrEqual(
+            self::MAX_SYNC_PAGES,
+            $cappedDials,
+            'CURRENT really walked to the pagination cap (the un-covered state this pin is about)'
+        );
+        $this->assertTrue(
+            $this->hasRecord($logger->records, 'hit the pagination cap'),
+            'the cap is announced loudly, as the pagination law requires'
+        );
+        $this->assertGreaterThan(
+            1,
+            count($api->calls),
+            'the resume hop ran the statuses after the capped one'
+        );
+        $this->assertNull(
+            $this->readCursorOf($plugin),
+            'a capped status ahead of a deferral holds the watermark across the resume hop'
+        );
+        $this->assertSame(
+            [],
+            $repo->byMetadataSetCalls,
+            'the removal sweep never ran: a capped walk is not proof of absence'
+        );
+        $this->assertSame([], $repo->updateCalls, 'no live stamp was retracted');
+    }
+
+    public function test_aResumePositionNamingAnUnwalkedStatusIsDroppedNotWalkedPast(): void
+    {
+        // Same root cause, the unguarded `continue` variant: a position whose
+        // status is not in SYNC_STATUSES cannot be picked up, and must not be
+        // trusted either. Skipped whole, the walk would report full coverage
+        // with empty survivor sets — advancing the cursor and sweeping.
+        [$plugin, $api, $logger] = $this->makeWalkPlugin(true, 1);
+        $this->setProp($plugin, 'walkResume', [
+            'status' => 'REPEATING',
+            'page' => 3,
+            'watermark' => 999,
+            'cursor' => null,
+            'full_set_trusted' => true,
+            'covered_so_far' => true,
+            'identity' => $this->identityOf($plugin),
+        ]);
+
+        $this->runWalk($plugin);
+
+        // The identity matches, so only the status law can refuse this resume.
+        $this->assertNull($this->getProp($plugin, 'walkResume'), 'the unresumable position was dropped');
+        $this->assertGreaterThan(0, $api->listCalls, 'the walk ran instead of skipping every status');
+        $this->assertSame('CURRENT', $api->calls[0][0], 'CURRENT was walked, not skipped');
+        $this->assertSame(1, $api->calls[0][1], 'an unresumable position restarts the walk at page 1');
+        $this->assertTrue($this->hasRecord($logger->records, 'watchlist sync completed'));
+    }
+
+    public function test_theArmedResumeTickRefusesAStaleGenerationAndAClearedPosition(): void
+    {
+        // The guard body of armWalkResumeTimer() has to be EXECUTED, not just
+        // armed: every other pacing pin drives the resume by calling
+        // runScheduledSync() itself and never invokes the captured callback.
+
+        // (a) generation clause — a disable bumps it while the position stays.
+        [$plugin, $api] = $this->makeWalkPlugin(false, 2);
+        $this->plantDeferSlot($this->deferSlotPath($plugin->dir, 'defer-user'), '1005.000000');
+        $this->runWalk($plugin);
+        $this->assertSame(0, $api->listCalls, 'hop 1 defers the unpaid page');
+        $this->assertCount(1, $plugin->oneShotArms);
+        $this->setProp($plugin, 'drainGeneration', $this->getIntProp($plugin, 'drainGeneration') + 1);
+        ($plugin->oneShotArms[0]['cb'])();
+        $this->assertSame(0, $api->listCalls, 'a tick from a disabled cycle never dials');
+        $this->assertIsArray($this->getProp($plugin, 'walkResume'), 'the refusal leaves the position alone');
+
+        // (b) position clause — the generation is current but the position is
+        // gone (a completed pass consumed it, or configure() dropped it).
+        [$live, $liveApi] = $this->makeWalkPlugin(false, 2);
+        $this->plantDeferSlot($this->deferSlotPath($live->dir, 'defer-user'), '1005.000000');
+        $this->runWalk($live);
+        $this->assertSame(0, $liveApi->listCalls);
+        $this->setProp($live, 'walkResume', null);
+        ($live->oneShotArms[0]['cb'])();
+        $this->assertSame(0, $liveApi->listCalls, 'no position, no dial');
+
+        // (c) the positive path — the same callback, generation current and
+        // position live, resumes the saved page through runScheduledSync().
+        [$armed, $armedApi] = $this->makeWalkPlugin(false, 2);
+        $this->plantDeferSlot($this->deferSlotPath($armed->dir, 'defer-user'), '1005.000000');
+        $this->runWalk($armed);
+        $this->assertSame(0, $armedApi->listCalls);
+        $armed->fakeNow += $armed->oneShotArms[0]['delay'];
+        ($armed->oneShotArms[0]['cb'])();
+        $this->assertSame([['CURRENT', 1]], $armedApi->calls, 'the armed tick dials the saved page, once');
+        $resume = $this->getProp($armed, 'walkResume');
+        $this->assertIsArray($resume, 'the hop owed the next page and deferred again');
+        $this->assertSame(2, $resume['page'], 'the next owed page is 2');
+        $this->assertCount(2, $armed->oneShotArms, 'that hop armed its own replacement');
+    }
+
     public function test_resumePositionCarryingAForeignIdentityIsDroppedNotResumed(): void
     {
         [$plugin, $api] = $this->makeWalkPlugin(true, 3);
@@ -839,6 +1010,7 @@ final class AniListProgressPacingTest extends TestCase
             'watermark' => 12345,
             'cursor' => null,
             'full_set_trusted' => true,
+            'covered_so_far' => true,
             'identity' => 'a-foreign-fingerprint',
         ]);
 
@@ -858,7 +1030,7 @@ final class AniListProgressPacingTest extends TestCase
         [$plugin] = $this->makeWalkPlugin(false, 1);
         $this->setProp($plugin, 'walkResume', [
             'status' => 'CURRENT', 'page' => 2, 'watermark' => 1, 'cursor' => null,
-            'full_set_trusted' => true, 'identity' => 'x',
+            'full_set_trusted' => true, 'covered_so_far' => true, 'identity' => 'x',
         ]);
 
         $plugin->configure(['access_token' => 'test-token', 'username' => 'defer-user', 'sync_enabled' => true]);
@@ -866,7 +1038,7 @@ final class AniListProgressPacingTest extends TestCase
 
         $this->setProp($plugin, 'walkResume', [
             'status' => 'CURRENT', 'page' => 2, 'watermark' => 1, 'cursor' => null,
-            'full_set_trusted' => true, 'identity' => 'x',
+            'full_set_trusted' => true, 'covered_so_far' => true, 'identity' => 'x',
         ]);
         $plugin->onDisable();
         $this->assertNull($this->getProp($plugin, 'walkResume'), 'onDisable() drops a deferred page');
@@ -884,6 +1056,30 @@ final class AniListProgressPacingTest extends TestCase
         }
 
         return false;
+    }
+
+    /** The live account fingerprint a saved position must carry to be resumed. */
+    private function identityOf(AniListPlugin $plugin): ?string
+    {
+        $identity = $this->invokePrivate($plugin, 'cursorIdentity');
+
+        if ($identity !== null && !is_string($identity)) {
+            $this->fail('cursorIdentity() must return ?string, got ' . get_debug_type($identity));
+        }
+
+        return $identity;
+    }
+
+    /** The stored delta watermark, or null when the walk law holds it back. */
+    private function readCursorOf(AniListPlugin $plugin): ?int
+    {
+        $value = $this->invokePrivate($plugin, 'readSyncCursor');
+
+        if ($value !== null && !is_int($value)) {
+            $this->fail('readSyncCursor() must return ?int, got ' . get_debug_type($value));
+        }
+
+        return $value;
     }
 }
 
@@ -1128,6 +1324,15 @@ final class WalkDeferApi extends AniListApi
 
     public int $listCalls = 0;
 
+    /**
+     * Per-status override of the full-page count — a status whose value is at
+     * or past the pagination cap never answers a short page, so the walk ends
+     * that status UN-covered (the state the S-018 r1 coverage-carry pin needs).
+     *
+     * @var array<string, int>
+     */
+    public array $fullPagesByStatus = [];
+
     public function __construct(private readonly int $fullPagesPerStatus)
     {
         parent::__construct(new ProgressPacingUnusedHttp(), 'test-token', new NullLogger());
@@ -1154,7 +1359,9 @@ final class WalkDeferApi extends AniListApi
         $this->listCalls++;
         $this->calls[] = [$status ?? '', $page];
 
-        if ($status === 'DROPPED' || $page > $this->fullPagesPerStatus) {
+        $fullPages = $this->fullPagesByStatus[$status ?? ''] ?? $this->fullPagesPerStatus;
+
+        if ($status === 'DROPPED' || $page > $fullPages) {
             return [];
         }
 

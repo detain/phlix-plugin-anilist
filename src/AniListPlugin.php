@@ -616,16 +616,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * Written at a page seam on a non-yielding regime by
      * {@see deferWalkPage()} and consumed once by the next walk, which picks
      * the page list up at `page` inside `status` under the ORIGINAL walk's
-     * `watermark`, `cursor` and `full_set_trusted`: the delta law stamps a
-     * walk before its first dial, and a resumed pass that re-stamped it would
-     * let entries changed between the two hops hide below a later filter.
+     * `watermark`, `cursor`, `full_set_trusted` and `covered_so_far`: the delta
+     * law stamps a walk before its first dial, and a resumed pass that
+     * re-stamped it would let entries changed between the two hops hide below a
+     * later filter — and a resumed pass that re-seeded the coverage verdict to
+     * true would let a capped or API-faulted status advance that watermark and
+     * feed the removal sweep (S-anilist-018 r1).
      * Worker-local by law — the survivor sets the removal sweep reads live in
      * this process — so a position carrying another account's fingerprint is
      * dropped rather than resumed, and {@see configure()} /
      * {@see onDisable()} clear it with the rest of the cycle's state.
      *
      * @var array{status: string, page: int, watermark: int, cursor: int|null,
-     *             full_set_trusted: bool, identity: string|null}|null
+     *             full_set_trusted: bool, covered_so_far?: bool,
+     *             identity: string|null}|null
      */
     private ?array $walkResume = null;
 
@@ -645,6 +649,22 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * removal-sweep verdict rather than re-deriving it from a healed cursor.
      */
     private bool $walkFullSetTrusted = false;
+
+    /**
+     * Coverage verdict accumulated over the statuses of the CURRENT walk that
+     * ran BEFORE the page now owed (anilist-069 / S-anilist-018 r1 cure).
+     *
+     * The skip at the top of the status loop trusts that every status ahead of
+     * the saved one has been walked; that trust is only lawful if none of them
+     * hit the pagination cap or an API fault. The verdict lives in a loop-local
+     * which the deferral return throws away, so the accumulated answer is
+     * mirrored here for {@see deferWalkPage()} to read and carried in the saved
+     * position — otherwise a capped or faulted status would be skipped by the
+     * resume hop with the walk reporting full coverage, advancing the delta
+     * watermark over pages nobody fetched and letting the removal sweep
+     * retract live entries. Walk-scope state, like the stamps above.
+     */
+    private bool $walkCoveredSoFar = true;
 
     /**
      * Count of consecutive refused-bearer answers observed at the dial
@@ -4269,21 +4289,33 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // A saved position is consumed exactly once here and cleared, so a
         // completed pass never replays it; one carrying a DIFFERENT account
         // fingerprint is dropped (it belongs to a swapped account, and the
-        // delta below re-derives cleanly for the live one). A resumed hop
-        // rides the ORIGINAL walk's watermark, cursor and full-set-trust: the
-        // delta law stamps a walk before its first dial, and re-stamping
-        // mid-resume would let entries changed between the hops hide below a
-        // later filter. The survivor sets are kept intact across a resume so
-        // the removal sweep still sees every id the walk witnessed earlier.
+        // delta below re-derives cleanly for the live one). A position naming a
+        // status this build does not walk is dropped on the same contract — the
+        // loop below skips every status ahead of the saved one, so an
+        // unresumable status name would skip the WHOLE walk and report it
+        // covered. A resumed hop rides the ORIGINAL walk's watermark, cursor,
+        // full-set-trust and coverage verdict: the delta law stamps a walk
+        // before its first dial, and re-stamping mid-resume would let entries
+        // changed between the hops hide below a later filter — while a coverage
+        // verdict re-seeded to true would let a capped or faulted status ahead
+        // of the saved page advance that watermark and feed the sweep (r1
+        // cure). The survivor sets are kept intact across a resume so the
+        // removal sweep still sees every id the walk witnessed earlier.
         $resume = $this->walkResume;
         $this->walkResume = null;
-        $resuming = is_array($resume) && $this->cursorIdentity() === ($resume['identity'] ?? null);
+        $resuming = is_array($resume)
+            && $this->cursorIdentity() === ($resume['identity'] ?? null)
+            && in_array($resume['status'], $statuses, true);
 
         if ($resuming === true) {
-            /** @var array{status: string, page: int, watermark: int, cursor: int|null, full_set_trusted: bool, identity: string|null} $resume */
+            /** @var array{status: string, page: int, watermark: int, cursor: int|null, full_set_trusted: bool, covered_so_far?: bool, identity: string|null} $resume */
             $watermark = $resume['watermark'];
             $cursor = $resume['cursor'];
             $fullSetTrusted = $resume['full_set_trusted'];
+            // A position written before this field existed carries no verdict;
+            // "not covered" is the answer that holds the watermark, so doubt
+            // costs one re-pass and never a silent sync loss.
+            $walkCovered = $resume['covered_so_far'] ?? false;
         } else {
             $resume = null;
 
@@ -4307,6 +4339,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // upstream set — only that walk may treat an unseen stamp as a
             // removal. The cursor law itself is untouched either way.
             $fullSetTrusted = $cursor === null;
+            $walkCovered = true;
 
             // Removal-convergence bookkeeping: the ids the walk witnesses are the
             // surviving entries; {@see syncStatusList()} fills both sets page by
@@ -4319,6 +4352,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // rebuild a resume position from deep inside the page loop.
         $this->walkWatermark = $watermark;
         $this->walkFullSetTrusted = $fullSetTrusted;
+        $this->walkCoveredSoFar = $walkCovered;
 
         // One walk, one account (S-anilist-014): the fingerprint taken here
         // is what every page of every status is re-checked against, so a
@@ -4327,14 +4361,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // dialing the old list under the new account's ledger.
         $walkIdentity = $this->cursorIdentity();
 
-        $walkCovered = true;
+        // Coverage accumulator for the whole walk: seeded above from the saved
+        // verdict on a resume, from true on a fresh pass — never re-initialised
+        // here, or a resume hop would overwrite the verdict it just inherited
+        // (S-anilist-018 r1 cure).
         foreach ($statuses as $index => $status) {
-            // A resumed walk skips the statuses a prior hop already covered
-            // and picks the owed one up at its saved page.
+            // A resumed walk skips the statuses ahead of the saved one and
+            // picks the owed one up at its saved page. "Skipped" is lawful only
+            // because the prior hops' verdict travels in
+            // `$resume['covered_so_far']` (seeded into $walkCovered above): a
+            // capped or API-faulted status ahead of the saved page stays
+            // un-covered and holds the watermark instead of being waved past.
             $startPage = 1;
             if (is_array($resume)) {
                 if ($status !== $resume['status']) {
-                    continue; // fully walked by an earlier hop
+                    continue; // walked by an earlier hop; verdict carried
                 }
 
                 $startPage = (int) $resume['page'];
@@ -4371,6 +4412,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             if ($statusCovered === false) {
                 $walkCovered = false;
             }
+
+            // Mirror the running verdict for the next page seam: a deferral
+            // inside a LATER status has to carry what these statuses proved
+            // (S-anilist-018 r1 cure).
+            $this->walkCoveredSoFar = $walkCovered;
         }
 
         if ($walkCovered === true) {
@@ -4653,10 +4699,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *
      * The claim already advanced the shared slot one spacing beyond the wait
      * it just reported, so the owed page is not lost — it is merely unpaid.
-     * Storing {status, page, watermark, cursor, full_set_trusted, identity}
-     * lets {@see syncWatchlistFromAniList()} pick the SAME walk up at the SAME
-     * delta filter, instead of the old abort-and-restart-that-redialed every
-     * page from 1. The hop is armed ceil(wait) + {@see self::WALK_RESUME_TICK_SEC}
+     * Storing {status, page, watermark, cursor, full_set_trusted,
+     * covered_so_far, identity} lets {@see syncWatchlistFromAniList()} pick the
+     * SAME walk up at the SAME delta filter, instead of the old
+     * abort-and-restart-that-redialed every page from 1. The hop is armed
+     * ceil(wait) + {@see self::WALK_RESUME_TICK_SEC}
      * seconds out: past the point where the slot the claim booked comes due,
      * so one hop walks exactly one page and the ledger debt drains rather than
      * compounding. No cursor is stored here — the walk is unfinished, and the
@@ -4679,6 +4726,14 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             'watermark' => $this->walkWatermark,
             'cursor' => $cursor,
             'full_set_trusted' => $this->walkFullSetTrusted,
+            // The verdict of every status BEFORE this one (the status that
+            // owes the page has no verdict yet — it is unfinished and is
+            // re-entered at $page). Without this bit the resume hop would
+            // re-seed coverage to true, skip a capped or faulted status ahead
+            // of the saved page, advance the delta watermark over pages nobody
+            // fetched and let the removal sweep retract live entries
+            // (S-anilist-018 r1 cure).
+            'covered_so_far' => $this->walkCoveredSoFar,
             'identity' => $this->cursorIdentity(),
         ];
 
@@ -4706,7 +4761,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * deferred page is subject to every safety seam a periodic tick already is,
      * not a privileged path. When no timer can be armed (not a Workerman
      * worker) the position stays saved and the next periodic tick continues
-     * the walk; the deferral never depends on the one-shot landing.
+     * the walk; the deferral never depends on the one-shot landing. The same
+     * is true when the armed hop is REFUSED by one of those seams (gate closed,
+     * auth circuit open, a rival holds the election lock): the one-shot is spent
+     * and no replacement is armed, so the owed page waits for the next periodic
+     * tick rather than being lost — degraded latency, never a lost position or
+     * a re-dialed page.
      */
     private function armWalkResumeTimer(int $delaySeconds): void
     {
