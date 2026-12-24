@@ -245,7 +245,7 @@ final class AniListManifestTruthTest extends TestCase
     // ---------------------------------------------------------------
 
     /**
-     * @return array<string, array<string, mixed>>
+     * @return array<string, mixed>
      */
     private function pluginJsonSettings(): array
     {
@@ -269,10 +269,12 @@ final class AniListManifestTruthTest extends TestCase
         $readme = (string) file_get_contents(dirname(__DIR__, 2) . '/README.md');
 
         $rows = [];
+        $matchedLines = 0;
         foreach (explode("\n", $readme) as $line) {
             if (preg_match('/^\| `([a-z_]+)` \|/', $line, $m) !== 1) {
                 continue;
             }
+            $matchedLines++;
 
             $cells = array_map('trim', explode('|', $line));
             // ['', 0] `key` [1] type [2] required [3] secret [4] `tier` [5] `default` [6] ''
@@ -280,6 +282,13 @@ final class AniListManifestTruthTest extends TestCase
         }
 
         $this->assertNotEmpty($rows, 'the README settings table was not parsed at all — row format changed?');
+        $this->assertSame(
+            $matchedLines,
+            count($rows),
+            'the README settings table carries duplicate rows for the same setting key — the parser keys'
+            . ' by name, so a second row silently hides the first and "every row is checked" stops being'
+            . ' true; delete the stale duplicate (anilist-066)'
+        );
 
         return $rows;
     }
@@ -322,8 +331,10 @@ final class AniListManifestTruthTest extends TestCase
 
             [$type, $required, $secret, $tier, $default] = $rows[$key];
 
+            $entryType = $entry['type'] ?? '';
+            $this->assertIsString($entryType, "plugin.json.settings.{$key}.type must be a string");
             $this->assertSame(
-                (string) ($entry['type'] ?? ''),
+                $entryType,
                 $type,
                 "README table row `{$key}` type column drifted from plugin.json.settings.{$key}.type"
             );
@@ -337,8 +348,10 @@ final class AniListManifestTruthTest extends TestCase
                 $secret,
                 "README table row `{$key}` Secret column drifted from plugin.json.settings.{$key}.secret"
             );
+            $entryTier = $entry['tier'] ?? '';
+            $this->assertIsString($entryTier, "plugin.json.settings.{$key}.tier must be a string");
             $this->assertSame(
-                (string) ($entry['tier'] ?? ''),
+                $entryTier,
                 $tier,
                 "README table row `{$key}` Tier column drifted from plugin.json.settings.{$key}.tier"
             );
@@ -377,7 +390,10 @@ final class AniListManifestTruthTest extends TestCase
         // The stated relation demands the manifest side really is one-line
         // purpose sentences — the exact text the admin dialog renders.
         foreach ($this->pluginJsonSettings() as $key => $entry) {
-            $description = (string) ($entry['description'] ?? '');
+            $this->assertIsArray($entry, "manifest setting {$key} must be an object");
+
+            $description = $entry['description'] ?? '';
+            $this->assertIsString($description, "plugin.json.settings.{$key}.description must be a string");
             $this->assertNotSame('', $description, "manifest setting {$key} lost its description");
             $this->assertStringNotContainsString(
                 "\n",
