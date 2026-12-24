@@ -72,7 +72,11 @@ use Psr\Log\NullLogger;
  * and it re-reads the {@see self::syncGateOpen()} gate at every page
  * boundary: a disable or reconfigure that lands mid-walk stops the walk
  * before its next fetch instead of letting the captured client keep dialing
- * (phlix-anilist-015).
+ * (phlix-anilist-015). When the shared budget owes a wait this host cannot
+ * sleep in-process (a non-yielding transport), the walk does NOT burn its
+ * starvation budget under-paying it page after page — it saves the page
+ * cursor and hands the owed page to a one-shot scheduler tick that resumes
+ * the same walk under the same delta filter (anilist-069, S-anilist-018).
  *
  * The periodic timer's lifecycle is explicit: {@see configure()} reconciles
  * the live timer to the settings just applied (arm when the sync gate
@@ -243,9 +247,30 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * walk. Cooperative hosts (live coroutine, sleep hook) still pace the
      * full interval, and on non-yielding hosts the blocking-cURL fetch
      * latency itself dominates the 50ms floor; strict rate discipline there
-     * stays with the shared budget ledger and the transport's 429 ladder.
+     * stays with the shared budget ledger — whose wait past this cap is not
+     * slept at all but handed to the scheduler ({@see self::WALK_RESUME_TICK_SEC},
+     * anilist-069) — and with the transport's 429 ladder.
      */
     private const PAGE_SLEEP_BLOCK_CAP_SEC = 0.05;
+
+    /**
+     * Scheduler hop that pays a pacing wait the worker itself cannot sleep
+     * (anilist-069 / S-anilist-018), in seconds.
+     *
+     * On a host with no coroutine to yield into, {@see pageSleep()} refuses
+     * any wait past {@see self::PAGE_SLEEP_BLOCK_CAP_SEC}. The old posture let
+     * the unpaid remainder re-present at the next dial, so the ledger debt
+     * grew by (spacing − page latency) per page until it crossed
+     * {@see self::WALK_BUDGET_WAIT_MAX_SEC} and the walk aborted at the page
+     * seam — from page 1 of the next tick, because nothing remembered where
+     * it stopped. The walk now saves its position and hands the owed page to
+     * a one-shot timer armed this many seconds out, rounded up past the wait
+     * the deferred claim reported: the claim already advanced the shared slot
+     * one spacing beyond that wait, so the extra second arrives with the slot
+     * come due and one hop walks exactly one page. Workerman's timer
+     * granularity is a whole second, hence a whole second here.
+     */
+    private const WALK_RESUME_TICK_SEC = 1;
 
     /**
      * Ceiling (characters) for one remote-derived value entering a log
@@ -528,6 +553,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private bool $pacingDegradeLogged = false;
 
     /**
+     * Set by {@see pageSleep()} when the wait it was handed could NOT be paid
+     * in full on this host (anilist-069 / S-anilist-018): a non-yielding
+     * runtime whose requested interval exceeds
+     * {@see self::PAGE_SLEEP_BLOCK_CAP_SEC}, so only the cap was blocked and
+     * the remainder is owed. Re-assigned on every call. The walk consults it
+     * ONLY after a shared-budget wait, to hand the owed page to the scheduler
+     * instead of under-paying it and compounding the ledger debt; the fixed
+     * floor pacing is deliberately NOT gated on it (that under-payment is the
+     * documented S-040 degradation, whose rate discipline the ledger owns).
+     * A test spy that overrides pageSleep() never sets it, so a spy that
+     * models a yielding host keeps walking.
+     */
+    private bool $pacingWaitUnpaid = false;
+
+    /**
      * Latch for the removal-convergence degrade report (S-anilist-37 /
      * phlix-anilist-050): set the first time the sweep cannot run in this
      * enable cycle — host seam missing or the enumeration faulted — so the
@@ -568,6 +608,43 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * @var array<int, true>
      */
     private array $walkSeenAnilistIds = [];
+
+    /**
+     * Position of a watchlist walk the shared budget owed but this host could
+     * not pay in-process (anilist-069 / S-anilist-018).
+     *
+     * Written at a page seam on a non-yielding regime by
+     * {@see deferWalkPage()} and consumed once by the next walk, which picks
+     * the page list up at `page` inside `status` under the ORIGINAL walk's
+     * `watermark`, `cursor` and `full_set_trusted`: the delta law stamps a
+     * walk before its first dial, and a resumed pass that re-stamped it would
+     * let entries changed between the two hops hide below a later filter.
+     * Worker-local by law — the survivor sets the removal sweep reads live in
+     * this process — so a position carrying another account's fingerprint is
+     * dropped rather than resumed, and {@see configure()} /
+     * {@see onDisable()} clear it with the rest of the cycle's state.
+     *
+     * @var array{status: string, page: int, watermark: int, cursor: int|null,
+     *             full_set_trusted: bool, identity: string|null}|null
+     */
+    private ?array $walkResume = null;
+
+    /**
+     * The pre-walk watermark of the CURRENT walk (anilist-069): captured by
+     * {@see syncWatchlistFromAniList()} before its first dial and read by
+     * {@see deferWalkPage()} when a hop owes a page, so the saved resume
+     * position carries the SAME stamp a completed pass would store. Walk-scope
+     * state, like the survivor sets below.
+     */
+    private int $walkWatermark = 0;
+
+    /**
+     * Whether the CURRENT walk pulled the complete upstream set (its cursor
+     * was null at entry), per the full-set trust law (S-anilist-37). Carried
+     * into a deferred position so a resumed pass keeps the ORIGINAL walk's
+     * removal-sweep verdict rather than re-deriving it from a healed cursor.
+     */
+    private bool $walkFullSetTrusted = false;
 
     /**
      * Count of consecutive refused-bearer answers observed at the dial
@@ -845,6 +922,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->connectionFailed = false;
         $this->tickFailureStreak = 0;
         $this->tickStallAnnounced = false;
+        // A deferred walk page (anilist-069) is worker state bound to the
+        // account that saved it; a reconfigure may swap the token/username, so
+        // the saved position is dropped and the next walk starts clean under
+        // the new settings rather than resuming a foreign account's page list.
+        $this->walkResume = null;
         $this->reconcilePeriodicTimer();
     }
 
@@ -983,6 +1065,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->progressAttempts = [];
         $this->progressDrainArmed = false;
         $this->drainGeneration++;
+        // A deferred watchlist page (anilist-069) is dropped with the rest of
+        // the cycle's chain state: the generation bump above already no-ops an
+        // outstanding resume tick, and clearing the position stops a later
+        // enable cycle from resuming a walk the disabled cycle abandoned.
+        $this->walkResume = null;
 
         $this->api = null;
         $this->itemRepository = null;
@@ -4063,15 +4150,24 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     protected function pageSleep(float $seconds): void
     {
         if ($seconds <= 0.0) {
+            $this->pacingWaitUnpaid = false;
+
             return;
         }
 
         if ($this->cooperativeSleepAvailable($seconds) === true) {
+            $this->pacingWaitUnpaid = false;
+
             return;
         }
 
         $this->notePacingDegraded();
         $this->microSleep(min($seconds, self::PAGE_SLEEP_BLOCK_CAP_SEC));
+        // The degraded branch blocked at most the cap, so a request past it
+        // leaves the remainder owed (anilist-069). The walk reads this flag
+        // only after a shared-budget wait and hands that owed page to the
+        // scheduler rather than under-paying it into a compounding debt.
+        $this->pacingWaitUnpaid = $seconds > self::PAGE_SLEEP_BLOCK_CAP_SEC;
     }
 
     /**
@@ -4167,32 +4263,62 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         $statuses = self::SYNC_STATUSES;
 
-        // Delta law (phlix-anilist-019): the watermark is taken BEFORE the
-        // first dial and pushed back by the skew margin, so an entry
-        // changed while this walk runs — and anything the server stamped
-        // before walk start at all — sits at or above it and the next
-        // delta catches it; a walk-end clock would let mid-walk edits
-        // vanish. The margin (WATERMARK_SKEW_MARGIN_SEC) is the belt for
-        // a host clock running ahead of upstream, whose bare walk-start
-        // stamp could outpace the server's own clock and bury edits below
-        // the watermark. With no trusted cursor (first run, healed file,
-        // account swap) this is the full walk of old; with one, every page
-        // asks only for what changed since the stamp.
-        $watermark = $this->watermarkNow() - self::WATERMARK_SKEW_MARGIN_SEC;
-        $cursor = $this->readSyncCursor();
+        // Resume law (anilist-069 / S-anilist-018): a prior hop on a
+        // non-yielding host owed a page it could not pay for in-process and
+        // saved its position instead of restarting the whole walk from page 1.
+        // A saved position is consumed exactly once here and cleared, so a
+        // completed pass never replays it; one carrying a DIFFERENT account
+        // fingerprint is dropped (it belongs to a swapped account, and the
+        // delta below re-derives cleanly for the live one). A resumed hop
+        // rides the ORIGINAL walk's watermark, cursor and full-set-trust: the
+        // delta law stamps a walk before its first dial, and re-stamping
+        // mid-resume would let entries changed between the hops hide below a
+        // later filter. The survivor sets are kept intact across a resume so
+        // the removal sweep still sees every id the walk witnessed earlier.
+        $resume = $this->walkResume;
+        $this->walkResume = null;
+        $resuming = is_array($resume) && $this->cursorIdentity() === ($resume['identity'] ?? null);
 
-        // Full-set trust law (S-anilist-37 / phlix-anilist-050): a delta walk
-        // answers CHANGES ONLY, so absence from its pages proves nothing.
-        // Only a walk that started with no trusted cursor pulled the complete
-        // upstream set — only that walk may treat an unseen stamp as a
-        // removal. The cursor law itself is untouched either way.
-        $fullSetTrusted = $cursor === null;
+        if ($resuming === true) {
+            /** @var array{status: string, page: int, watermark: int, cursor: int|null, full_set_trusted: bool, identity: string|null} $resume */
+            $watermark = $resume['watermark'];
+            $cursor = $resume['cursor'];
+            $fullSetTrusted = $resume['full_set_trusted'];
+        } else {
+            $resume = null;
 
-        // Removal-convergence bookkeeping: the ids the walk witnesses are the
-        // surviving entries; {@see syncStatusList()} fills both sets page by
-        // page and the sweep below consults them only on a trusted full walk.
-        $this->walkSeenMalIds = [];
-        $this->walkSeenAnilistIds = [];
+            // Delta law (phlix-anilist-019): the watermark is taken BEFORE the
+            // first dial and pushed back by the skew margin, so an entry
+            // changed while this walk runs — and anything the server stamped
+            // before walk start at all — sits at or above it and the next
+            // delta catches it; a walk-end clock would let mid-walk edits
+            // vanish. The margin (WATERMARK_SKEW_MARGIN_SEC) is the belt for
+            // a host clock running ahead of upstream, whose bare walk-start
+            // stamp could outpace the server's own clock and bury edits below
+            // the watermark. With no trusted cursor (first run, healed file,
+            // account swap) this is the full walk of old; with one, every page
+            // asks only for what changed since the stamp.
+            $watermark = $this->watermarkNow() - self::WATERMARK_SKEW_MARGIN_SEC;
+            $cursor = $this->readSyncCursor();
+
+            // Full-set trust law (S-anilist-37 / phlix-anilist-050): a delta walk
+            // answers CHANGES ONLY, so absence from its pages proves nothing.
+            // Only a walk that started with no trusted cursor pulled the complete
+            // upstream set — only that walk may treat an unseen stamp as a
+            // removal. The cursor law itself is untouched either way.
+            $fullSetTrusted = $cursor === null;
+
+            // Removal-convergence bookkeeping: the ids the walk witnesses are the
+            // surviving entries; {@see syncStatusList()} fills both sets page by
+            // page and the sweep below consults them only on a trusted full walk.
+            $this->walkSeenMalIds = [];
+            $this->walkSeenAnilistIds = [];
+        }
+
+        // Walk-scope stamps: deferWalkPage() reads these (not the locals) to
+        // rebuild a resume position from deep inside the page loop.
+        $this->walkWatermark = $watermark;
+        $this->walkFullSetTrusted = $fullSetTrusted;
 
         // One walk, one account (S-anilist-014): the fingerprint taken here
         // is what every page of every status is re-checked against, so a
@@ -4203,15 +4329,43 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         $walkCovered = true;
         foreach ($statuses as $index => $status) {
-            if ($index > 0) {
+            // A resumed walk skips the statuses a prior hop already covered
+            // and picks the owed one up at its saved page.
+            $startPage = 1;
+            if (is_array($resume)) {
+                if ($status !== $resume['status']) {
+                    continue; // fully walked by an earlier hop
+                }
+
+                $startPage = (int) $resume['page'];
+                $resume = null; // consumed; later statuses run in full
+            } elseif ($index > 0) {
                 // Each status is its own userName+status query chain — pace
                 // the walk between statuses the way pages pace inside one.
                 $this->pageSleep(self::SYNC_PAGE_PACING_SEC);
             }
 
             $statusCovered = true;
-            if (!$this->syncStatusList($username, $status, $cursor, $statusCovered, $walkIdentity)) {
+            $statusDeferred = false;
+            $statusWalked = $this->syncStatusList(
+                $username,
+                $status,
+                $cursor,
+                $statusCovered,
+                $walkIdentity,
+                $startPage,
+                $statusDeferred
+            );
+
+            if ($statusWalked !== true) {
                 return; // gate closed or account swapped; the abort logged itself
+            }
+
+            if ($statusDeferred === true) {
+                // The page seam owed a wait this host cannot sleep; the
+                // position is saved and the next hop armed. No cursor advance,
+                // no completed line, no sweep — the walk is unfinished.
+                return;
             }
 
             if ($statusCovered === false) {
@@ -4290,30 +4444,46 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *                                Either way every page re-reads the
      *                                current one and a mismatch aborts
      *                                (S-anilist-014).
+     * @param int $startPage First page to dial: 1 for a fresh status walk, or
+     *                       the saved page of a resumed hop (anilist-069). The
+     *                       per-status page budget is measured from here, so a
+     *                       resume continues the ORIGINAL walk's page count
+     *                       rather than restarting it.
+     * @param bool|null $deferred Out-param: true when the shared budget owed a
+     *                       wait this non-yielding host could not pay in-process
+     *                       and the page was handed to the scheduler
+     *                       ({@see deferWalkPage()}) — the walk neither aborted
+     *                       (gate/identity) nor finished; it paused with its
+     *                       position saved. Optional by-ref like the others.
      *
      * @return bool False only when the walk aborted (the page checkpoint or a
-     *              shared-budget pause);
+     *              shared-budget pause past the starvation cap);
      *              true when it ended under its own rules (short page, cap,
-     *              or an API failure already logged in place).
+     *              an API failure already logged in place, or a scheduler
+     *              deferral — distinguish the last by $deferred).
      *
      * @param-out bool $fullyCovered
+     * @param-out bool $deferred
      */
     private function syncStatusList(
         string $username,
         string $status,
         ?int $updatedAtGe = null,
         ?bool &$fullyCovered = null,
-        ?string $walkIdentity = null
+        ?string $walkIdentity = null,
+        int $startPage = 1,
+        ?bool &$deferred = null
     ): bool {
         $api = $this->api;
         $fullyCovered = true;
+        $deferred = false;
         if ($api === null) {
             return true;
         }
 
         $identityAnchor = $walkIdentity ?? $this->cursorIdentity();
 
-        for ($page = 1; $page <= self::MAX_SYNC_PAGES; $page++) {
+        for ($page = $startPage; $page <= self::MAX_SYNC_PAGES; $page++) {
             if (!$this->syncGateOpen()) {
                 $this->logger->warning(
                     'AniList: watchlist sync aborted at the page checkpoint; configuration changed mid-walk',
@@ -4377,6 +4547,27 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
             if ($wait > 0.0) {
                 $this->pageSleep($wait);
+
+                // Deferral law (anilist-069 / S-anilist-018): on a host with
+                // no coroutine to yield into, pageSleep() blocked only the cap
+                // and the remainder is owed. The old posture under-paid it and
+                // dialed on, so the unpaid floor re-presented at the next
+                // claim and the ledger debt compounded by (spacing − page
+                // latency) per page until a long walk crossed the starvation
+                // cap above and aborted to page 1. Instead, hand THIS page to
+                // the scheduler: save the position and arm a one-shot, then
+                // return without dialing. Real wall-clock passes on the hop,
+                // the slot comes due, and the debt drains instead of
+                // compounding. A yielding host (or a wait inside the cap) paid
+                // in full above, so it never lands here and keeps walking page
+                // by page exactly as before.
+                if ($this->pacingWaitUnpaid === true) {
+                    $this->deferWalkPage($username, $status, $page, $updatedAtGe, $wait);
+                    $fullyCovered = false;
+                    $deferred = true;
+
+                    return true;
+                }
             }
 
             try {
@@ -4453,6 +4644,86 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         ]);
 
         return true;
+    }
+
+    /**
+     * Save the position of a walk the shared budget owed but this host could
+     * not pay for in-process, and hand the next hop to the scheduler
+     * (anilist-069 / S-anilist-018).
+     *
+     * The claim already advanced the shared slot one spacing beyond the wait
+     * it just reported, so the owed page is not lost — it is merely unpaid.
+     * Storing {status, page, watermark, cursor, full_set_trusted, identity}
+     * lets {@see syncWatchlistFromAniList()} pick the SAME walk up at the SAME
+     * delta filter, instead of the old abort-and-restart-that-redialed every
+     * page from 1. The hop is armed ceil(wait) + {@see self::WALK_RESUME_TICK_SEC}
+     * seconds out: past the point where the slot the claim booked comes due,
+     * so one hop walks exactly one page and the ledger debt drains rather than
+     * compounding. No cursor is stored here — the walk is unfinished, and the
+     * delta law holds the watermark until a status ends on a short page.
+     *
+     * @param int|null $cursor The trusted previous watermark the pages dial
+     *                         under (the delta filter), distinct from the
+     *                         pre-walk stamp the position also carries.
+     */
+    private function deferWalkPage(
+        string $username,
+        string $status,
+        int $page,
+        ?int $cursor,
+        float $wait
+    ): void {
+        $this->walkResume = [
+            'status' => $status,
+            'page' => $page,
+            'watermark' => $this->walkWatermark,
+            'cursor' => $cursor,
+            'full_set_trusted' => $this->walkFullSetTrusted,
+            'identity' => $this->cursorIdentity(),
+        ];
+
+        $delaySeconds = (int) ceil($wait) + self::WALK_RESUME_TICK_SEC;
+        $this->armWalkResumeTimer($delaySeconds);
+
+        $this->logger->info('AniList: watchlist walk deferred to the scheduler under the shared request budget', [
+            'username' => self::usernameForLog($username),
+            'status' => $status,
+            'page' => $page,
+            'wait_sec' => round($wait, 3),
+            'resume_in_sec' => $delaySeconds,
+        ]);
+    }
+
+    /**
+     * Arm the one-shot that resumes a deferred walk page.
+     *
+     * Same generation-guard posture as {@see armDrainTimer()}: the closure
+     * captures the current {@see self::$drainGeneration} and refuses to run if
+     * it has moved (a disable bumps it) OR if the saved position was cleared
+     * (configure()/onDisable() drop it, and a completed pass consumes it). The
+     * tick simply re-enters {@see runScheduledSync()}, which re-elects, re-
+     * checks the gate and the auth circuit, and resumes the saved walk — so a
+     * deferred page is subject to every safety seam a periodic tick already is,
+     * not a privileged path. When no timer can be armed (not a Workerman
+     * worker) the position stays saved and the next periodic tick continues
+     * the walk; the deferral never depends on the one-shot landing.
+     */
+    private function armWalkResumeTimer(int $delaySeconds): void
+    {
+        $generation = $this->drainGeneration;
+        $armed = $this->addOneShotTimer($delaySeconds, function () use ($generation): void {
+            if ($generation !== $this->drainGeneration || $this->walkResume === null) {
+                return; // stale hop, or the position was cleared — never dial
+            }
+
+            $this->runScheduledSync();
+        });
+
+        if ($armed !== true) {
+            $this->logger->debug(
+                'AniList: walk resume timer unavailable; the next sync tick continues the deferred walk'
+            );
+        }
     }
 
     /**

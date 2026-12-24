@@ -43,6 +43,13 @@
  *     shared-budget pause before the check ever dials is an un-billed
  *     PROGRESS_DEFERRED — starvation must never spend retries on a dial
  *     that never happened.
+ * 12. on a non-yielding transport a shared-budget wait this host cannot sleep
+ *     (anilist-069 / S-anilist-018) does NOT under-pay the page and compound
+ *     the ledger debt until the walk aborts to page 1 — it saves the page
+ *     cursor and hands the owed page to a one-shot scheduler hop that resumes
+ *     the SAME walk under the SAME delta watermark. A cooperative host pays
+ *     the wait in-process and never defers; a long fixture walk finishes
+ *     across ticks, advancing page by page, never restarting.
  *
  * The drain timer is observed through the protected addOneShotTimer() seam
  * (the AniListDrainGateTest posture); the pacing branches through the
@@ -64,6 +71,7 @@ use Phlix\Plugins\Metadata\AniList\HttpClientInterface;
 use Phlix\Shared\Events\Playback\PlaybackStopped;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 
 final class AniListProgressPacingTest extends TestCase
 {
@@ -615,6 +623,268 @@ final class AniListProgressPacingTest extends TestCase
     {
         return new ProgressPacingSpyPlugin($cooperative, $logger);
     }
+
+    // ------------------------------- 069 / S-018: walk deferral on blocking
+
+    private function newDeferDir(): string
+    {
+        $dir = sys_get_temp_dir() . '/anilist-s18-' . bin2hex(random_bytes(6));
+        $this->ledgerDirs[] = $dir;
+
+        return $dir;
+    }
+
+    private function deferSlotPath(string $dir, string $username): string
+    {
+        return $dir . '/phlix-anilist-budget-' . hash('sha256', $username) . '.slot';
+    }
+
+    /** Plant a 0600 slot file the way the production law creates it. */
+    private function plantDeferSlot(string $path, string $value): void
+    {
+        @mkdir(dirname($path), 0700, true);
+        $previous = umask(0077);
+        $handle = fopen($path, 'c');
+        umask($previous);
+        $this->assertNotFalse($handle);
+        $this->assertNotFalse(fwrite($handle, $value));
+        fclose($handle);
+    }
+
+    /**
+     * Wire a ledger-on walk spy: pairing pre-confirmed (so the only budget
+     * claims are the walk's pages), fake clock, scratch election dir.
+     *
+     * @return array{0: WalkDeferPlugin, 1: WalkDeferApi, 2: NullLogger&object{records: list<array{0: string, 1: string, 2: array<string, mixed>}>}}
+     */
+    private function makeWalkPlugin(bool $cooperative, int $fullPagesPerStatus): array
+    {
+        $dir = $this->newDeferDir();
+        $api = new WalkDeferApi($fullPagesPerStatus);
+        $logger = new class extends NullLogger {
+            /** @var list<array{0: string, 1: string, 2: array<string, mixed>}> */
+            public array $records = [];
+
+            public function debug(string|\Stringable $m, array $c = []): void
+            {
+                $this->records[] = ['debug', (string) $m, $c];
+            }
+
+            public function info(string|\Stringable $m, array $c = []): void
+            {
+                $this->records[] = ['info', (string) $m, $c];
+            }
+
+            public function warning(string|\Stringable $m, array $c = []): void
+            {
+                $this->records[] = ['warning', (string) $m, $c];
+            }
+        };
+
+        $plugin = new WalkDeferPlugin($dir, $cooperative);
+        $set = static function (string $n, mixed $v) use ($plugin): void {
+            (new \ReflectionProperty(AniListPlugin::class, $n))->setValue($plugin, $v);
+        };
+        $set('settings', new AniListSettings(accessToken: 'test-token', username: 'defer-user', syncEnabled: true));
+        $set('enabled', true);
+        $set('api', $api);
+        $set('logger', $logger);
+        $set('itemRepository', new ItemRepository());
+        $set('viewerVerified', true);
+
+        return [$plugin, $api, $logger];
+    }
+
+    private function runWalk(AniListPlugin $plugin): void
+    {
+        (new \ReflectionMethod($plugin, 'syncWatchlistFromAniList'))->invoke($plugin);
+    }
+
+    private function runScheduledSync(AniListPlugin $plugin): void
+    {
+        (new \ReflectionMethod($plugin, 'runScheduledSync'))->invoke($plugin);
+    }
+
+    public function test_blockingHostOwedBudgetWaitDefersThePageInsteadOfUnderPaying(): void
+    {
+        [$plugin, $api, $logger] = $this->makeWalkPlugin(false, 5);
+        // Account booked 5s out (under the 30s starvation cap): the wait is
+        // real but unpayable in-process on this host.
+        $this->plantDeferSlot($this->deferSlotPath($plugin->dir, 'defer-user'), '1005.000000');
+
+        $this->runWalk($plugin);
+
+        $this->assertSame(0, $api->listCalls, 'the owed page is NOT dialed under-paid');
+        $resume = $this->getProp($plugin, 'walkResume');
+        $this->assertIsArray($resume, 'the page cursor is saved for the next hop');
+        $this->assertSame('CURRENT', $resume['status']);
+        $this->assertSame(1, $resume['page']);
+        $this->assertCount(1, $plugin->oneShotArms, 'a one-shot resume hop is armed');
+        $this->assertSame(6, $plugin->oneShotArms[0]['delay'], 'ceil(wait) + the 1s scheduler floor');
+        $this->assertFalse(
+            $this->hasRecord($logger->records, 'watchlist sync completed'),
+            'a deferred walk is unfinished — no completed line, no cursor advance'
+        );
+        $this->assertTrue(
+            $this->hasRecord($logger->records, 'deferred to the scheduler under the shared request budget'),
+            'the deferral is announced'
+        );
+    }
+
+    public function test_cooperativeHostPaysTheWaitInProcessAndNeverDefers(): void
+    {
+        [$plugin, $api, $logger] = $this->makeWalkPlugin(true, 0);
+        // Same booked slot, but a yielding runtime sleeps the whole wait, so
+        // the walk keeps going and ends on its short first page.
+        $this->plantDeferSlot($this->deferSlotPath($plugin->dir, 'defer-user'), '1005.000000');
+
+        $this->runWalk($plugin);
+
+        $this->assertGreaterThan(0, $api->listCalls, 'the cooperative host dials on');
+        $this->assertNull($this->getProp($plugin, 'walkResume'), 'a paid wait never defers');
+        $this->assertCount(0, $plugin->oneShotArms);
+        $this->assertTrue($this->hasRecord($logger->records, 'watchlist sync completed'));
+    }
+
+    public function test_resumeContinuesAtTheSavedPageUnderTheSameWatermark(): void
+    {
+        [$plugin, $api] = $this->makeWalkPlugin(false, 2);
+        $this->plantDeferSlot($this->deferSlotPath($plugin->dir, 'defer-user'), '1005.000000');
+
+        // Hop 1: page 1 owed -> deferred, nothing dialed.
+        $this->runWalk($plugin);
+        $this->assertSame(0, $api->listCalls);
+
+        // Hop 2: the slot comes due (advance the fake clock by the armed
+        // delay), the saved page is dialed and page 2 is then owed -> deferred
+        // at page 2. The key law: it resumes at the SAVED page, never page 1.
+        $plugin->fakeNow += $plugin->oneShotArms[0]['delay'];
+        $this->runWalk($plugin);
+        $this->assertSame([['CURRENT', 1]], $api->calls, 'the resumed hop dials the saved page 1');
+        $resume = $this->getProp($plugin, 'walkResume');
+        $this->assertIsArray($resume);
+        $this->assertSame(2, $resume['page'], 'the next owed page is 2, not a restart at 1');
+
+        $plugin->fakeNow += $plugin->oneShotArms[1]['delay'];
+        $this->runWalk($plugin);
+        $this->assertSame([['CURRENT', 1], ['CURRENT', 2]], $api->calls, 'page 2 dialed; never back to 1');
+
+        // Hop 4: page 3 is the short page that ends CURRENT; COMPLETED page 1
+        // is then owed and deferred.
+        $plugin->fakeNow += $plugin->oneShotArms[2]['delay'];
+        $this->runWalk($plugin);
+        $this->assertSame([['CURRENT', 1], ['CURRENT', 2], ['CURRENT', 3]], $api->calls);
+        $resume = $this->getProp($plugin, 'walkResume');
+        $this->assertIsArray($resume);
+        $this->assertSame('COMPLETED', $resume['status'], 'CURRENT finished; COMPLETED now owes');
+        $this->assertSame(1, $resume['page']);
+        $this->assertSame(
+            $this->getProp($plugin, 'walkWatermark'),
+            $resume['watermark'],
+            'the resumed walk rides the ORIGINAL pre-walk watermark'
+        );
+    }
+
+    public function test_longFixtureWalkCompletesAcrossTicksWithoutRestarting(): void
+    {
+        // >150 pages: 4 statuses of 40 full pages each + the short end page,
+        // plus DROPPED ending immediately. Every page is owed on this host, so
+        // one hop walks exactly one page; the walk must still FINISH, advancing
+        // strictly page-by-page with no status ever restarting at page 1.
+        [$plugin, $api, $logger] = $this->makeWalkPlugin(false, 40);
+        $this->plantDeferSlot($this->deferSlotPath($plugin->dir, 'defer-user'), '1005.000000');
+
+        $ticks = 0;
+        $maxArms = 600;
+        while (!$this->hasRecord($logger->records, 'watchlist sync completed') && $ticks < $maxArms) {
+            $this->runScheduledSync($plugin);
+            if ($ticks === 0) {
+                $this->assertSame(0, $api->listCalls, 'first hop defers page 1 unpaid');
+            }
+
+            $arms = $plugin->oneShotArms;
+            if (count($arms) <= $ticks) {
+                break; // no fresh hop armed (walk finished or aborted)
+            }
+
+            $plugin->fakeNow += $arms[$ticks]['delay'];
+            $ticks++;
+        }
+
+        $this->assertTrue(
+            $this->hasRecord($logger->records, 'watchlist sync completed'),
+            'the >150-page walk completes across ticks (got ' . $api->listCalls . ' dials in ' . $ticks . ' hops)'
+        );
+        $this->assertGreaterThan(150, $api->listCalls, 'the fixture really walked past 150 pages');
+
+        // No restart: within each status the dialed page numbers are strictly
+        // increasing (a restart would re-show page 1 after a higher page).
+        $seen = [];
+        foreach ($api->calls as [$status, $page]) {
+            $last = $seen[$status] ?? 0;
+            $this->assertGreaterThan($last, $page, "status {$status} restarted at page {$page} after {$last}");
+            $seen[$status] = $page;
+        }
+
+        // The cursor advanced exactly once the walk finished.
+        $this->assertNull($this->getProp($plugin, 'walkResume'), 'a completed walk holds no resume position');
+    }
+
+    public function test_resumePositionCarryingAForeignIdentityIsDroppedNotResumed(): void
+    {
+        [$plugin, $api] = $this->makeWalkPlugin(true, 3);
+        $this->setProp($plugin, 'walkResume', [
+            'status' => 'CURRENT',
+            'page' => 5,
+            'watermark' => 12345,
+            'cursor' => null,
+            'full_set_trusted' => true,
+            'identity' => 'a-foreign-fingerprint',
+        ]);
+
+        $this->runWalk($plugin);
+
+        // Foreign position dropped (identity mismatch): the walk re-derives a
+        // fresh watermark and restarts CURRENT at page 1 — never resuming a
+        // swapped account's saved page 5. Cooperative host pays every wait, so
+        // the walk completes in-process and holds no new resume.
+        $this->assertNull($this->getProp($plugin, 'walkResume'), 'the stale foreign position was cleared');
+        $this->assertSame(1, $api->calls[0][1], 'a dropped resume restarts the status at page 1');
+        $this->assertNotSame(12345, $this->getProp($plugin, 'walkWatermark'), 'the foreign watermark was not resumed');
+    }
+
+    public function test_configureAndDisableClearTheSavedResumePosition(): void
+    {
+        [$plugin] = $this->makeWalkPlugin(false, 1);
+        $this->setProp($plugin, 'walkResume', [
+            'status' => 'CURRENT', 'page' => 2, 'watermark' => 1, 'cursor' => null,
+            'full_set_trusted' => true, 'identity' => 'x',
+        ]);
+
+        $plugin->configure(['access_token' => 'test-token', 'username' => 'defer-user', 'sync_enabled' => true]);
+        $this->assertNull($this->getProp($plugin, 'walkResume'), 'configure() drops a deferred page');
+
+        $this->setProp($plugin, 'walkResume', [
+            'status' => 'CURRENT', 'page' => 2, 'watermark' => 1, 'cursor' => null,
+            'full_set_trusted' => true, 'identity' => 'x',
+        ]);
+        $plugin->onDisable();
+        $this->assertNull($this->getProp($plugin, 'walkResume'), 'onDisable() drops a deferred page');
+    }
+
+    /**
+     * @param list<array{0: string, 1: string, 2: array<string, mixed>}> $records
+     */
+    private function hasRecord(array $records, string $needle): bool
+    {
+        foreach ($records as $r) {
+            if (str_contains($r[1], $needle)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }
 
 /**
@@ -791,5 +1061,103 @@ final class ProgressPacingSpyPlugin extends AniListPlugin
     protected function microSleep(float $seconds): void
     {
         $this->microSleeps[] = $seconds;
+    }
+}
+
+/**
+ * Ledger-on walk spy for the anilist-069 deferral law. The transport question
+ * is pinned (never actually sleeps), the budget clock is fake, the one-shot
+ * resume arms are captured, and microSleep is a no-op so the suite never
+ * waits. The real pageSleep()/claimBudgetSlot()/syncStatusList code runs.
+ */
+final class WalkDeferPlugin extends AniListPlugin
+{
+    public float $fakeNow = 1000.0;
+
+    /** @var list<array{delay: int, cb: callable}> */
+    public array $oneShotArms = [];
+
+    public function __construct(public string $dir, public bool $cooperative)
+    {
+        parent::__construct();
+    }
+
+    protected function syncLockDir(): string
+    {
+        return $this->dir;
+    }
+
+    protected function budgetNow(): float
+    {
+        return $this->fakeNow;
+    }
+
+    protected function cooperativeSleepAvailable(float $seconds): bool
+    {
+        return $this->cooperative;
+    }
+
+    protected function microSleep(float $seconds): void
+    {
+        // No real wall time; the cap-block is a recorded no-op here.
+    }
+
+    protected function addOneShotTimer(int $delaySeconds, callable $callback): bool
+    {
+        $this->oneShotArms[] = ['delay' => $delaySeconds, 'cb' => $callback];
+
+        return true;
+    }
+
+    protected function addRepeatingTimer(int $intervalSeconds, callable $callback): ?int
+    {
+        return null;
+    }
+}
+
+/**
+ * Walk page source for the deferral pins: the four long statuses each answer
+ * $fullPagesPerStatus full 50-entry pages then a short (empty) page that ends
+ * them; DROPPED ends immediately. Every dial is recorded as [status, page] so
+ * the test can prove the walk advances strictly and never restarts.
+ */
+final class WalkDeferApi extends AniListApi
+{
+    /** @var list<array{0: string, 1: int}> */
+    public array $calls = [];
+
+    public int $listCalls = 0;
+
+    public function __construct(private readonly int $fullPagesPerStatus)
+    {
+        parent::__construct(new ProgressPacingUnusedHttp(), 'test-token', new NullLogger());
+    }
+
+    /**
+     * @return array<array-key, mixed>
+     */
+    public function viewer(): array
+    {
+        return ['id' => 7, 'name' => 'defer-user'];
+    }
+
+    /**
+     * @return list<array<array-key, mixed>>
+     */
+    public function getUserAnimeList(
+        string $username,
+        ?string $status = null,
+        int $page = 1,
+        int $perPage = 50,
+        ?int $updatedAtGe = null
+    ): array {
+        $this->listCalls++;
+        $this->calls[] = [$status ?? '', $page];
+
+        if ($status === 'DROPPED' || $page > $this->fullPagesPerStatus) {
+            return [];
+        }
+
+        return array_fill(0, 50, ['media' => ['id' => 1]]);
     }
 }

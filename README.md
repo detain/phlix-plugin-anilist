@@ -424,6 +424,22 @@ foreign-owned slot file), it is announced once per enable cycle and pacing
 falls back to the per-chain floors — degraded, honest, and louder than
 silent.
 
+**A big walk finishes, across ticks.** The 0.7 s page-pacing floor is a
+cooperative yield only inside a live coroutine; on the shipped default
+transport (deadline-bounded blocking cURL, with no coroutine to hand back to)
+a page sleep is capped at 50 ms and the remainder is owed to the ledger. Rather
+than under-pay that debt page after page until a long walk crosses the 30 s
+starvation cap and aborts back to page 1, the walk **saves its page cursor and
+hands the owed page to the scheduler**: a one-shot tick fires once the booked
+slot comes due and resumes the SAME walk under the SAME delta watermark. So a
+watchlist far past the ~90 req/min allowance — thousands of entries, more than
+one status's 100-page cap — completes over a run of ticks instead of looping on
+the same truncated first page. Nothing is re-fetched and no entry is skipped: a
+resumed hop continues at the saved page, and the cursor advances only when every
+status ends on a short page. This is the walk-completion half the ~90 figure
+above promises; the repeat-walk cost for accounts over 5,000 entries per status
+is a separate concern tracked under `S-anilist-036` / `S-anilist-037`.
+
 On top of the ledger, the transport retries a 429 response up to three
 times — honoring AniList's `Retry-After` when it is a real wait inside the
 1–60 s ceiling. Both RFC 7231 header forms are resolved against that ceiling:
