@@ -178,6 +178,42 @@ final class AniListSettingsTest extends TestCase
         $this->assertArrayNotHasKey('access_token', $spa);
         $this->assertSame('testuser', $spa['username']);
         $this->assertTrue($spa['has_token']);
+        // phlix-anilist-011: the master toggle is part of the projection so
+        // the SPA can tell "disabled" from "enabled-but-unconfigured". A
+        // default-built object is disabled by the fail-closed law.
+        $this->assertArrayHasKey('enabled', $spa);
+        $this->assertFalse($spa['enabled']);
+
+        $on = new AniListSettings(accessToken: 'secret-token', username: 'testuser', enabled: true);
+        $this->assertTrue($on->toSpaArray()['enabled']);
+    }
+
+    public function testIsEnabledAccessor(): void
+    {
+        // phlix-anilist-042: isEnabled() is the single read-path for the
+        // master toggle law — literal true only, everything else disabled.
+        $this->assertTrue(AniListSettings::fromArray(['enabled' => true])->isEnabled());
+        $this->assertFalse(AniListSettings::fromArray(['enabled' => false])->isEnabled());
+        $this->assertFalse(AniListSettings::fromArray(['enabled' => 'yes'])->isEnabled());
+        $this->assertFalse(AniListSettings::fromArray([])->isEnabled());
+        $this->assertFalse((new AniListSettings())->isEnabled());
+    }
+
+    public function testConfigureReadsEnabledFromTheParsedSettingsObject(): void
+    {
+        // phlix-anilist-042: configure() must take the toggle back from the
+        // parsed AniListSettings (isEnabled()), not re-parse the raw array —
+        // the projection is the observable seam for that law.
+        $plugin = new AniListPlugin();
+
+        $plugin->configure(['enabled' => true, 'username' => 'animefan']);
+        $this->assertTrue($plugin->getSettings()->isEnabled());
+        $this->assertTrue($plugin->getSettingsForSpa()['enabled']);
+
+        // A non-bool stays fail-closed through the same single law.
+        $plugin->configure(['enabled' => 'yes', 'username' => 'animefan']);
+        $this->assertFalse($plugin->getSettings()->isEnabled());
+        $this->assertFalse($plugin->getSettingsForSpa()['enabled']);
     }
 
     public function testHasToken(): void

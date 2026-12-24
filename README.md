@@ -181,7 +181,11 @@ descriptions, which are the text the admin dialog renders:
 > is persisted verbatim, unencrypted, in the host's plugin-settings storage
 > (`plugins.settings_json`) and therefore in every raw database backup and
 > dump — this plugin does not encrypt it. It is never returned to the admin
-> UI (the SPA projection carries only a `has_token` boolean) and never
+> UI: the SPA projection carries no token value — only a `has_token` boolean
+> (a stored credential exists; see `connection_failed` for live
+> reachability) beside `enabled`, `username`, `sync_enabled`,
+> `sync_interval_minutes`, `auto_match`, `connection_failed` and
+> `wiring_degraded`. The token never
 > appears in logs, but anyone with read access to the database or its
 > backups holds a working bearer credential, so protect those accordingly.
 > Encrypting it at rest — precedent: the sibling trakt plugin's

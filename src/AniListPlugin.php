@@ -736,7 +736,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      */
     private ?int $periodicIntervalSeconds = null;
 
-    /** User-specific settings (tokens, username, prefs). */
+    /** Server-wide AniList account settings (token, username, prefs). */
     private AniListSettings $settings;
 
     /**
@@ -789,7 +789,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     public function configure(array $settings): void
     {
         $this->settings = AniListSettings::fromArray($settings, $this->logger);
-        $this->enabled = ($settings['enabled'] ?? false) === true;
+        // The master toggle comes back from the PARSED settings object, not a
+        // second read of the raw array: the fail-closed is_bool law lives in
+        // AniListSettings alone (phlix-anilist-042).
+        $this->enabled = $this->settings->isEnabled();
         $this->api = null;
         // The client is gone, so is the confirmation it carried: a new
         // token/username generation must re-prove the pairing before either

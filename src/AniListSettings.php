@@ -14,9 +14,13 @@ namespace Phlix\Plugins\Metadata\AniList;
 use Psr\Log\LoggerInterface;
 
 /**
- * Per-user settings for the AniList metadata provider plugin.
+ * Settings for the AniList metadata provider plugin's account.
  *
- * Stores API tokens, sync preferences, and user identity.
+ * The account is SERVER-WIDE, not per-user: one AniList account (its API
+ * token, username and sync preferences) is configured by the admin and
+ * serves every Phlix user. There is no per-user dimension anywhere in this
+ * class or in the host settings path that loads it, so every user's
+ * watchlist activity syncs through the single account stored here.
  * Settings are serialized to JSON and stored in the plugins.settings_json
  * column, loaded via Plugin::configure() on enable.
  *
@@ -71,7 +75,8 @@ final class AniListSettings
      * only its type or its byte length.
      */
     private const TOKEN_DIRTY_WARNING = 'AniList: stored access_token refused at the settings boundary '
-        . '(dirty paste - printable ASCII, no whitespace or control characters required); '
+        . '(dirty paste - a token must be printable ASCII and must contain no whitespace '
+        . 'or control characters); '
         . 'nothing is stored and the plugin reports unconfigured until a clean token is saved';
 
     private const TOKEN_TYPE_WARNING = 'AniList: stored access_token refused at the settings boundary '
@@ -79,7 +84,8 @@ final class AniListSettings
         . 'until a clean token is saved';
 
     private const USERNAME_DIRTY_WARNING = 'AniList: stored username refused at the settings boundary '
-        . '(dirty paste - 1-64 printable ASCII, no whitespace or control characters required); '
+        . '(dirty paste - a username must be 1-64 printable ASCII characters and must contain '
+        . 'no whitespace or control characters); '
         . 'nothing is stored and AniList sync stays off until a clean handle is saved';
 
     private const USERNAME_TYPE_WARNING = 'AniList: stored username refused at the settings boundary '
@@ -429,20 +435,45 @@ final class AniListSettings
     /**
      * Convert settings to a REDACTED projection safe to return to the admin SPA.
      *
-     * The raw API token is NEVER included; instead a `has_token` boolean
-     * signals whether the account is connected.
+     * The raw API token is NEVER included. `has_token` is a stored-credential
+     * signal only: it says a token is present in the settings, nothing about
+     * whether AniList accepts it — live reachability is the connection
+     * circuit's verdict, projected separately as `connection_failed` by
+     * {@see AniListPlugin::getSettingsForSpa()}. A token can be present and
+     * dead; the two keys must be read together, never as one state.
+     *
+     * `enabled` (the master toggle) is part of the shape so the SPA can
+     * distinguish "disabled" from "enabled-but-unconfigured" without
+     * guessing (phlix-anilist-011).
      *
      * @return array<string, mixed>
      */
     public function toSpaArray(): array
     {
         return [
+            'enabled' => $this->enabled,
             'username' => $this->username,
             'sync_enabled' => $this->syncEnabled,
             'sync_interval_minutes' => $this->syncIntervalMinutes,
             'auto_match' => $this->autoMatch,
             'has_token' => $this->hasToken(),
         ];
+    }
+
+    /**
+     * Whether the master on/off toggle is on.
+     *
+     * The one accessor for the `enabled` law: {@see AniListPlugin::configure()}
+     * reads the toggle back through here from the parsed settings object, so
+     * the fail-closed rule (anything that is not literal true is disabled)
+     * lives in exactly one place instead of being re-implemented against the
+     * raw request array (phlix-anilist-042).
+     *
+     * @return bool True only when the setting parsed to literal true
+     */
+    public function isEnabled(): bool
+    {
+        return $this->enabled;
     }
 
     /**
