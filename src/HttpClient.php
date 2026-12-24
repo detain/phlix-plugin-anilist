@@ -943,7 +943,20 @@ class HttpClient implements HttpClientInterface
 
                     return strlen($chunk);
                 },
-                CURLOPT_HEADERFUNCTION => static function (mixed $handle, string $line) use (&$status, &$retryAfter): int {
+                // The signature is broken one parameter per line so no line of
+                // this matrix crosses the 120-character law the CI
+                // `phpcs src --standard=PSR12` leg enforces (a warnings-only
+                // run exits non-zero there): re-indenting the matrix into the
+                // resident-handle `try` pushed the one-line form over, and
+                // PSR12 requires every part of a wrapped closure declaration to
+                // list one parameter per line.
+                CURLOPT_HEADERFUNCTION => static function (
+                    mixed $handle,
+                    string $line
+                ) use (
+                    &$status,
+                    &$retryAfter
+                ): int {
                     if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $matches) === 1) {
                         $status = (int) $matches[1];
 
