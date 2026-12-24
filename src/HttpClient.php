@@ -1303,8 +1303,11 @@ class HttpClient implements HttpClientInterface
 
             // A negative value is a malformed header and falls through to the
             // ladder; anything else inside the window is obeyed, clamped up to
-            // the floor so "wait zero" still means a real wait.
-            if ($seconds >= 0.0 && is_finite($seconds)) {
+            // the floor so "wait zero" still means a real wait. The ladder is
+            // also where a value that cannot be compared — NAN, which no
+            // is_numeric() string casts to — would land, and `$seconds >= 0.0`
+            // refuses it on the same arm.
+            if ($seconds >= 0.0) {
                 return max($seconds, self::MIN_RETRY_AFTER_SEC);
             }
         }

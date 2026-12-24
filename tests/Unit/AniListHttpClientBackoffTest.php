@@ -313,9 +313,13 @@ final class AniListHttpClientBackoffTest extends TestCase
     public function test_every_retry_dial_reclaims_a_shared_budget_slot(): void
     {
         $maxRetries = (new \ReflectionClass(HttpClient::class))->getConstant('MAX_RETRIES');
+        if (!is_int($maxRetries)) {
+            self::fail('HttpClient::MAX_RETRIES changed type — re-derive this pin');
+        }
+
         $client = new BackoffProbeHttpClient(array_fill(
             0,
-            (int) $maxRetries + 1,
+            $maxRetries + 1,
             ['status' => 429, 'body' => '', 'retry_after' => '1']
         ));
 
@@ -568,9 +572,8 @@ final class LedgerPausingBackoffHttpClient extends HttpClient
     protected function reclaimBudgetSlot(): float
     {
         $this->reclaims++;
-        $wait = ($this->ledger)();
 
-        return is_numeric($wait) ? max(0.0, (float) $wait) : 0.0;
+        return max(0.0, ($this->ledger)());
     }
 }
 
