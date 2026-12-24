@@ -469,7 +469,15 @@ class HttpClient implements HttpClientInterface
          * `overflow` latches the refusal, so the ceiling survives the whole
          * wait — see the `progress` arm below (phlix-anilist-040).
          *
-         * @var array{done: bool, status: int, body: string, retry_after: string|null, error: string|null, overflow: bool, streamed: int} $state
+         * @var array{
+         *     done: bool,
+         *     status: int,
+         *     body: string,
+         *     retry_after: string|null,
+         *     error: string|null,
+         *     overflow: bool,
+         *     streamed: int
+         * } $state
          */
         $state = [
             'done' => false,

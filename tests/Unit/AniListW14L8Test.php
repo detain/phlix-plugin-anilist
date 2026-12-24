@@ -315,11 +315,13 @@ final class AniListW14L8Test extends TestCase
             'the page readers document the real narrowed shape they return'
         );
         $this->assertMatchesRegularExpression(
-            '/@var array\{done: bool, status: int, body: string, '
-                . 'retry_after: string\|null, error: string\|null, overflow: bool, streamed: int\} \$state/',
+            '/@var array\{\s+\*\s+done: bool,\s+\*\s+status: int,\s+\*\s+body: string,\s+\*\s+'
+                . 'retry_after: string\|null,\s+\*\s+error: string\|null,\s+\*\s+'
+                . 'overflow: bool,\s+\*\s+streamed: int\s+\*\s+\}\s\$state/',
             $httpSrc,
             'the wait-state shape was only ever proven by the happy path; it is now declared '
-                . '(phlix-anilist-040 widened it with the streaming-ceiling keys)'
+                . '(phlix-anilist-040 widened it with the streaming-ceiling keys; the r1 phpcs '
+                . 'cure reflowed the shape across docblock lines to stay under 120 chars)'
         );
         $this->assertMatchesRegularExpression(
             '/is_string\(\$retryAfter\) === true/',
