@@ -46,12 +46,20 @@ use Psr\Log\NullLogger;
  * obeyed delay clamped into [{@see self::MIN_RETRY_AFTER_SEC},
  * {@see self::MAX_BACKOFF_SEC}] seconds, so worst-case in-request backoff is
  * 3 x 60 = 180 s of cooperative (yielded, never blocking) wait. A
- * server-supplied delay above {@see self::MAX_BACKOFF_SEC} is not obeyed —
- * AniList's own limit windows are short, so anything longer is a
- * misconfiguration or a hostile header, and waiting it out would park the
- * resident cooperative worker for its full duration (M-ANILIST-09). A delay
- * below {@see self::MIN_RETRY_AFTER_SEC} is raised to that floor instead of
- * obeyed: a 429 that asks for a zero-delay retry must never produce one.
+ * server-supplied delay above {@see self::MAX_BACKOFF_SEC} is neither obeyed
+ * nor silently fast-laddered — the attempt is abandoned with the typed 429
+ * error (phlix-anilist-031): AniList's own limit windows are short, so a
+ * longer ask is a misconfiguration or a hostile header, and re-dialing two
+ * seconds after a server that asked for an hour is a lie to the rate
+ * limiter (M-ANILIST-09's ceiling stands; its old ladder fallback did not).
+ * A delay below {@see self::MIN_RETRY_AFTER_SEC} is raised to that floor
+ * instead of obeyed: a 429 that asks for a zero-delay retry must never
+ * produce one. Each retry dial re-claims a slot from the plugin's shared
+ * request budget through the {@see self::$budgetReclaim} seam before it
+ * reaches the wire (phlix-anilist-032), so a 429 storm cannot spend past
+ * the account's composed ~90 req/min; a ledger that asks for a wait at that
+ * instant hands the item back through the same typed 429 rather than
+ * burning the pause inside the request.
  * Outside a coroutine runtime the same waits are blocking usleeps on the
  * thread that owns the worker, so there request() takes no in-transport 429
  * retry at all: the first 429 raises the typed exception with ZERO backoff
@@ -119,7 +127,8 @@ class HttpClient implements HttpClientInterface
      * the limit window drains not at all, and a broken proxy or a hostile
      * server can steer the resident worker into exactly that pattern. Every
      * obeyed delay is therefore clamped up to this floor; malformed values
-     * (negative, non-finite, above the ceiling) take the ladder as before.
+     * (negative, non-finite) take the ladder as before, and a value above
+     * {@see self::MAX_BACKOFF_SEC} abandons the attempt outright.
      */
     private const MIN_RETRY_AFTER_SEC = 1.0;
 
@@ -128,8 +137,14 @@ class HttpClient implements HttpClientInterface
      *
      * AniList's rate-limit windows are seconds-to-minutes short, so a longer
      * value is a misconfigured proxy or an adversarial header. Obeying it
-     * would park the resident cooperative worker for its full duration; the
-     * ladder in {@see retryAfterSeconds()} handles those attempts instead.
+     * would park the resident cooperative worker for its full duration — and
+     * quietly re-dialing a few seconds later, which is what the old ladder
+     * fallback did, lies to the rate limiter just as hard (phlix-anilist-031,
+     * the no-silent-fast-ladder half of M-ANILIST-09). Past the ceiling the
+     * header is neither obeyed nor laddered: {@see retryAfterSeconds()}
+     * answers null and {@see request()} abandons the attempt with the typed
+     * 429 error, so the caller's own throttled ladder re-dispatches the item
+     * long after the window the server named has closed.
      */
     private const MAX_BACKOFF_SEC = 60.0;
 
@@ -182,6 +197,24 @@ class HttpClient implements HttpClientInterface
     private readonly LoggerInterface $logger;
 
     /**
+     * Shared-budget re-claim seam consulted before each retry dial.
+     *
+     * A 429 retry is a fresh dial of a rate-limited endpoint, and the
+     * plugin's per-account budget ledger (AniListPlugin::claimBudgetSlot(),
+     * phlix-anilist-011) is what keeps the whole pool of chains and workers
+     * inside AniList's published allowance. The old transport retried inside
+     * the request without ever asking that ledger, so a 429 storm spent up to
+     * MAX_RETRIES uncounted dials per call on top of the claimed one
+     * (phlix-anilist-032). The seam is a `callable(): float` supplied by the
+     * plugin that answers how long THIS dial must wait for its slot; null
+     * means no ledger is wired (a bare client, or a unit test) and the retry
+     * proceeds as the transport alone decides.
+     *
+     * @var \Closure|null
+     */
+    private readonly ?\Closure $budgetReclaim;
+
+    /**
      * Vendor clients memoized per remote host.
      *
      * Fresh-constructing \Workerman\Http\Client inside sendOnce() built a new
@@ -207,10 +240,15 @@ class HttpClient implements HttpClientInterface
 
     /**
      * @param LoggerInterface|null $logger Optional PSR-3 logger
+     * @param \Closure|null $budgetReclaim `callable(): float` shared-budget
+     *        re-claim consulted before each retry dial (phlix-anilist-032);
+     *        it answers the seconds this caller must wait for its slot, or
+     *        0.0 to dial now. Null runs without a ledger.
      */
-    public function __construct(?LoggerInterface $logger = null)
+    public function __construct(?LoggerInterface $logger = null, ?\Closure $budgetReclaim = null)
     {
         $this->logger = $logger ?? new NullLogger();
+        $this->budgetReclaim = $budgetReclaim;
     }
 
     /**
@@ -238,10 +276,16 @@ class HttpClient implements HttpClientInterface
      *
      * Inside a yielding (live-coroutine) runtime the retries are transparent:
      * at most {@see self::MAX_RETRIES} of them, each wait resolved by
-     * {@see self::retryAfterSeconds()} and clamped into
-     * {@see self::MIN_RETRY_AFTER_SEC}..{@see self::MAX_BACKOFF_SEC}, so the
-     * worst-case in-request occupancy is MAX_RETRIES x MAX_BACKOFF_SEC = 180 s
+     * {@see self::retryAfterSeconds()} into
+     * {@see self::MIN_RETRY_AFTER_SEC}..{@see self::MAX_BACKOFF_SEC} — a
+     * header above the ceiling abandons the attempt with the typed 429
+     * instead of being shortened (phlix-anilist-031) — so the worst-case
+     * in-request occupancy is MAX_RETRIES x MAX_BACKOFF_SEC = 180 s
      * of cooperative (never worker-blocking) wait (phlix-anilist-008).
+     * Every retry dial re-claims a slot from the shared request budget
+     * through {@see self::reclaimBudgetSlot()} first, and a ledger that asks
+     * for a pause hands the typed 429 back rather than burning that wait
+     * inside the request (phlix-anilist-032).
      * Outside that runtime every backoff would be a blocking usleep on the
      * thread that owns the worker, so NO in-transport retry is taken: the
      * first 429 raises the typed exception with zero backoff occupancy and the
@@ -298,6 +342,21 @@ class HttpClient implements HttpClientInterface
                 }
 
                 $wait = $this->retryAfterSeconds($raw['retry_after'], $attempt);
+
+                if ($wait === null) {
+                    // The server asked for more than the stated ceiling, so
+                    // the wait is neither burned here (that parks the worker)
+                    // nor shortened into a fast re-dial (that lies to the
+                    // limiter). Hand the typed 429 to the caller: its ladder
+                    // re-dispatches on a throttled tick, past the window.
+                    throw new AniListApiException(
+                        'AniList API asked for a Retry-After above the '
+                        . (int) self::MAX_BACKOFF_SEC . ' s ceiling'
+                        . ' (HTTP 429); attempt abandoned, caller ladder re-dispatches',
+                        429,
+                    );
+                }
+
                 $this->logger->warning('AniList API rate-limited (HTTP 429); backing off', [
                     'attempt' => $attempt + 1,
                     'wait_seconds' => $wait,
@@ -305,6 +364,26 @@ class HttpClient implements HttpClientInterface
                 ]);
                 $this->backoffSleep($wait);
                 $attempt++;
+
+                // Each retry dial re-claims a slot (phlix-anilist-032): the
+                // wait above was the endpoint's own pacing, but the dial
+                // still belongs to the account, and the account's allowance
+                // is shared by every chain of every worker. A ledger that
+                // answers a pause is not burned inside the request — the
+                // occupancy law (phlix-anilist-008) and the starvation law
+                // (phlix-anilist-011) both say the caller's throttled tick
+                // owns that wait — so the typed 429 goes back up the same
+                // channel the non-yielding regime uses.
+                $slotWait = $this->reclaimBudgetSlot();
+                if ($slotWait > 0.0) {
+                    throw new AniListApiException(
+                        'AniList API rate limited (HTTP 429); retry dial paused under the'
+                        . ' shared request budget for ' . sprintf('%.3F', $slotWait) . ' s,'
+                        . ' caller ladder re-dispatches',
+                        429,
+                    );
+                }
+
                 continue;
             }
 
@@ -1189,32 +1268,69 @@ class HttpClient implements HttpClientInterface
      * A numeric Retry-After inside the
      * {@see self::MIN_RETRY_AFTER_SEC}..{@see self::MAX_BACKOFF_SEC} window is
      * obeyed as the server asked, raised to the floor when smaller than it.
-     * Above the ceiling it is NOT — AniList's own limit windows are short, so a
-     * multi-minute delay means a broken proxy or a hostile header, and a
-     * cooperative worker must not park on it; such attempts fall back to the
-     * exponential ladder (M-ANILIST-09). A negative or non-finite value is
-     * malformed and takes the ladder too. Zero is obeyed as the floor, never as
+     * A negative or non-finite value is malformed and takes the exponential
+     * ladder (the no-header path). Zero is obeyed as the floor, never as
      * an instant re-ask: a 429 demanding zero backoff would turn every retry
      * into a hammer of the already rate-limited endpoint (phlix-anilist-008).
+     *
+     * Above the ceiling nothing is resolved at all: this answers null and
+     * {@see request()} abandons the attempt with the typed 429 (phlix-anilist-031,
+     * the ceiling half of M-ANILIST-09). AniList's own limit windows are
+     * seconds-to-minutes short, so a longer ask means a broken proxy or a
+     * hostile header; a cooperative worker must not park on it, and shortening
+     * a server-stated hour into an eight-second ladder rung is a silent
+     * fast-retry wearing a backoff's clothes — the caller's throttled ladder
+     * owns the re-dispatch instead.
      *
      * @param string|null $retryAfter Raw Retry-After header value (delta-seconds)
      * @param int $attempt Zero-indexed retry attempt
      *
-     * @return float Seconds to wait
+     * @return float|null Seconds to wait, or null when the header demands
+     *                    more than the ceiling and the attempt must be
+     *                    abandoned instead
      */
-    private function retryAfterSeconds(?string $retryAfter, int $attempt): float
+    private function retryAfterSeconds(?string $retryAfter, int $attempt): ?float
     {
         if ($retryAfter !== null && is_numeric($retryAfter) === true) {
             $seconds = (float) $retryAfter;
-            // A negative or non-finite value is a malformed header and falls
-            // through to the ladder; anything else inside the window is obeyed,
-            // clamped up to the floor so "wait zero" still means a real wait.
-            if ($seconds >= 0.0 && is_finite($seconds) && $seconds <= self::MAX_BACKOFF_SEC) {
+
+            if ($seconds > self::MAX_BACKOFF_SEC) {
+                // Stated ceiling breached — abandon, never ladder (see
+                // MAX_BACKOFF_SEC). A non-finite value cannot breach it and
+                // stays malformed below.
+                return null;
+            }
+
+            // A negative value is a malformed header and falls through to the
+            // ladder; anything else inside the window is obeyed, clamped up to
+            // the floor so "wait zero" still means a real wait.
+            if ($seconds >= 0.0 && is_finite($seconds)) {
                 return max($seconds, self::MIN_RETRY_AFTER_SEC);
             }
         }
 
         // Exponential backoff: 2s, 4s, 8s ...
         return self::DEFAULT_BACKOFF_SEC * (2 ** $attempt);
+    }
+
+    /**
+     * Ask the shared budget ledger for a slot for the next retry dial.
+     *
+     * Protected so tests pin the dial-count without a real ledger: the seam
+     * records one call per retry, which is the whole acceptance of
+     * phlix-anilist-032. An un-wired client answers 0.0 (dial now) so the
+     * transport keeps working standalone.
+     *
+     * @return float Seconds the ledger wants before this dial may go out
+     */
+    protected function reclaimBudgetSlot(): float
+    {
+        if ($this->budgetReclaim === null) {
+            return 0.0;
+        }
+
+        $wait = ($this->budgetReclaim)();
+
+        return is_numeric($wait) ? max(0.0, (float) $wait) : 0.0;
     }
 }

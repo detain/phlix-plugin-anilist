@@ -93,18 +93,22 @@ final class AniListSyncProgressTest extends TestCase
 
     /**
      * A server-supplied Retry-After beyond the ceiling (misconfigured gateway,
-     * stale header, adversarial answer) must NOT park the resident sync worker:
-     * the wait falls back to the plugin's own exponential ladder instead.
+     * stale header, adversarial answer) must NOT park the resident sync worker
+     * — and must NOT be shortened into a silent fast ladder either
+     * (phlix-anilist-031): retryAfterSeconds() answers null and request()
+     * abandons the attempt with the typed error. The ceiling itself is still
+     * honored.
      */
-    public function testRetryAfterAboveCeilingFallsBackToLadder(): void
+    public function testRetryAfterAboveCeilingAbandonsTheAttempt(): void
     {
         $client = new \Phlix\Plugins\Metadata\AniList\HttpClient(new NullLogger());
         $method = (new \ReflectionClass($client))->getMethod('retryAfterSeconds');
 
-        $this->assertSame(2.0, $method->invoke($client, '3600', 0), 'hour-long Retry-After must fall back to 2s ladder');
-        $this->assertSame(4.0, $method->invoke($client, '61', 1), 'Retry-After just above the 60s ceiling falls back');
+        $this->assertNull($method->invoke($client, '3600', 0), 'hour-long Retry-After must abandon, never fast-ladder (phlix-anilist-031)');
+        $this->assertNull($method->invoke($client, '61', 1), 'Retry-After just above the 60s ceiling abandons too');
         $this->assertSame(60.0, $method->invoke($client, '60', 0), 'Retry-After AT the ceiling is still honored');
         $this->assertSame(10.0, $method->invoke($client, '10', 0), 'in-range Retry-After is honored verbatim');
+        $this->assertSame(2.0, $method->invoke($client, '-5', 0), 'a malformed negative header still takes the ladder');
     }
 
     // ------------------------------------------------------------- 11 ----

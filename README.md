@@ -388,8 +388,19 @@ falls back to the per-chain floors — degraded, honest, and louder than
 silent.
 
 On top of the ledger, the transport retries a 429 response up to three
-times — honoring AniList's `Retry-After` (clamped to 1–60 s) when present,
-otherwise backing off exponentially (2 s, 4 s, 8 s). After the third retry
+times — honoring AniList's `Retry-After` when it is a real wait inside the
+1–60 s ceiling. A `Retry-After` **above** that 60 s ceiling is neither obeyed
+nor quietly shortened: AniList's own limit windows are seconds-to-minutes
+short, so such a header is a broken proxy or a hostile answer, and the
+attempt is abandoned **loudly** with the same typed 429 error — the item's
+own throttled ladder re-dispatches it later, past the window the header
+named, instead of the transport silently fast-retrying two seconds after a
+server that asked for an hour. With no usable header the transport backs off
+exponentially (2 s, 4 s, 8 s). Each of these retry dials re-claims a slot
+from the shared request budget before it reaches the wire, so a 429 storm
+cannot spend past the account's composed allowance; if the ledger answers a
+pause at that instant, the retry hands the typed 429 back rather than
+burning the pause inside the request. After the third retry
 the request gives up **loudly**, and the queued item behind it is NOT lost:
 a failed enrichment or progress item is requeued at the head of its backlog
 for a bounded number of retries (three dialed failures, with backoff), and

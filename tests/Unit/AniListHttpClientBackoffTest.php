@@ -25,6 +25,13 @@ use Psr\Log\NullLogger;
  * the non-yielding regime taking zero in-transport retries. These tests drive
  * the retry loop through a test double so no real network or real sleep is
  * involved.
+ *
+ * phlix-anilist-031 adds the honest ceiling: a Retry-After above
+ * MAX_BACKOFF_SEC is neither obeyed nor fast-laddered — the attempt is
+ * abandoned with the typed error. phlix-anilist-032 adds the budget law: the
+ * transport re-claims a shared-budget slot before every retry dial, and a
+ * ledger that answers a pause hands the typed 429 back instead of burning
+ * the wait in-request.
  */
 final class AniListHttpClientBackoffTest extends TestCase
 {
@@ -198,8 +205,8 @@ final class AniListHttpClientBackoffTest extends TestCase
      * The docblock wall-clock claim is pure arithmetic and this pins it:
      * worst-case cooperative backoff is MAX_RETRIES retries of at most
      * MAX_BACKOFF_SEC each. The ladder ceiling (2 x 2^2 = 8 s at the last
-     * attempt) and the obey-path clamp (30 s header raised to nothing,
-     * capped at 60) both land under 3 x 60 = 180 s.
+     * attempt) and the obey-path (30 s header verbatim) both land under
+     * 3 x 60 = 180 s.
      */
     public function test_worst_case_yielding_backoff_occupancy_is_bounded_by_the_stated_arithmetic(): void
     {
@@ -232,23 +239,136 @@ final class AniListHttpClientBackoffTest extends TestCase
         );
         $this->assertSame(180.0, $docblockBound, 'the docblock states 3 x 60 = 180 s; keep them in step');
 
-        // A header above the ceiling must NOT be obeyed: it takes the ladder,
-        // whose worst rung is DEFAULT_BACKOFF_SEC x 2^(MAX_RETRIES-1).
-        $hammered = new BackoffProbeHttpClient([
+        // phlix-anilist-031: a header above the ceiling must NOT be obeyed
+        // and must NOT take a silent fast ladder — the attempt is abandoned
+        // with the typed error after exactly one send and zero sleeps, so a
+        // server that asked for an hour is never re-dialed in eight seconds.
+        $overCeiling = new BackoffProbeHttpClient([
             ['status' => 429, 'body' => '', 'retry_after' => (string) ($maxBackoff + 3600)],
             ['status' => 429, 'body' => '', 'retry_after' => (string) ($maxBackoff + 3600)],
             ['status' => 429, 'body' => '', 'retry_after' => (string) ($maxBackoff + 3600)],
             ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
         ]);
 
-        $hammered->post('https://graphql.anilist.co', ['query' => 'x']);
+        try {
+            $overCeiling->post('https://graphql.anilist.co', ['query' => 'x']);
+            $this->fail('expected the typed over-ceiling abandonment');
+        } catch (AniListApiException $e) {
+            $this->assertSame(429, $e->httpStatus());
+            $this->assertStringContainsString('above the 60 s ceiling', $e->getMessage());
+        }
 
-        $worstLadderRung = $ladderDefault * (2 ** ($maxRetries - 1));
-        $this->assertLessThanOrEqual(
-            $maxRetries * $worstLadderRung,
-            array_sum($hammered->sleeps),
-            'over-ceiling headers must fall to the ladder, never to their own value'
+        $this->assertSame(1, $overCeiling->sends, 'over-ceiling header must abandon, not retry');
+        $this->assertSame([], $overCeiling->sleeps, 'over-ceiling abandonment burns no backoff');
+    }
+
+    /**
+     * phlix-anilist-031, the 3600 s header the acceptance names: an hour-long
+     * Retry-After is a broken proxy or a hostile header, and the transport
+     * says so through the typed channel instead of parking the worker or
+     * quietly re-dialing on the ladder.
+     */
+    public function test_hour_long_retry_after_abandons_the_attempt_with_typed_error(): void
+    {
+        $client = new BackoffProbeHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => '3600'],
+            ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+        ]);
+
+        try {
+            $client->post('https://graphql.anilist.co', ['query' => 'x']);
+            $this->fail('expected the typed over-ceiling abandonment');
+        } catch (AniListApiException $e) {
+            $this->assertSame(429, $e->httpStatus());
+            $this->assertFalse($e->isNotFound(), 'a rate-limit abandonment is never a memoizable absence');
+        }
+
+        $this->assertSame(1, $client->sends);
+        $this->assertSame([], $client->sleeps);
+    }
+
+    /**
+     * The ceiling itself is still honored verbatim (the boundary of the
+     * stated window must not become an off-by-one abandonment).
+     */
+    public function test_retry_after_exactly_at_the_ceiling_is_still_obeyed(): void
+    {
+        $client = new BackoffProbeHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => '60'],
+            ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+        ]);
+
+        $client->post('https://graphql.anilist.co', ['query' => 'x']);
+
+        $this->assertSame([60.0], $client->sleeps);
+        $this->assertSame(2, $client->sends);
+    }
+
+    /**
+     * phlix-anilist-032 (dial-count half): every retry dial passes the shared
+     * budget seam. The probe records the calls, so a 429 storm that takes all
+     * MAX_RETRIES retries must ask the ledger once per retry — no uncounted
+     * dials on top of the slot the caller already claimed.
+     */
+    public function test_every_retry_dial_reclaims_a_shared_budget_slot(): void
+    {
+        $maxRetries = (new \ReflectionClass(HttpClient::class))->getConstant('MAX_RETRIES');
+        $client = new BackoffProbeHttpClient(array_fill(
+            0,
+            (int) $maxRetries + 1,
+            ['status' => 429, 'body' => '', 'retry_after' => '1']
+        ));
+
+        try {
+            $client->post('https://graphql.anilist.co', ['query' => 'x']);
+            $this->fail('expected exhaustion');
+        } catch (AniListApiException $e) {
+            $this->assertSame(429, $e->httpStatus());
+        }
+
+        $this->assertSame(
+            $maxRetries,
+            $client->reclaims,
+            'one budget re-claim per retry dial — retries are dials too'
         );
+        $this->assertSame(
+            $maxRetries + 1,
+            $client->sends,
+            'the re-claims and the dials must agree: each retry dialed after a re-claim'
+        );
+    }
+
+    /**
+     * phlix-anilist-032 (pause half): when the ledger answers a wait for the
+     * retry dial, the transport does NOT burn that pause inside the request
+     * (occupancy law) and does NOT dial past the account's allowance — it
+     * hands the typed 429 back so the caller's throttled ladder re-dispatches
+     * the item.
+     */
+    public function test_a_budget_pause_at_the_retry_dial_hands_back_the_typed_429(): void
+    {
+        $client = new LedgerPausingBackoffHttpClient(
+            [
+                ['status' => 429, 'body' => '', 'retry_after' => '1'],
+                ['status' => 429, 'body' => '', 'retry_after' => '1'],
+                ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+            ],
+            static fn (): float => 5.0,
+        );
+
+        try {
+            $client->post('https://graphql.anilist.co', ['query' => 'x']);
+            $this->fail('expected the typed budget-pause hand-off');
+        } catch (AniListApiException $e) {
+            $this->assertSame(429, $e->httpStatus());
+            $this->assertStringContainsString('shared request budget', $e->getMessage());
+        }
+
+        // One dial answered 429, one backoff burned, one re-claim asked — and
+        // the second dial never went out: the ledger owns that wait.
+        $this->assertSame(1, $client->sends);
+        $this->assertSame([1.0], $client->sleeps);
+        $this->assertSame(1, $client->reclaims);
     }
 }
 
@@ -347,12 +467,17 @@ final class RealBackoffProbeHttpClient extends HttpClient
  * canned raw responses and records the backoff intervals instead of sleeping.
  * Pins the yielding regime open so the in-transport 429 retry loop is the
  * shipped one (request() skips retries entirely where the runtime does not
- * yield — see the non-yielding occupancy test).
+ * yield — see the non-yielding occupancy test). The budget seam is recorded as
+ * a dial count (phlix-anilist-032) and always answers "dial now", so the
+ * retry ladder itself stays what the other tests measure.
  */
 final class BackoffProbeHttpClient extends HttpClient
 {
     /** @var list<float> */
     public array $sleeps = [];
+
+    /** @var int re-claims asked of the shared budget (phlix-anilist-032) */
+    public int $reclaims = 0;
 
     public int $sends = 0;
 
@@ -384,6 +509,68 @@ final class BackoffProbeHttpClient extends HttpClient
     protected function backoffSleep(float $seconds): void
     {
         $this->sleeps[] = $seconds;
+    }
+
+    protected function reclaimBudgetSlot(): float
+    {
+        $this->reclaims++;
+
+        return 0.0;
+    }
+}
+
+/**
+ * Same probe shape, but the shared-budget seam is the REAL one wired to a
+ * scripted ledger answer — this is how phlix-anilist-032's pause posture is
+ * pinned without a plugin or a slot file.
+ */
+final class LedgerPausingBackoffHttpClient extends HttpClient
+{
+    /** @var list<float> */
+    public array $sleeps = [];
+
+    /** @var int re-claims asked of the shared budget */
+    public int $reclaims = 0;
+
+    public int $sends = 0;
+
+    /** @var list<array{status: int, body: string, retry_after: string|null}> */
+    private array $queue;
+
+    /**
+     * @param list<array{status: int, body: string, retry_after: string|null}> $queue
+     * @param \Closure(): float $ledger
+     */
+    public function __construct(array $queue, private readonly \Closure $ledger)
+    {
+        parent::__construct(new NullLogger());
+        $this->queue = $queue;
+    }
+
+    protected function coroutineRuntimeAvailable(): bool
+    {
+        return true;
+    }
+
+    protected function sendOnce(string $method, string $url, array $data, array $headers): array
+    {
+        $this->sends++;
+        $next = array_shift($this->queue);
+
+        return $next ?? ['status' => 500, 'body' => '', 'retry_after' => null];
+    }
+
+    protected function backoffSleep(float $seconds): void
+    {
+        $this->sleeps[] = $seconds;
+    }
+
+    protected function reclaimBudgetSlot(): float
+    {
+        $this->reclaims++;
+        $wait = ($this->ledger)();
+
+        return is_numeric($wait) ? max(0.0, (float) $wait) : 0.0;
     }
 }
 

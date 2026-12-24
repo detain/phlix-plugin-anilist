@@ -2834,6 +2834,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * OAuth is NOT implemented host-side, so there is no automatic token flow.
      * Constructing the client performs no network I/O.
      *
+     * The client is handed the shared-budget re-claim seam (phlix-anilist-032):
+     * the transport's 429 retries are extra dials of a rate-limited endpoint,
+     * and until now they bypassed the per-account ledger every other chain
+     * passes through, so a 429 storm spent uncounted requests on top of the
+     * one slot the caller had claimed. Wiring the closure is what puts those
+     * retries back under the same ~90 req/min allowance.
+     *
      * @return void
      */
     private function ensureApi(): void
@@ -2848,7 +2855,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $this->api = new AniListApi(
-            new HttpClient($this->logger),
+            new HttpClient(
+                $this->logger,
+                fn (): float => $this->claimBudgetSlot(),
+            ),
             $accessToken,
             $this->logger
         );
