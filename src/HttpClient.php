@@ -73,6 +73,19 @@ class HttpClient implements HttpClientInterface
     /** Cooperative tick interval, in seconds (0.001 = 1 ms). */
     private const TICK_SEC = 0.001;
 
+    /**
+     * Ceiling (seconds) for the adaptive wait-tick interval.
+     *
+     * The cooperative wait no longer polls at a fixed 1 ms: each tick sleeps
+     * twice as long as the previous one, up to this cap (phlix-anilist-036).
+     * A fixed 1 ms poll burns CPU on hosts where the pump cannot advance
+     * between wakeups; the ramp pays logarithmically fewer wakeups on a slow
+     * resolve and costs at most one cap of extra latency on a completion
+     * that lands mid-tick — noise against the MAX_WAIT_SEC budget the loop
+     * already enforces against monotonic time.
+     */
+    private const TICK_MAX_SEC = 0.05;
+
     /** Maximum automatic retries on an HTTP 429 response. */
     private const MAX_RETRIES = 3;
 
@@ -156,6 +169,16 @@ class HttpClient implements HttpClientInterface
      * @var array<string, \Workerman\Http\Client>
      */
     private array $vendorClients = [];
+
+    /**
+     * Current wait-tick interval, in seconds (see {@see self::tick()}).
+     *
+     * Ramps geometrically from TICK_SEC to TICK_MAX_SEC across one
+     * cooperative wait and is reset when the next wait opens
+     * (phlix-anilist-036), so a slow resolve never leaves the next request
+     * starting from the previous one's backoff state.
+     */
+    private float $tickIntervalSec = self::TICK_SEC;
 
     /**
      * @param LoggerInterface|null $logger Optional PSR-3 logger
@@ -502,7 +525,12 @@ class HttpClient implements HttpClientInterface
         // TICK_SEC, and counting ticks would silently stretch the real wait by
         // the overrun factor (M-ANILIST-17). The clock reads through
         // monotonicNs() so the elapsed-deadline arm is behaviour-testable
-        // offline with an injected clock (phlix-anilist-042).
+        // offline with an injected clock (phlix-anilist-042). The poll itself
+        // backs off geometrically across one wait — TICK_SEC doubling to
+        // TICK_MAX_SEC per tick() call — instead of spinning a fixed 1 ms
+        // wakeup (phlix-anilist-036); the ramp is re-armed here so every new
+        // wait starts responsive.
+        $this->tickIntervalSec = self::TICK_SEC;
         $deadlineNs = $this->monotonicNs() + (int) (self::MAX_WAIT_SEC * 1_000_000_000);
         while ($state['done'] === false && $this->monotonicNs() < $deadlineNs) {
             $this->tick();
@@ -870,11 +898,15 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
-     * Whether tick()'s 1ms sleep yields cooperatively under current hooks.
+     * Whether tick()'s sleep yields cooperatively under current hooks.
      *
-     * No observation (null flags) means the extension-present default
-     * stands; an observed flag set must carry SWOOLE_HOOK_SLEEP for the
-     * cooperative wait to actually yield.
+     * An observed flag set must carry SWOOLE_HOOK_SLEEP for the cooperative
+     * wait to actually yield. No observation (null flags) no longer stands
+     * as "usable" (phlix-anilist-034): betting the resident worker's whole
+     * MAX_WAIT_SEC budget on an unprobed default is exactly the hard-block
+     * this gate exists to prevent. The null arm probes instead — one real
+     * cooperative tick that returns control is the proof; anything else
+     * routes the caller to the blocking transport.
      *
      * @return bool
      */
@@ -882,7 +914,7 @@ class HttpClient implements HttpClientInterface
     {
         $flags = $this->swooleHookFlags();
         if ($flags === null) {
-            return true;
+            return $this->cooperativeSleepAvailable(self::TICK_SEC);
         }
 
         $hook = defined('SWOOLE_HOOK_SLEEP') === true ? (int) constant('SWOOLE_HOOK_SLEEP') : 0;
@@ -891,15 +923,21 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
-     * Cooperative 1ms tick that yields to the Workerman event loop.
+     * Cooperative poll tick that yields to the Workerman event loop.
      *
      * Protected so tests can stub it out (avoiding real time in the suite).
+     * The interval is the adaptive ramp behind phlix-anilist-036: it starts
+     * at TICK_SEC for each wait, doubles per call and stops growing at
+     * TICK_MAX_SEC, so long waits pay logarithmically fewer wakeups while
+     * the first ticks keep a fast resolve responsive.
      *
      * @return void
      */
     protected function tick(): void
     {
-        usleep((int) (self::TICK_SEC * 1_000_000));
+        usleep((int) ($this->tickIntervalSec * 1_000_000));
+
+        $this->tickIntervalSec = min($this->tickIntervalSec * 2, self::TICK_MAX_SEC);
     }
 
     /**
@@ -917,11 +955,20 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
-     * Cooperatively sleep for the backoff interval.
+     * Cooperatively sleep for the backoff interval, proof-gated (phlix-anilist-002).
      *
-     * Prefers {@see \Workerman\Timer::sleep()} (yields the coroutine to the loop)
-     * and falls back to a plain sleep outside a Workerman runtime. Protected so
-     * tests can assert the backoff was invoked without actually waiting.
+     * The old gate was class_exists()+method_exists() followed by an UNGUARDED
+     * {@see \Workerman\Timer::sleep()}. A present-but-throwing runtime (no
+     * coroutine to suspend in) then escaped the typed AniListApiException
+     * contract every caller programs against, and a present-but-non-yielding
+     * runtime (Workerman's default loop usleeps the whole interval inside
+     * Timer::sleep) blocked the worker silently. Now the coroutine-context
+     * gate refuses the second regime — the same law the transport router
+     * applies — and the {@see self::cooperativeSleepAvailable()} try/catch
+     * proof absorbs the first; either failure falls to the bounded blocking
+     * primitive, whose interval is itself capped at MAX_BACKOFF_SEC by
+     * {@see retryAfterSeconds()} upstream. Protected so tests can assert the
+     * backoff was invoked without actually waiting.
      *
      * The zero/negative early return is defense in depth, not the 429 law:
      * since phlix-anilist-008 {@see retryAfterSeconds()} never yields a
@@ -938,12 +985,49 @@ class HttpClient implements HttpClientInterface
             return;
         }
 
-        if (class_exists(\Workerman\Timer::class) && method_exists(\Workerman\Timer::class, 'sleep')) {
-            \Workerman\Timer::sleep($seconds);
+        if (
+            $this->coroutineRuntimeAvailable() === true
+            && $this->cooperativeSleepAvailable($seconds) === true
+        ) {
             return;
         }
 
         $this->blockingSleep($seconds);
+    }
+
+    /**
+     * Whether {@see \Workerman\Timer::sleep()} actually yields this runtime.
+     *
+     * The proof is the call itself under try/catch, mirroring the plugin's
+     * cooperativeSleepAvailable() (phlix-anilist-002): outside a coroutine
+     * the vendored sleep throws (no suspension to hand control to), and a
+     * workerman build without sleep() lands in the same catch (the thrown
+     * Error is a Throwable), so no method_exists() probe is needed. The
+     * regime where the call neither throws nor yields is not this arm's
+     * question — callers gate on coroutineRuntimeAvailable() first.
+     *
+     * Protected so tests pin the outcome without a real Workerman runtime;
+     * no test binds the Workerman\Timer name in-process (the pacing suite's
+     * environment law), which keeps the shipped proof honest offline.
+     *
+     * @param float $seconds Seconds to attempt a cooperative sleep for
+     *
+     * @return bool True only when the sleep call returned without throwing
+     */
+    protected function cooperativeSleepAvailable(float $seconds): bool
+    {
+        if (class_exists(\Workerman\Timer::class) === false) {
+            return false;
+        }
+
+        try {
+            \Workerman\Timer::sleep($seconds);
+
+            return true;
+        } catch (\Throwable) {
+            // No coroutine context to yield in, or no sleep() on this build.
+            return false;
+        }
     }
 
     /**

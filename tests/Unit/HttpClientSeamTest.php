@@ -109,7 +109,9 @@ final class HttpClientSeamTest extends TestCase
      * Assert the deterministic contract instead, in the call-site-plus-value
      * pin idiom AniListSyncIntervalTest uses for timer arming: the seam is
      * callable and returns void, its body sleeps through a usleep derived
-     * from TICK_SEC, and that derived sleep is a positive number of
+     * from the adaptive tickIntervalSec and ramps it toward TICK_MAX_SEC
+     * (the pin rotated with phlix-anilist-036 — the fixed 1 ms spin is the
+     * defect, not the law), and that derived sleep is a positive number of
      * microseconds - so the cooperative wait in sendOnce() can never
      * silently regress to a busy spin (what the elapsed check tried to
      * catch, flakily).
@@ -129,9 +131,9 @@ final class HttpClientSeamTest extends TestCase
         $src = file_get_contents(__DIR__ . '/../../src/HttpClient.php');
         $this->assertIsString($src);
         $this->assertMatchesRegularExpression(
-            '/protected function tick\(\): void\s*\{\s*usleep\(\(int\) \(self::TICK_SEC \* 1_000_000\)\);\s*\}/',
+            '/protected function tick\(\): void\s*\{\s*usleep\(\(int\) \(\$this->tickIntervalSec \* 1_000_000\)\);\s*\$this->tickIntervalSec = min\(\$this->tickIntervalSec \* 2, self::TICK_MAX_SEC\);\s*\}/',
             $src,
-            'tick() must sleep through usleep(TICK_SEC), not an empty body or a constant'
+            'tick() must sleep through the adaptive interval and ramp it toward TICK_MAX_SEC (phlix-anilist-036), not a fixed 1 ms spin'
         );
 
         $tickSec = (new \ReflectionClass(HttpClient::class))->getConstant('TICK_SEC');
@@ -142,6 +144,46 @@ final class HttpClientSeamTest extends TestCase
             (int) ($tickSec * 1_000_000),
             'the derived sleep must request at least one microsecond, never usleep(0)'
         );
+
+        $tickCap = (new \ReflectionClass(HttpClient::class))->getConstant('TICK_MAX_SEC');
+        $this->assertIsFloat($tickCap);
+        $this->assertGreaterThan($tickSec, $tickCap, 'the ramp must stop at a ceiling above its floor, never grow unbounded');
+    }
+
+    /**
+     * phlix-anilist-036, behavioural side of the ramp: the interval starts
+     * at TICK_SEC, doubles per tick and sticks at TICK_MAX_SEC. The full
+     * ramp costs well under a second of real usleep, so the suite can pin
+     * the actual growth instead of only the source shape.
+     */
+    public function testTickIntervalRampsGeometricallyAndStopsAtTheCeiling(): void
+    {
+        $client = new class extends HttpClient {
+            public function callTick(): void
+            {
+                $this->tick();
+            }
+        };
+
+        $interval = new \ReflectionProperty(HttpClient::class, 'tickIntervalSec');
+        $ref = new \ReflectionClass(HttpClient::class);
+        $tickSec = $ref->getConstant('TICK_SEC');
+        $cap = $ref->getConstant('TICK_MAX_SEC');
+
+        $this->assertSame($tickSec, $interval->getValue($client), 'a fresh client starts the wait at the responsive floor');
+
+        $seen = [];
+        for ($i = 0; $i < 8; $i++) {
+            $seen[] = $interval->getValue($client);
+            $client->callTick();
+        }
+
+        $this->assertSame(
+            [$tickSec, $tickSec * 2, $tickSec * 4, $tickSec * 8, $tickSec * 16, $tickSec * 32, $cap, $cap],
+            $seen,
+            'the poll backs off geometrically and stops growing at TICK_MAX_SEC'
+        );
+        $this->assertSame($cap, $interval->getValue($client), 'the ramp never exceeds the ceiling');
     }
 
     public function testBackoffSleepProcessesPositiveSeconds(): void

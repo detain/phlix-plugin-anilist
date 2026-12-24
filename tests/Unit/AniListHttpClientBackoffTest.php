@@ -137,6 +137,68 @@ final class AniListHttpClientBackoffTest extends TestCase
             $http->lastHeaders['Authorization'] ?? null
         );
     }
+
+    /**
+     * phlix-anilist-002: the whole retry ladder above is pinned through a
+     * backoffSleep() OVERRIDE, which never reaches the proof routing the
+     * transport now performs. This drives the same 429 sequence through the
+     * REAL backoffSleep() with only the blocking primitive stubbed, so the
+     * shipped offline routing (no coroutine → bounded blocking fallback,
+     * value intact) is what the ladder values are measured on.
+     */
+    public function test_the_real_backoff_routing_lands_on_the_blocking_fallback_offline(): void
+    {
+        $client = new RealBackoffProbeHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => '2'],
+            ['status' => 429, 'body' => '', 'retry_after' => null],
+            ['status' => 200, 'body' => '{"data":{"ok":1}}', 'retry_after' => null],
+        ]);
+
+        $result = $client->post('https://graphql.anilist.co', ['query' => 'x']);
+
+        $this->assertSame(['data' => ['ok' => 1]], $result);
+        // Retry-After 2 obeyed, then the ladder at attempt 1; both must reach
+        // the fallback unharmed — no throw may escape the typed contract.
+        $this->assertSame([2.0, 4.0], $client->blockedWith);
+        $this->assertSame(3, $client->sends);
+    }
+}
+
+/**
+ * Like BackoffProbeHttpClient, but the real backoffSleep() runs: only the
+ * bounded blocking primitive is stubbed to record instead of wait.
+ */
+final class RealBackoffProbeHttpClient extends HttpClient
+{
+    /** @var list<float> */
+    public array $blockedWith = [];
+
+    public int $sends = 0;
+
+    /** @var list<array{status: int, body: string, retry_after: string|null}> */
+    private array $queue;
+
+    /**
+     * @param list<array{status: int, body: string, retry_after: string|null}> $queue
+     */
+    public function __construct(array $queue)
+    {
+        parent::__construct(new NullLogger());
+        $this->queue = $queue;
+    }
+
+    protected function sendOnce(string $method, string $url, array $data, array $headers): array
+    {
+        $this->sends++;
+        $next = array_shift($this->queue);
+
+        return $next ?? ['status' => 500, 'body' => '', 'retry_after' => null];
+    }
+
+    protected function blockingSleep(float $seconds): void
+    {
+        $this->blockedWith[] = $seconds;
+    }
 }
 
 /**

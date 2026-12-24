@@ -219,8 +219,11 @@ final class AniListHttpClientRuntimeGuardTest extends TestCase
         };
         self::assertFalse($degraded->probe(), 'a runtime without SWOOLE_HOOK_SLEEP must fall back to cURL');
 
-        // No observation possible (Swoole\Runtime absent) => the
-        // extension-present default stands.
+        // No observation possible (Swoole\Runtime absent) no longer stands as
+        // "usable" (phlix-anilist-034): the null arm probes instead of
+        // defaulting true, and offline the shipped probe answer is false —
+        // Workerman\Timer is suggested-only and no test binds that name
+        // in-process (AniListProgressPacingTest pins the environment law).
         $unknown = new class extends HttpClient {
             protected function swooleHookFlags(): ?int
             {
@@ -232,7 +235,40 @@ final class AniListHttpClientRuntimeGuardTest extends TestCase
                 return $this->sleepHookUsable();
             }
         };
-        self::assertTrue($unknown->probe());
+        self::assertFalse(
+            $unknown->probe(),
+            'an unprobed hook state must not bet the cooperative budget on the extension-present default'
+        );
+
+        // The probe arm answers with what the proof returns, and asks for one
+        // responsive tick — not a caller-sized sleep.
+        $probeSpy = new class extends HttpClient {
+            /** @var list<float> */
+            public array $probedWith = [];
+
+            protected function swooleHookFlags(): ?int
+            {
+                return null;
+            }
+
+            protected function cooperativeSleepAvailable(float $seconds): bool
+            {
+                $this->probedWith[] = $seconds;
+
+                return true;
+            }
+
+            public function probe(): bool
+            {
+                return $this->sleepHookUsable();
+            }
+        };
+        self::assertTrue($probeSpy->probe(), 'a successful probe opens the gate');
+        self::assertSame(
+            [(new \ReflectionClass(HttpClient::class))->getConstant('TICK_SEC')],
+            $probeSpy->probedWith,
+            'the null arm must prove with one TICK_SEC yield before deciding'
+        );
 
         // Hooks carry the sleep flag => the cooperative wait stands.
         $hookValue = defined('SWOOLE_HOOK_SLEEP') === true ? (int) constant('SWOOLE_HOOK_SLEEP') : 0;
@@ -295,5 +331,161 @@ final class AniListHttpClientRuntimeGuardTest extends TestCase
         };
 
         $client->callSendOnce();
+    }
+
+    /**
+     * phlix-anilist-002, grep proof: the unguarded \Workerman\Timer::sleep()
+     * call site (a bare class_exists/method_exists gate, zero try/catch) is
+     * eliminated. The ONLY Timer::sleep call site in the transport now sits
+     * inside cooperativeSleepAvailable()'s try block, and backoffSleep()
+     * reaches it through no other path.
+     */
+    public function testTheTimerSleepCallSiteIsProofGuarded(): void
+    {
+        $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        self::assertSame(
+            1,
+            substr_count($src, '\\Workerman\\Timer::sleep($seconds)'),
+            'exactly one live Timer::sleep call site may exist in HttpClient'
+        );
+
+        $proof = strpos($src, 'protected function cooperativeSleepAvailable(float $seconds): bool');
+        $call = strpos($src, '\\Workerman\\Timer::sleep($seconds)');
+        $catch = strpos($src, 'catch (\\Throwable) {', (int) $call);
+        self::assertIsInt($proof);
+        self::assertIsInt($call);
+        self::assertIsInt($catch);
+        self::assertGreaterThan($proof, $call, 'the sole Timer::sleep call must sit inside the try/catch proof');
+        self::assertGreaterThan($call, $catch, 'the proof must catch whatever the sleep throws');
+
+        $backoff = strpos($src, 'protected function backoffSleep(float $seconds): void');
+        self::assertIsInt($backoff);
+        // Slice exactly the method body: from the declaration to the closing
+        // brace after its fallback call. A wider window would swallow the
+        // next method's docblock, whose {see Timer::sleep()} reference is
+        // prose, not a call site.
+        $fallback = strpos($src, '$this->blockingSleep($seconds);', $backoff);
+        self::assertIsInt($fallback, 'backoffSleep() must end on the bounded fallback');
+        $bodyEnd = strpos($src, "\n    }", $fallback);
+        self::assertIsInt($bodyEnd);
+        $backoffBody = substr($src, $backoff, $bodyEnd - $backoff);
+        self::assertStringNotContainsString(
+            'Timer::sleep',
+            $backoffBody,
+            'backoffSleep() must not call Timer::sleep directly — only through the proof'
+        );
+        self::assertMatchesRegularExpression(
+            '/coroutineRuntimeAvailable\(\) === true\s*&&\s*\$this->cooperativeSleepAvailable\(\$seconds\) === true/',
+            $backoffBody,
+            'backoffSleep() must gate on the coroutine context AND the try/catch proof'
+        );
+    }
+
+    /**
+     * phlix-anilist-002, behavioural: offline there is no coroutine to yield
+     * in, so the real routing must land on the bounded blocking primitive —
+     * never a throw escaping the typed contract, never a silent full-interval
+     * block inside a vendor sleep.
+     */
+    public function testBackoffSleepFallsToBlockingSleepOutsideACoroutine(): void
+    {
+        $client = new class extends HttpClient {
+            /** @var list<float> */
+            public array $blockedWith = [];
+
+            public function publicBackoffSleep(float $seconds): void
+            {
+                $this->backoffSleep($seconds);
+            }
+
+            protected function blockingSleep(float $seconds): void
+            {
+                $this->blockedWith[] = $seconds;
+            }
+        };
+
+        $client->publicBackoffSleep(2.0);
+
+        self::assertSame([2.0], $client->blockedWith, 'the shipped offline runtime must take the bounded blocking fallback');
+    }
+
+    /**
+     * The cooperative arm: inside a live coroutine whose proof succeeds, the
+     * backoff yields and the blocking primitive never runs.
+     */
+    public function testBackoffSleepYieldsInsideAProvenCoroutine(): void
+    {
+        $client = new class extends HttpClient {
+            public bool $blocked = false;
+
+            public bool $proofAsked = false;
+
+            public function publicBackoffSleep(float $seconds): void
+            {
+                $this->backoffSleep($seconds);
+            }
+
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return true;
+            }
+
+            protected function cooperativeSleepAvailable(float $seconds): bool
+            {
+                $this->proofAsked = $seconds > 0.0;
+
+                return true;
+            }
+
+            protected function blockingSleep(float $seconds): void
+            {
+                $this->blocked = true;
+            }
+        };
+
+        $client->publicBackoffSleep(2.0);
+
+        self::assertTrue($client->proofAsked, 'a live coroutine must attempt the cooperative sleep');
+        self::assertFalse($client->blocked, 'a successful cooperative sleep must never block');
+    }
+
+    /**
+     * The regime the finding names: the coroutine gate says yes but the
+     * proof throws (a runtime that cannot actually suspend). The failure
+     * must be absorbed and the interval re-served by the bounded fallback —
+     * that is what keeps the vendor throw from escaping the typed
+     * AniListApiException contract every caller programs against.
+     */
+    public function testBackoffSleepAbsorbsAThrowingProofAndBlocksBounded(): void
+    {
+        $client = new class extends HttpClient {
+            /** @var list<float> */
+            public array $blockedWith = [];
+
+            public function publicBackoffSleep(float $seconds): void
+            {
+                $this->backoffSleep($seconds);
+            }
+
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return true;
+            }
+
+            protected function cooperativeSleepAvailable(float $seconds): bool
+            {
+                return false;
+            }
+
+            protected function blockingSleep(float $seconds): void
+            {
+                $this->blockedWith[] = $seconds;
+            }
+        };
+
+        $client->publicBackoffSleep(4.0);
+
+        self::assertSame([4.0], $client->blockedWith, 'a failed proof falls through to the bounded blocking sleep');
     }
 }
