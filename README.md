@@ -49,9 +49,11 @@ every sync tick, at every enrichment drain tick, and at every page boundary of
 an in-flight watchlist walk — a disable or reconfigure that lands mid-walk
 stops the walk before its next page fetch and logs the partial abort, and the
 entries the walk already wrote stay written. The event-driven paths (added-item
-enrichment, stopped-playback write-back, and the host-armed list sync) consult
-the same gate at their own entry and drain boundaries, and refuse in flight the
-same way.
+enrichment and stopped-playback write-back) consult the master gate at their
+own entry and drain boundaries, and refuse in flight the same way. The
+periodic sync answers to the two-term `syncGateOpen()` gate: the full master
+gate — `enabled` on with `access_token` and `username` both set
+(`isConfigured()`) — AND the `sync_enabled` sub-toggle; see **States** below.
 
 ## Requirements
 
@@ -141,8 +143,8 @@ masker enforces required→standard).
 though the dialog marks them optional: with either one missing, no AniList
 feature runs at all (see Overview).
 
-What each setting does — these descriptions mirror the `plugin.json`
-descriptions, which are the text the admin dialog renders:
+What each setting does — the admin dialog renders only the one-line purpose
+sentences from `plugin.json`; the full operator lore lives here:
 
 - **`enabled`** — master switch for every AniList feature: watchlist sync
   and metadata matching. Optional; default off. Takes effect the next time
@@ -176,7 +178,8 @@ descriptions, which are the text the admin dialog renders:
   environment. An edit re-arms the live timer the next time the plugin is
   configured — the current host persists a save without rewiring, so
   disable+enable the plugin (or restart) for a changed interval to take
-  effect. See **Election lock** below for the full operator rules.
+  effect. See **Election lock** below for the full operator rules. The
+  fail-closed variable accepts any value other than unset, empty, or `0`.
 - **`auto_match`** — auto-match anime to AniList entries using the item's
   MyAnimeList id (`mal_id`). Optional; default on. See **Where `mal_id`
   comes from** below for who populates that key.
@@ -203,9 +206,10 @@ say what it *is* doing. All three reach the admin SPA in the settings
 projection (`has_token` beside `connection_failed` and `wiring_degraded`),
 so "configured" and "connected" are separate facts on screen.
 
-- **Sync gate — open/closed.** The gate is open only when every prerequisite
-  holds at once: `enabled` on, `access_token` and `username` both set,
-  `sync_enabled` on. Open arms the periodic sync timer; closed disarms it
+- **Sync gate — `syncGateOpen()`, open/closed.** The gate is open only when
+  both of its terms hold: the full master gate `isConfigured()` (`enabled`
+  on, `access_token` and `username` both set) AND the `sync_enabled`
+  sub-toggle. Open arms the periodic sync timer; closed disarms it
   and drops the volatile backlog each chain answers to: the progress
   write-back queue drops on the full gate, while the enrichment queue
   answers to its own gate — master settings plus `auto_match` — and never
@@ -283,7 +287,8 @@ at `$(temp)/phlix-anilist-<uid>/phlix-anilist-sync-<sha256(username)>.lock`
   is **fail-open**: syncing continues (the feature is more important than
   the pacing) with a once-per-enable warning naming the directory. To invert
   that policy — skip ticks rather than multiply requests — set
-  `PHLIX_ANILIST_ELECTION_FAIL_CLOSED=1`.
+  `PHLIX_ANILIST_ELECTION_FAIL_CLOSED` to any value other than unset, empty,
+  or `0` (e.g. `=1`).
 - The lockfile unlinks itself at every release that did not change the
   account mid-tick, and `onDisable()` sweeps residue: a running install
   leaves nothing behind in the temp dir between ticks (residue edge: a
@@ -357,16 +362,23 @@ service using the same AniList account shares that budget. Because every
 dial family — the enrichment drain, the progress write-back ladder, the
 watchlist walk, and the token-account check — runs in several forked
 workers, no single family gets to spend the whole budget: all of them pass
-through one shared per-account request-budget ledger before dialing (a
+through one shared request-budget ledger before dialing (a
 flock-guarded, username-keyed slot file beside the election lock). Each
-claim hands out the next slot — about 0.67 s (60/90 s) after the previous
-grant — so the TOTAL dial rate of every chain
+claim hands out the next slot — about 0.67 s after the previous grant, the
+60-second window divided into the 90 slots of the published budget — so the
+TOTAL dial rate of every chain
 on every worker of one account composes under the published ~90 req/min
-instead of each chain privately believing it owns that budget. Election
+instead of each chain privately believing it owns that budget. The ledger
+is **per-host**: its slot file lives in this host's private temp directory,
+while AniList's budget belongs to the account — two Phlix hosts syncing the
+same AniList account run independent ledgers and together can dial at up to
+~2 × 90 req/min. Nothing coordinates across hosts, so an account shared
+between hosts needs its `sync_interval_minutes` raised to absorb the
+multiplication. Election
 still narrows the walk itself: only one worker per host is elected (via
 `flock()` on the private election lockfile — see **Election lock** above) to
 run each sync tick, and the ledger is what keeps that elected worker's dials
-and every other chain's dials inside one shared allowance. The
+and every other chain's dials inside one shared allowance on this host. The
 per-chain intervals (`ENRICH_INTERVAL_SEC`, `PROGRESS_INTERVAL_SEC`, the
 0.7 s walk pacing) are floors that compose UNDER the ledger: a contended
 account stretches real spacing past the floors; it never shrinks it below

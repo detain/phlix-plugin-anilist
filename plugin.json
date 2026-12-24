@@ -15,7 +15,7 @@
             "required": false,
             "tier": "standard",
             "label": "Enable AniList",
-            "description": "Master switch for every AniList feature: watchlist sync and metadata matching. Optional; default off. Takes effect the next time the plugin is configured: the current host persists a save without rewiring the running process, so disable+enable the plugin (or restart the server) after changing this. Enabling before a token and username exist arms nothing until they arrive through a later configure."
+            "description": "Master switch for every AniList feature: watchlist sync and metadata matching. Optional; default off — see the plugin README for when a change takes effect."
         },
         "access_token": {
             "type": "string",
@@ -24,7 +24,7 @@
             "required": false,
             "tier": "standard",
             "label": "Access token",
-            "description": "Paste a personal AniList API access token here — Phlix does not run an AniList OAuth flow. Optional; default unset (no AniList feature runs until it is provided). Stored in plaintext at rest; see the plugin README.",
+            "description": "Paste a personal AniList API access token here — Phlix does not run an AniList OAuth flow. Optional; default unset (no AniList feature runs until it is provided); stored in plaintext at rest, see the plugin README.",
             "link": "https://anilist.co/settings/developer",
             "link_text": "AniList developer settings"
         },
@@ -34,7 +34,7 @@
             "required": false,
             "tier": "standard",
             "label": "AniList username",
-            "description": "Your AniList account name. Sync pulls the lists of exactly this account, and every AniList feature needs it together with the access token: with either unset, nothing runs (enrichment included). Optional; default empty."
+            "description": "Your AniList account name — sync pulls the lists of exactly this account. Optional; default empty; every AniList feature needs it together with the access token."
         },
         "sync_enabled": {
             "type": "boolean",
@@ -42,7 +42,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Enable list sync",
-            "description": "Sync your watched status and episode progress with your AniList list. Optional; default on. Host requirement (local status write-back only): mapping AniList entries back to library items needs a phlix-server build carrying the metadata reverse-lookup hook (commit bfd4af98; no release tag through v1.2.3 includes it). On hosts without it the write-back is skipped with one warning logged per worker (not per entry), while episode progress, enrichment and matching keep working."
+            "description": "Sync your watched status and episode progress with your AniList list. Optional; default on; local status write-back has a host requirement — see the plugin README."
         },
         "sync_interval_minutes": {
             "type": "integer",
@@ -50,7 +50,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Sync interval (minutes)",
-            "description": "How often to sync with AniList. Optional; default 60. Applies per worker process: each worker arms its own timer, but a per-tick flock() election lets only one worker per host actually sync per tick (losers skip). If the election path is unusable the tick fails open — every worker syncs — unless PHLIX_ANILIST_ELECTION_FAIL_CLOSED=1 is set in the server's environment. An edit re-arms the live timer the next time the plugin is configured — the current host persists a save without rewiring, so disable+enable the plugin (or restart) for a changed interval to take effect. See the plugin README's Election lock section for the full operator rules."
+            "description": "How often to sync with AniList. Optional; default 60; a per-tick flock() election lets only one worker per host sync per tick — see the plugin README's Election lock section."
         },
         "auto_match": {
             "type": "boolean",
@@ -58,7 +58,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Auto-match",
-            "description": "Auto-match anime to AniList entries using the item's MyAnimeList id (mal_id). Optional; default on. The key must already be on the item — see the plugin README's 'Where mal_id comes from' section."
+            "description": "Auto-match anime to AniList entries using the item's MyAnimeList id (mal_id). Optional; default on; the key must already be on the item — see the plugin README's 'Where mal_id comes from' section."
         }
     }
 }

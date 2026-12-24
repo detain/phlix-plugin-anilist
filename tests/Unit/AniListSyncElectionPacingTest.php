@@ -389,6 +389,57 @@ final class AniListSyncElectionPacingTest extends TestCase
         $this->assertCount(0, $this->warningsMatching($logger->records, 'fails OPEN'), 'branch logs are mutually exclusive');
     }
 
+    public function test_fail_closed_env_parses_any_value_except_unset_empty_or_zero(): void
+    {
+        // S-anilist-026 (anilist-049): the README's Election lock section
+        // states the parse rule in words — any value other than unset,
+        // empty, or '0' fails closed — so this pin holds code and doc to
+        // the same sentence. A strict '1'-only parse would make the doc
+        // lie in the other direction; whichever way the rule moves, the
+        // doc and this test move together.
+        foreach (['1', 'true', 'yes', '2'] as $value) {
+            $dir = $this->newScratchDir();
+            @mkdir($dir, 0700, true);
+            $this->assertTrue(mkdir($this->lockPath($this->plugin($this->api(0), null, $dir))));
+
+            putenv(self::FAIL_CLOSED_ENV . '=' . $value);
+
+            $api = $this->api(0);
+            $logger = $this->recorder();
+            $plugin = $this->plugin($api, $logger, $dir);
+            (new \ReflectionMethod($plugin, 'runScheduledSync'))->invoke($plugin);
+
+            $this->assertSame(
+                0,
+                $api->listCalls,
+                "'{$value}' parses as fail-CLOSED — the README says any value other than unset, empty, or '0'"
+            );
+            $this->assertCount(1, $this->warningsMatching($logger->records, 'fail-CLOSED'));
+        }
+
+        foreach (['0', ''] as $value) {
+            $dir = $this->newScratchDir();
+            @mkdir($dir, 0700, true);
+            $this->assertTrue(mkdir($this->lockPath($this->plugin($this->api(0), null, $dir))));
+
+            putenv(self::FAIL_CLOSED_ENV . '=' . $value);
+
+            $api = $this->api(0);
+            $logger = $this->recorder();
+            $plugin = $this->plugin($api, $logger, $dir);
+            (new \ReflectionMethod($plugin, 'runScheduledSync'))->invoke($plugin);
+
+            $this->assertSame(
+                5,
+                $api->listCalls,
+                "'{$value}' stays fail-OPEN — the README names unset, empty and '0' as the open values"
+            );
+            $this->assertCount(0, $this->warningsMatching($logger->records, 'fail-CLOSED'));
+        }
+
+        putenv(self::FAIL_CLOSED_ENV);
+    }
+
     public function test_planted_foreign_mode_lockfile_is_refused_before_flocking(): void
     {
         $dir = $this->newScratchDir();
