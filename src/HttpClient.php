@@ -231,6 +231,41 @@ class HttpClient implements HttpClientInterface
     private array $vendorClients = [];
 
     /**
+     * cURL handle retained for the client's whole life (phlix-anilist-037).
+     *
+     * libcurl keeps its live connection, TLS session IDs and DNS answers ON
+     * THE HANDLE, so a handle created per dial pays a full handshake per
+     * dial — a 100-page walk costs 100 handshakes and churns the same number
+     * of upstream connections. One resident handle amortizes that to one.
+     *
+     * The handle is checked out per dial through
+     * {@see self::$curlHandleBusy} and put back to libcurl defaults by
+     * {@see self::resetCurlHandle()} before every dial re-applies its option
+     * matrix, so reuse never inherits the previous request's posture while
+     * the connection cache — the whole point of keeping the handle — does
+     * survive the reset (curl_easy_reset(3) leaves live connections, the
+     * session ID cache, the DNS cache and the cookies alone).
+     *
+     * @var \CurlHandle|null
+     */
+    private ?\CurlHandle $curlHandle = null;
+
+    /**
+     * Latch: the resident handle is checked out by an in-flight dial.
+     *
+     * swoole-hooked curl_exec yields inside the call, so two coroutines can
+     * be mid-dial on ONE HttpClient at the same instant — the same reason the
+     * response sink in {@see self::sendOnceCurl()} is per-call state and
+     * never a property. A dial that finds the handle busy runs on its own
+     * throwaway handle instead of sharing: one handle carries one option
+     * matrix, so two interleaved dials on it would send one caller's bearer
+     * token and POST body on another caller's request.
+     *
+     * @var bool
+     */
+    private bool $curlHandleBusy = false;
+
+    /**
      * Current wait-tick interval, in seconds (see {@see self::tick()}).
      *
      * Ramps geometrically from TICK_SEC to TICK_MAX_SEC across one
@@ -251,6 +286,27 @@ class HttpClient implements HttpClientInterface
     {
         $this->logger = $logger ?? new NullLogger();
         $this->budgetReclaim = $budgetReclaim;
+    }
+
+    /**
+     * Close the resident cURL handle on the way out (phlix-anilist-037).
+     *
+     * Reuse means the handle outlives any single request, so its lifetime now
+     * needs an owner: the client closes it once, at destruction, instead of
+     * leaking a live handle (and with it its cached connection, session IDs
+     * and DNS answers) for the rest of the resident worker's life. Nulling
+     * the property in the same breath keeps a destructor that runs during
+     * shutdown — or one driven twice by a test — from ever handing a closed
+     * handle back to the transport; the next dial simply builds a fresh one.
+     */
+    public function __destruct()
+    {
+        if ($this->curlHandle instanceof \CurlHandle) {
+            curl_close($this->curlHandle);
+            $this->curlHandle = null;
+        }
+
+        $this->curlHandleBusy = false;
     }
 
     /**
@@ -783,6 +839,14 @@ class HttpClient implements HttpClientInterface
      * 8 MiB law message — matching the ceiling request() applies to buffered
      * bodies, so an oversized answer never reaches the decoder.
      *
+     * The dial runs on the client's RESIDENT handle (phlix-anilist-037):
+     * checked out through {@see self::acquireCurlHandle()}, reset to libcurl
+     * defaults, then given the full option matrix again, and released by
+     * {@see self::releaseCurlHandle()} on every exit path. A walk of N pages
+     * therefore pays one TLS handshake and reuses the cached connection
+     * instead of churning N — while each dial's security posture is still
+     * applied from scratch rather than inherited.
+     *
      * @param string $method HTTP method
      * @param string $url Request URL
      * @param string|null $requestBody Pre-encoded POST body (null for GET)
@@ -803,12 +867,16 @@ class HttpClient implements HttpClientInterface
             );
         }
 
-        $handle = curl_init();
-        if (!$handle instanceof \CurlHandle) {
-            throw new AniListApiException(
-                'AniList HTTP transport error (cURL): failed to initialize a handle'
-            );
-        }
+        // Connection reuse (phlix-anilist-037): the handle is checked out
+        // rather than created, and returned to libcurl defaults before this
+        // dial re-applies its option matrix below — so a 100-page walk pays
+        // ONE TLS handshake and reuses the cached connection instead of
+        // churning 100, while no dial can inherit another's URL, method,
+        // headers or body. Release happens in the finally, so a throwing
+        // exec never strands the handle checked out either.
+        $checkout = $this->acquireCurlHandle();
+        $handle = $checkout['handle'];
+        $resident = $checkout['resident'];
 
         $requestHeaders = [];
         foreach ($headers as $key => $value) {
@@ -818,6 +886,13 @@ class HttpClient implements HttpClientInterface
         $status = 0;
         $retryAfter = null;
 
+        // Declared before the dial so the release-in-finally shape cannot make
+        // the verdict below read a variable no arm assigned: an exec that dies
+        // mid-call propagates out of the finally, and a dial that reaches the
+        // verdict always set both.
+        $transferred = false;
+        $error = '';
+
         // The body arrives through a size-gated sink instead of
         // RETURNTRANSFER buffering. The state is per-call and by-reference,
         // never an instance property: swoole-hooked curl_exec can interleave
@@ -825,63 +900,78 @@ class HttpClient implements HttpClientInterface
         /** @var array{buffered: int, overflow: bool, body: string} $bodyState */
         $bodyState = ['buffered' => 0, 'overflow' => false, 'body' => ''];
 
-        curl_setopt_array($handle, [
-            CURLOPT_URL => $url,
-            CURLOPT_CUSTOMREQUEST => $method,
-            CURLOPT_HTTPHEADER => $requestHeaders,
-            CURLOPT_TIMEOUT => (int) ceil(self::MAX_WAIT_SEC),
-            CURLOPT_CONNECTTIMEOUT => (int) ceil(self::MAX_WAIT_SEC),
-            // TLS verification — explicitly enabled, the same law the async
-            // strictTlsContext carries for the vendor path.
-            CURLOPT_SSL_VERIFYPEER => true,
-            CURLOPT_SSL_VERIFYHOST => 2,
-            // HTTPS only, both directions: no plaintext downgrade, and the
-            // bearer token never rides a redirect (trakt TRK-2 law).
-            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
-            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
-            CURLOPT_FOLLOWLOCATION => false,
-            // Proxy posture (phlix-anilist-030): explicit empty string forces
-            // a direct dial. Left unset, libcurl honors http_proxy/ALL_PROXY
-            // from the environment, so a host-env proxy would silently
-            // terminate TLS mid-path and see the bearer token — while the
-            // async vendor path never reads those variables and always dials
-            // direct. Empty-on-cURL is the parity law; an operator who wants
-            // a proxy must say so on the option, not through the ambient env.
-            CURLOPT_PROXY => '',
-            CURLOPT_WRITEFUNCTION => static function (mixed $handle, string $chunk) use (&$bodyState): int {
-                if ($bodyState['buffered'] + strlen($chunk) > self::MAX_RESPONSE_BYTES) {
-                    $bodyState['overflow'] = true;
+        try {
+            // The FULL posture is re-applied on every dial — verification on,
+            // peer-name anchored by the URL, HTTPS-only protocols, no
+            // redirects, direct dial, size-gated sinks — never "left over from
+            // the last request". The reset above is what makes this honest:
+            // an option this matrix no longer names cannot survive onto the
+            // wire, so a dropped reset convicts here as a stale posture, not
+            // as a silent carry-over.
+            curl_setopt_array($handle, [
+                CURLOPT_URL => $url,
+                CURLOPT_CUSTOMREQUEST => $method,
+                CURLOPT_HTTPHEADER => $requestHeaders,
+                CURLOPT_TIMEOUT => (int) ceil(self::MAX_WAIT_SEC),
+                CURLOPT_CONNECTTIMEOUT => (int) ceil(self::MAX_WAIT_SEC),
+                // TLS verification — explicitly enabled, the same law the async
+                // strictTlsContext carries for the vendor path.
+                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_SSL_VERIFYHOST => 2,
+                // HTTPS only, both directions: no plaintext downgrade, and the
+                // bearer token never rides a redirect (trakt TRK-2 law).
+                CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+                CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+                CURLOPT_FOLLOWLOCATION => false,
+                // Proxy posture (phlix-anilist-030): explicit empty string forces
+                // a direct dial. Left unset, libcurl honors http_proxy/ALL_PROXY
+                // from the environment, so a host-env proxy would silently
+                // terminate TLS mid-path and see the bearer token — while the
+                // async vendor path never reads those variables and always dials
+                // direct. Empty-on-cURL is the parity law; an operator who wants
+                // a proxy must say so on the option, not through the ambient env.
+                CURLOPT_PROXY => '',
+                CURLOPT_WRITEFUNCTION => static function (mixed $handle, string $chunk) use (&$bodyState): int {
+                    if ($bodyState['buffered'] + strlen($chunk) > self::MAX_RESPONSE_BYTES) {
+                        $bodyState['overflow'] = true;
 
-                    return 0;
-                }
+                        return 0;
+                    }
 
-                $bodyState['buffered'] += strlen($chunk);
-                $bodyState['body'] .= $chunk;
+                    $bodyState['buffered'] += strlen($chunk);
+                    $bodyState['body'] .= $chunk;
 
-                return strlen($chunk);
-            },
-            CURLOPT_HEADERFUNCTION => static function (mixed $handle, string $line) use (&$status, &$retryAfter): int {
-                if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $matches) === 1) {
-                    $status = (int) $matches[1];
+                    return strlen($chunk);
+                },
+                CURLOPT_HEADERFUNCTION => static function (mixed $handle, string $line) use (&$status, &$retryAfter): int {
+                    if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $matches) === 1) {
+                        $status = (int) $matches[1];
+
+                        return strlen($line);
+                    }
+
+                    if (preg_match('#^retry-after\s*:\s*(\S+)#i', $line, $matches) === 1) {
+                        $retryAfter = $matches[1];
+                    }
 
                     return strlen($line);
-                }
+                },
+            ]);
 
-                if (preg_match('#^retry-after\s*:\s*(\S+)#i', $line, $matches) === 1) {
-                    $retryAfter = $matches[1];
-                }
+            if ($requestBody !== null) {
+                curl_setopt($handle, CURLOPT_POSTFIELDS, $requestBody);
+            }
 
-                return strlen($line);
-            },
-        ]);
-
-        if ($requestBody !== null) {
-            curl_setopt($handle, CURLOPT_POSTFIELDS, $requestBody);
+            $transferred = curl_exec($handle);
+            $error = curl_error($handle);
+        } finally {
+            // Runs on every exit — the overflow throw, the transport throw and
+            // the return alike — so the resident handle is never left checked
+            // out mid-dial, and the answer this dial produced (already
+            // captured in $bodyState/$status/$retryAfter/$error) is untouched:
+            // the sink state is per-call by-reference, exactly as before.
+            $this->releaseCurlHandle($handle, $resident);
         }
-
-        $transferred = curl_exec($handle);
-        $error = curl_error($handle);
-        curl_close($handle);
 
         if ($bodyState['overflow'] === true) {
             // Fail loud as a size law — not as the generic write-error the
@@ -909,6 +999,115 @@ class HttpClient implements HttpClientInterface
             'body' => $bodyState['body'],
             'retry_after' => $retryAfter,
         ];
+    }
+
+    /**
+     * Check out a cURL handle for exactly one dial (phlix-anilist-037).
+     *
+     * The resident handle is created on first use and kept for the client's
+     * lifetime; every later dial takes it back after
+     * {@see self::resetCurlHandle()} has put it at libcurl defaults. Reset,
+     * not recreation, is what makes the reuse safe: curl_easy_reset(3) clears
+     * the options, callbacks, error state and progress data while deliberately
+     * KEEPING the connection cache, TLS session IDs and DNS answers — the
+     * cached keep-alive connection a walk reuses, and the only reason to keep
+     * the handle at all.
+     *
+     * A dial that finds the resident handle already checked out runs on its
+     * own throwaway handle (see {@see self::$curlHandleBusy}): one handle
+     * carries one option matrix at a time, and swoole-hooked curl_exec lets
+     * two coroutines be mid-dial inside one HttpClient. Sharing there would
+     * put one caller's Authorization header and POST body on another's
+     * request; the honest cost under concurrency is the old per-dial handle.
+     *
+     * @return array{handle: \CurlHandle, resident: bool} The handle to dial
+     *         with, and whether it is the resident one (so the release knows
+     *         whether to keep or close it).
+     *
+     * @throws AniListApiException When libcurl answers with no handle
+     */
+    private function acquireCurlHandle(): array
+    {
+        if ($this->curlHandleBusy === true) {
+            return ['handle' => $this->newCurlHandle(), 'resident' => false];
+        }
+
+        if ($this->curlHandle instanceof \CurlHandle) {
+            // Belt and braces: the release leg resets too, but a dial that
+            // died before reaching it must not hand this one its posture.
+            $this->resetCurlHandle($this->curlHandle);
+            $handle = $this->curlHandle;
+        } else {
+            // Built BEFORE the latch flips: a failed init leaves the client
+            // free to try again on the next dial, never deadlocked on a
+            // handle that was never taken.
+            $handle = $this->newCurlHandle();
+            $this->curlHandle = $handle;
+        }
+
+        $this->curlHandleBusy = true;
+
+        return ['handle' => $handle, 'resident' => true];
+    }
+
+    /**
+     * Return a handle after its dial (phlix-anilist-037).
+     *
+     * The resident handle goes back to libcurl defaults and stays alive for
+     * the next dial — a parked handle must never hold the last caller's
+     * bearer token, POST body or dial target — while a throwaway concurrent
+     * handle is closed, because nothing else owns it.
+     *
+     * @param \CurlHandle $handle  The handle this dial checked out
+     * @param bool        $resident Whether it is the client's resident one
+     */
+    private function releaseCurlHandle(\CurlHandle $handle, bool $resident): void
+    {
+        $this->resetCurlHandle($handle);
+
+        if ($resident === true) {
+            $this->curlHandleBusy = false;
+
+            return;
+        }
+
+        curl_close($handle);
+    }
+
+    /**
+     * Clear a handle back to libcurl defaults between dials.
+     *
+     * Named as its own seam so the reuse law is legible at the call sites and
+     * so the reset cannot be half-applied: options, callbacks, error state and
+     * progress data all go; the connection cache, TLS session IDs and DNS
+     * answers stay (curl_easy_reset(3)).
+     */
+    private function resetCurlHandle(\CurlHandle $handle): void
+    {
+        curl_reset($handle);
+    }
+
+    /**
+     * Ask libcurl for one fresh handle.
+     *
+     * The single handle-creation site in the transport — the TLS posture pin
+     * in {@see \Phlix\Tests\Unit\Plugins\Metadata\AniList\AniListHttpClientTlsTest}
+     * counts it, and a second site would be a second place to forget the
+     * reset discipline.
+     *
+     * @throws AniListApiException When libcurl answers with no handle
+     */
+    private function newCurlHandle(): \CurlHandle
+    {
+        $handle = curl_init();
+
+        if (!$handle instanceof \CurlHandle) {
+            throw new AniListApiException(
+                'AniList HTTP transport error (cURL): failed to initialize a handle'
+            );
+        }
+
+        return $handle;
     }
 
     /**

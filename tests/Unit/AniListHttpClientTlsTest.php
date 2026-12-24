@@ -442,6 +442,117 @@ final class AniListHttpClientTlsTest extends TestCase
     }
 
     /**
+     * phlix-anilist-037: the blocking transport dials on a RESIDENT handle,
+     * so the posture pins above must convict a dropped reset, not merely a
+     * missing option.
+     *
+     * Connection reuse keeps one handle alive for the client's life, which
+     * means an option this matrix no longer names could otherwise survive
+     * onto the wire from an earlier dial — the last caller's POST body on a
+     * GET, its bearer header on someone else's request. The defense is
+     * curl_reset between uses, and it is pinned three ways here: the handle
+     * is reset before the matrix is applied (order, structural), the reset
+     * seam is the only cleanup on the dial path (curl_close exists exactly
+     * once, off the per-dial leg), and — behaviorally, on a real handle — a
+     * parked handle carries no trace of the dial that used it.
+     */
+    public function testTheResidentHandleIsResetBetweenDialsSoNoPostureSurvivesOne(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/HttpClient.php');
+
+        $dial = strpos($source, 'protected function sendOnceCurl(');
+        $checkoutDecl = strpos($source, 'private function acquireCurlHandle(): array');
+
+        self::assertIsInt($dial, 'the blocking transport must exist');
+        self::assertIsInt($checkoutDecl, 'the checkout seam must exist');
+        self::assertGreaterThan($dial, $checkoutDecl, 'the lifecycle seams live below the dial');
+
+        // Slice the dial body exactly: declaration to the checkout seam. A
+        // per-dial curl_init/curl_close pair is the churn this step retires,
+        // and a close inside the dial would also strand the resident property
+        // on a freed handle — so neither call may appear here at all.
+        $dialBody = substr($source, $dial, $checkoutDecl - $dial);
+
+        self::assertStringNotContainsString('curl_init(', $dialBody, 'the dial must not create its own handle');
+        self::assertStringNotContainsString('curl_close(', $dialBody, 'the dial must not close the handle it borrowed');
+
+        $acquire = strpos($dialBody, '$this->acquireCurlHandle()');
+        $matrix = strpos($dialBody, 'curl_setopt_array($handle, [');
+        $exec = strpos($dialBody, 'curl_exec($handle)');
+        $release = strpos($dialBody, '$this->releaseCurlHandle(');
+
+        self::assertIsInt($acquire, 'the dial must check its handle out');
+        self::assertIsInt($matrix, 'the option matrix must be applied as a set');
+        self::assertIsInt($exec, 'the dial must execute on the checked-out handle');
+        self::assertIsInt($release, 'the dial must release the handle');
+        self::assertLessThan($matrix, $acquire, 'checkout BEFORE the matrix (it resets on the way out)');
+        self::assertGreaterThan($exec, $release, 'release AFTER the exec');
+        self::assertMatchesRegularExpression(
+            '/finally\s*\{[^}]*\$this->releaseCurlHandle\(/',
+            $dialBody,
+            'the release must sit in a finally, so a throwing exec never strands the handle checked out'
+        );
+
+        // Single-site discipline: one creation, one reset, one close per path.
+        preg_match_all('/curl_init\s*\(/', $source, $initSites);
+        self::assertCount(1, $initSites[0], 'exactly one cURL handle creation site is allowed');
+
+        preg_match_all('/curl_reset\s*\(/', $source, $resetSites);
+        self::assertCount(1, $resetSites[0], 'exactly one curl_reset site is allowed (the named seam)');
+
+        preg_match_all('/curl_close\s*\(/', $source, $closeSites);
+        self::assertCount(2, $closeSites[0], 'the only closes are the throwaway release leg and the destructor');
+
+        self::assertSame(
+            2,
+            substr_count($source, '$this->resetCurlHandle('),
+            'both the checkout and the release put the handle at libcurl defaults — drop either and a'
+            . ' parked handle (or one handed back by a dead dial) keeps the last caller\'s posture'
+        );
+
+        // Behavioral: a real blocking dial, then the parked handle must sit at
+        // libcurl defaults. Drop the reset and the last dial's URL stays
+        // visible here — the same channel that would keep a stale POST body
+        // or Authorization header alive into the next caller's request.
+        $client = new class extends HttpClient {
+            /** @var list<string> */
+            public array $refusals = [];
+
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                return false; // blocking transport — the shipped default
+            }
+
+            public function dial(string $url): void
+            {
+                try {
+                    $this->sendOnce('POST', $url, ['query' => '{__typename}'], ['Authorization' => 'Bearer x']);
+                    $this->refusals[] = '(no refusal: the dial completed against a closed port)';
+                } catch (AniListApiException $exception) {
+                    $this->refusals[] = $exception->getMessage();
+                }
+            }
+        };
+
+        $client->dial('https://127.0.0.1:1/graphql');
+
+        self::assertCount(1, $client->refusals);
+        self::assertStringContainsString(
+            'AniList HTTP transport error (cURL)',
+            $client->refusals[0],
+            'the dial must reach the wire and refuse as the typed transport error'
+        );
+
+        $parked = (new \ReflectionProperty(HttpClient::class, 'curlHandle'))->getValue($client);
+        self::assertInstanceOf(\CurlHandle::class, $parked, 'the dial must leave its handle resident');
+        self::assertSame(
+            '',
+            curl_getinfo($parked, CURLINFO_EFFECTIVE_URL),
+            'a parked handle must carry no trace of the dial that used it (curl_reset between uses)'
+        );
+    }
+
+    /**
      * phlix-anilist-042: the request-timeout refusal is a deadline on
      * ELAPSED monotonic time, not a count of nominal ticks. A vendor request
      * that never resolves is driven through the real sendOnce() cooperative
