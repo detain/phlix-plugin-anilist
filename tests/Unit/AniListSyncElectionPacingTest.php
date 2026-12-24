@@ -46,6 +46,9 @@ final class AniListSyncElectionPacingTest extends TestCase
     /** @var list<string> scratch election dirs created by this test class */
     private array $scratchDirs = [];
 
+    /** Whether this test registered the counting phlixcount:// wrapper. */
+    private bool $wrapperRegistered = false;
+
     protected function tearDown(): void
     {
         // Leave the environment exactly as the suite found it: the salt and
@@ -53,10 +56,60 @@ final class AniListSyncElectionPacingTest extends TestCase
         putenv(self::SALT_ENV);
         putenv(self::FAIL_CLOSED_ENV);
 
+        // A leaked phlixcount:// would keep resolving paths for every later
+        // test — the protocol table is process-wide like the env vars.
+        $this->stopCounting();
+
         foreach ($this->scratchDirs as $dir) {
             $this->rrmdir($dir);
         }
         $this->scratchDirs = [];
+    }
+
+    /**
+     * Point the counting pass-through at this test's scratch election dir
+     * (see {@see CountingElectionWrapper}): the plugin seam addresses the
+     * base through phlixcount://, so production's own fopen() of a cursor or
+     * slot path is the op being counted. Idempotent within a test.
+     */
+    private function countElectionDir(): void
+    {
+        if ($this->wrapperRegistered) {
+            return;
+        }
+
+        $this->assertTrue(
+            stream_wrapper_register(CountingElectionWrapper::PROTO, CountingElectionWrapper::class, \STREAM_IS_URL),
+            'the counting wrapper must register'
+        );
+        $this->wrapperRegistered = true;
+        CountingElectionWrapper::$reads = 0;
+        CountingElectionWrapper::$writes = 0;
+    }
+
+    private function stopCounting(): void
+    {
+        if (!$this->wrapperRegistered) {
+            return;
+        }
+
+        $this->assertTrue(stream_wrapper_unregister(CountingElectionWrapper::PROTO));
+        $this->wrapperRegistered = false;
+    }
+
+    /**
+     * Strip the phlixcount:// scheme so a pin can plant or inspect the REAL
+     * file behind the counted seam — the counting is about what PRODUCTION
+     * reads, never about how the fixture writes.
+     */
+    private function unwrapElectionPath(string $path): string
+    {
+        $prefix = CountingElectionWrapper::PROTO . '://';
+        if (!str_starts_with($path, $prefix)) {
+            $this->fail('the counted seam must address the election base through ' . $prefix);
+        }
+
+        return substr($path, strlen($prefix));
     }
 
     private function rrmdir(string $dir): void
@@ -956,6 +1009,21 @@ final class AniListSyncElectionPacingTest extends TestCase
         return (bool) (new \ReflectionMethod($plugin, 'storeSyncCursor'))->invoke($plugin, $watermark);
     }
 
+    /**
+     * Typed boundary for the ledger claim (the r1 slot pin); the dir-law pin
+     * above uses the same reflection inline.
+     */
+    private function claimBudgetSlot(AniListPlugin $plugin): float
+    {
+        $value = (new \ReflectionMethod($plugin, 'claimBudgetSlot'))->invoke($plugin);
+
+        if (!is_float($value)) {
+            $this->fail('claimBudgetSlot() must return a float, got ' . get_debug_type($value));
+        }
+
+        return $value;
+    }
+
     private function runTick(AniListPlugin $plugin): void
     {
         (new \ReflectionMethod($plugin, 'runScheduledSync'))->invoke($plugin);
@@ -1303,8 +1371,12 @@ final class AniListSyncElectionPacingTest extends TestCase
             $logger->records,
             static fn (array $r): bool => str_contains($r[1], 'cursor store unwritable')
         ));
-        $this->assertStringContainsString('group/world bits', (string) $reasons[0][2]['reason'], 'the reason names the bits that convicted');
-        $this->assertStringContainsString($dir, (string) $reasons[0][2]['reason'], 'and the refused directory itself');
+        $reason = $reasons[0][2]['reason'] ?? null;
+        if (!is_string($reason)) {
+            $this->fail('the refusal must carry a string reason');
+        }
+        $this->assertStringContainsString('group/world bits', $reason, 'the reason names the bits that convicted');
+        $this->assertStringContainsString($dir, $reason, 'and the refused directory itself');
     }
 
     /**
@@ -1332,11 +1404,26 @@ final class AniListSyncElectionPacingTest extends TestCase
         $this->assertCount(0, $this->warningsMatching($logger->records, 'lock directory refused'), 'each writer keeps its own voice');
     }
 
+    /**
+     * The r1 cure of this step's own minor finding: the name promises NO
+     * READ, so the pin now counts. Production's cursor path is addressed
+     * through a pass-through stream wrapper (CountingElectionWrapper) whose
+     * stream_read() is the only way body bytes can move: the oversized plant
+     * must be refused from the fstat with a ZERO read count, and the in-cap
+     * twin must actually read — otherwise the zero would just mean the
+     * wrapper forwards nothing. A cap check relocated after the slurp can no
+     * longer keep this pin green.
+     */
     public function test_oversized_cursor_file_is_rejected_without_a_read_of_its_body(): void
     {
+        $this->countElectionDir();
         $dir = $this->newScratchDir();
         $plugin = $this->plugin($this->api(0), null, $dir);
-        $path = (string) $this->cursorPathOf($plugin);
+        if (!$plugin instanceof ElectionScratchSpyPlugin) {
+            $this->fail('the counted seam needs the scratch election spy');
+        }
+        $plugin->countedDir = true;
+        $path = $this->unwrapElectionPath((string) $this->cursorPathOf($plugin));
         $identity = $this->cursorIdentityOf($plugin);
 
         $cap = (new \ReflectionClass(AniListPlugin::class))->getConstant('MAX_CURSOR_BYTES');
@@ -1345,8 +1432,12 @@ final class AniListSyncElectionPacingTest extends TestCase
         // A REAL payload must sit far inside the cap: an oversized file is
         // refused unread, so a cap the honest shape could trip would disarm
         // the delta forever — and a cap of, say, 100 MB would convict no
-        // plant worth the name.
+        // plant worth the name. Store THROUGH the counted seam so the
+        // wrapper's forwarding is proven live before any zero is asserted.
+        CountingElectionWrapper::$reads = 0;
+        CountingElectionWrapper::$writes = 0;
         $this->assertTrue($this->storeCursor($plugin, 4242));
+        $this->assertGreaterThan(0, CountingElectionWrapper::$writes, 'the seam forwards writes — counting is real');
         $realBytes = (int) filesize($path);
         $this->assertLessThanOrEqual(
             intdiv($cap, 4),
@@ -1357,7 +1448,6 @@ final class AniListSyncElectionPacingTest extends TestCase
         // Same trusted SHAPE, padded past the cap: the identity and the stamp
         // are the bytes the trust gates accept, so only the SIZE can convict
         // here — and it must convict from the fstat, before any slurp.
-        @mkdir($dir, 0700, true);
         $oversized = json_encode([
             'identity' => $identity,
             'updated_at_ge' => 4242,
@@ -1367,13 +1457,20 @@ final class AniListSyncElectionPacingTest extends TestCase
         file_put_contents($path, $oversized);
         chmod($path, 0600);
 
+        CountingElectionWrapper::$reads = 0;
         $this->assertNull(
             $this->readCursorOf($plugin),
             'a cursor past the cap is a plant or rot, not a watermark'
         );
+        $this->assertSame(
+            0,
+            CountingElectionWrapper::$reads,
+            'the refusal is from the fstat: production read ZERO body bytes'
+        );
 
         // The identical payload under the cap IS read — proving the size gate
-        // convicted, not the parse, not the identity, not the mode.
+        // convicted, not the parse, not the identity, not the mode, and that
+        // the wrapper can forward reads at all.
         $small = json_encode([
             'identity' => $identity,
             'updated_at_ge' => 4242,
@@ -1383,7 +1480,70 @@ final class AniListSyncElectionPacingTest extends TestCase
         file_put_contents($path, $small);
         chmod($path, 0600);
 
+        CountingElectionWrapper::$reads = 0;
         $this->assertSame(4242, $this->readCursorOf($plugin), 'the cap alone did it');
+        $this->assertGreaterThan(
+            0,
+            CountingElectionWrapper::$reads,
+            'an in-cap cursor does read its body — the zero above is the size gate, not a deaf seam'
+        );
+    }
+
+    /**
+     * Major-1 cure (r1): anilist-027 names BOTH slurps, and the budget slot
+     * is the second. A slot file past the cap was not written by
+     * reserveBudgetSlot() — it is a plant or rot — so the claim refuses it
+     * from the fstat already in hand, fail-open to the per-chain floors, and
+     * the body is never read. The in-cap twin proves the ledger still
+     * honors a normal booking, so the refusal is the SIZE convicting.
+     */
+    public function test_oversized_slot_file_is_refused_without_a_read_of_its_body(): void
+    {
+        $this->countElectionDir();
+        $dir = $this->newScratchDir();
+        $logger = $this->recorder();
+        $plugin = $this->ledgerPlugin($this->api(0), $logger, $dir);
+        $plugin->countedDir = true;
+        $slot = $this->budgetSlotPathFor($dir, 'elect-user');
+
+        $cap = (new \ReflectionClass(AniListPlugin::class))->getConstant('MAX_CURSOR_BYTES');
+        $this->assertIsInt($cap);
+
+        // Numeric filler: a slot body this shape would parse and be honored,
+        // so nothing but its size can convict it.
+        $this->plantSlot($slot, str_repeat('9', $cap + 1));
+        $this->assertGreaterThan($cap, (int) filesize($slot), 'the plant is past the cap');
+
+        CountingElectionWrapper::$reads = 0;
+        CountingElectionWrapper::$writes = 0;
+        $wait = $this->claimBudgetSlot($plugin);
+
+        $this->assertSame(0.0, $wait, 'a refused slot fail-opens to an instant grant');
+        $this->assertSame(0, CountingElectionWrapper::$reads, 'the refusal is from the fstat: ZERO body bytes read');
+        $this->assertSame(0, CountingElectionWrapper::$writes, 'the claim never rewrites a slot it refused');
+        $this->assertSame(
+            str_repeat('9', $cap + 1),
+            file_get_contents($slot),
+            'the plant survives untouched — the ledger bowed out before the rewrite'
+        );
+
+        $refusals = $this->warningsMatching($logger->records, 'shared request-budget ledger unavailable');
+        $this->assertCount(1, $refusals, 'the fail-open is announced once');
+        $reason = $logger->records[0][2]['reason'] ?? null;
+        if (!is_string($reason)) {
+            $this->fail('the fail-open must carry a string reason');
+        }
+        $this->assertStringContainsString('cap', $reason, 'the reason names the size cap as the culprit');
+
+        // In-cap twin: the same seam, a normal booking — the claim READS it
+        // and honors the wait, so the zero above is the gate, not a deaf
+        // counting seam. (unlink first: plantSlot's 'c' open does not
+        // truncate, and the oversized plant must not survive into the twin.)
+        $this->assertTrue(unlink($slot));
+        $this->plantSlot($slot, sprintf('%.6F', $plugin->fakeNow + 40.0));
+        CountingElectionWrapper::$reads = 0;
+        $this->assertSame(40.0, $this->claimBudgetSlot($plugin), 'a booked slot still paces');
+        $this->assertGreaterThan(0, CountingElectionWrapper::$reads, 'an in-cap slot does read its body');
     }
 
     /**
@@ -1578,6 +1738,9 @@ final class ElectionScratchSpyPlugin extends AniListPlugin
     /** Pinned watermark clock (anilist-067); null = the real wall clock. */
     public ?int $fakeWatermarkNow = null;
 
+    /** Address the scratch base through the counting wrapper (r1 pin). */
+    public bool $countedDir = false;
+
     public function __construct(private string $electedDir)
     {
         parent::__construct();
@@ -1595,7 +1758,7 @@ final class ElectionScratchSpyPlugin extends AniListPlugin
 
     protected function syncLockDir(): string
     {
-        return $this->electedDir;
+        return ($this->countedDir ? CountingElectionWrapper::PROTO . '://' : '') . $this->electedDir;
     }
 
     protected function budgetSlotPath(): ?string
@@ -1612,6 +1775,9 @@ final class ElectionLedgerSpyPlugin extends AniListPlugin
 
     public float $fakeNow = 1000.0;
 
+    /** Address the scratch base through the counting wrapper (r1 pin). */
+    public bool $countedDir = false;
+
     public function __construct(private string $electedDir)
     {
         parent::__construct();
@@ -1624,7 +1790,7 @@ final class ElectionLedgerSpyPlugin extends AniListPlugin
 
     protected function syncLockDir(): string
     {
-        return $this->electedDir;
+        return ($this->countedDir ? CountingElectionWrapper::PROTO . '://' : '') . $this->electedDir;
     }
 
     protected function budgetNow(): float
@@ -1741,5 +1907,234 @@ final class S17WireApi extends AniListApi
     public function __construct(S17WireHttp $http)
     {
         parent::__construct($http, 'test-token', new NullLogger());
+    }
+}
+
+/**
+ * Pass-through URL stream wrapper that COUNTS body reads (r1 cure: the
+ * oversized-cursor pin's name promises "without a read", and only a counter
+ * can keep that promise).
+ *
+ * Registered as `phlixcount://` with \STREAM_IS_URL, it resolves
+ * `phlixcount:///abs/path` to `/abs/path` on the real filesystem: every call
+ * forwards to a plain PHP stream opened on the same target, so the plugin's
+ * own fopen/fstat/flock/read/write sequence runs unmodified while
+ * {@see stream_read()} ticks the counter the pins assert on. A refusal that
+ * decides from the fstat size never reaches stream_read; a refusal that
+ * slurped first would, and the pin's zero assertion catches the difference.
+ *
+ * The class is registered and unregistered per test (see
+ * {@see AniListSyncElectionPacingTest::countElectionDir()}), never globally.
+ */
+final class CountingElectionWrapper extends \php_user_filter
+{
+    public const PROTO = 'phlixcount';
+
+    public static int $reads = 0;
+
+    public static int $writes = 0;
+
+    /** @var resource|null the forwarded real-file handle */
+    public $context = null;
+
+    /** @var resource|null */
+    private $fp = null;
+
+    private function real(string $path): string
+    {
+        return substr($path, strlen(self::PROTO . '://'));
+    }
+
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened_path = null): bool
+    {
+        $m = str_replace(['b', 't'], '', $mode);
+        $fp = ($m === 'r') ? @fopen($this->real($path), 'rb') : @fopen($this->real($path), $m);
+        if ($fp === false) {
+            return false;
+        }
+
+        $this->fp = $fp;
+        $opened_path = $this->real($path);
+
+        return true;
+    }
+
+    public function stream_read(int $count): string
+    {
+        if ($this->fp === null) {
+            return '';
+        }
+
+        self::$reads++;
+        $data = fread($this->fp, max(1, $count));
+
+        return $data === false ? '' : $data;
+    }
+
+    public function stream_write(string $data): int
+    {
+        if ($this->fp === null) {
+            return 0;
+        }
+
+        self::$writes++;
+        $written = fwrite($this->fp, $data);
+
+        return $written === false ? 0 : $written;
+    }
+
+    public function stream_close(): void
+    {
+        if ($this->fp !== null) {
+            fclose($this->fp);
+            $this->fp = null;
+        }
+    }
+
+    public function stream_eof(): bool
+    {
+        return $this->fp === null || feof($this->fp);
+    }
+
+    /**
+     * @return array<array-key, mixed>|false
+     */
+    public function stream_stat()
+    {
+        if ($this->fp === null) {
+            return false;
+        }
+
+        $stat = fstat($this->fp);
+
+        return is_array($stat) ? $stat : false;
+    }
+
+    /**
+     * @return array<array-key, mixed>|false
+     */
+    public function url_stat(string $path, int $flags)
+    {
+        $real = $this->real($path);
+        if (!file_exists($real)) {
+            return false;
+        }
+
+        $stat = @stat($real);
+
+        return is_array($stat) ? $stat : false;
+    }
+
+    public function stream_seek(int $offset, int $whence = \SEEK_SET): bool
+    {
+        return $this->fp !== null && fseek($this->fp, $offset, $whence) === 0;
+    }
+
+    public function stream_tell(): int
+    {
+        return $this->fp === null ? 0 : (int) ftell($this->fp);
+    }
+
+    public function stream_flush(): bool
+    {
+        return $this->fp !== null && fflush($this->fp);
+    }
+
+    public function stream_truncate(int $new_size): bool
+    {
+        return $this->fp !== null && ftruncate($this->fp, max(0, $new_size));
+    }
+
+    public function stream_lock(int $operation): bool
+    {
+        if ($this->fp === null) {
+            return false;
+        }
+
+        // Literal arms only: PHP hands the wrapper the raw flag word, and
+        // every production claim uses one of these five.
+        return match ($operation) {
+            \LOCK_SH => flock($this->fp, \LOCK_SH),
+            \LOCK_EX => flock($this->fp, \LOCK_EX),
+            \LOCK_UN => flock($this->fp, \LOCK_UN),
+            \LOCK_SH | \LOCK_NB => flock($this->fp, \LOCK_SH | \LOCK_NB),
+            \LOCK_EX | \LOCK_NB => flock($this->fp, \LOCK_EX | \LOCK_NB),
+            default => false,
+        };
+    }
+
+    public function stream_set_option(int $option, int $arg1, int $arg2): bool
+    {
+        return false;
+    }
+
+    /**
+     * There is no userland stream_cast() function, and nothing in the
+     * plugin's cursor/slot path casts the handle — forwarding the raw
+     * resource is the honest pass-through answer.
+     *
+     * @return resource|false
+     */
+    public function stream_cast(int $cast_as)
+    {
+        return $this->fp ?? false;
+    }
+
+    public function stream_metadata(string $path, int $option, mixed $value): bool
+    {
+        $real = $this->real($path);
+
+        if ($option === \STREAM_META_TOUCH) {
+            return @touch($real);
+        }
+
+        if ($option === \STREAM_META_ACCESS) {
+            return is_int($value) && @chmod($real, $value);
+        }
+
+        if ($option === \STREAM_META_OWNER_NAME || $option === \STREAM_META_GROUP_NAME) {
+            if (!is_string($value)) {
+                return false;
+            }
+
+            return $option === \STREAM_META_OWNER_NAME ? @chown($real, $value) : @chgrp($real, $value);
+        }
+
+        if ($option === \STREAM_META_OWNER || $option === \STREAM_META_GROUP) {
+            if (!is_int($value)) {
+                return false;
+            }
+
+            return $option === \STREAM_META_OWNER ? @chown($real, $value) : @chgrp($real, $value);
+        }
+
+        return false;
+    }
+
+    public function mkdir(string $path, int $mode, int $options): bool
+    {
+        return @mkdir($this->real($path), $mode, true);
+    }
+
+    public function unlink(string $path): bool
+    {
+        return @unlink($this->real($path));
+    }
+
+    public function rename(string $path_from, string $path_to): bool
+    {
+        return @rename($this->real($path_from), $this->real($path_to));
+    }
+
+    /**
+     * Never used: the wrapper is registered as a plain URL stream, not as a
+     * filter in a bucket brigade. Required by the parent class signature.
+     *
+     * @param resource $in
+     * @param resource $out
+     */
+    public function filter($in, $out, &$consumed, bool $closing): int
+    {
+        return \PSFS_PASS_ON;
     }
 }

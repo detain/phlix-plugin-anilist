@@ -215,15 +215,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const WATERMARK_SKEW_MARGIN_SEC = 300;
 
     /**
-     * Hard size ceiling for the walk-watermark file, in bytes
-     * (S-anilist-014 / phlix-anilist-028).
+     * Hard size ceiling for the small state files of the election
+     * directory — the walk-watermark cursor AND the budget slot ledger, in
+     * bytes (S-anilist-014 / phlix-anilist-027, phlix-anilist-028; the
+     * slot half is the r1 cure of this step's own verdict).
      *
      * A trusted cursor is a fixed-shape JSON pair — a 64-hex identity plus
-     * one integer — so a real payload is ~100 bytes. Anything past this
-     * cap was not written by storeSyncCursor(): it is a plant or rot, and
-     * readSyncCursor() refuses it from the fstat size, WITHOUT reading the
-     * file body. The doubt answer is the same as every other cursor doubt
-     * — no watermark, full walk — but the refusal costs no slurp.
+     * one integer — and a trusted slot is one %.6F float, so a real payload
+     * is ~100 bytes at most. Anything past this cap was not written by
+     * storeSyncCursor() or reserveBudgetSlot(): it is a plant or rot, and
+     * each reader refuses it from the fstat size already in hand, WITHOUT
+     * reading the file body. The doubt answer stays the site's own — no
+     * watermark (full walk) for the cursor, fail-open for the ledger — but
+     * the refusal costs no slurp either way.
      */
     private const MAX_CURSOR_BYTES = 4096;
 
@@ -3564,7 +3568,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // fixed-shape JSON pair, so anything past the cap is a plant or
             // rot and is refused without reading its body — the doubt answer
             // (full walk) costs nothing beyond the stat.
-            if ((int) ($stat['size'] ?? 0) > self::MAX_CURSOR_BYTES) {
+            if ((int) $stat['size'] > self::MAX_CURSOR_BYTES) {
                 return null;
             }
 
@@ -3691,9 +3695,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * so a contended claim can never bill more than one spacing and
      * starvation only ever PAUSES chains — attempt budgets belong to dialed
      * failures, never to waits. A ledger that cannot run (unwritable temp
-     * dir, foreign-owned or oddly-moded slot file, a lock that will not
-     * fall) fails open to the per-chain floor intervals: sync is the
-     * feature, and the transport's 429 ladder is the last line either way —
+     * dir, foreign-owned, oddly-moded or oversized slot file, or a lock
+     * that will not fall) fails open to the per-chain floor intervals:
+     * sync is the feature, and the transport's 429 ladder is the last line
+     * either way —
      * the same fail-open honesty law as the election lock. The announcement
      * is not once-latched (phlix-anilist-007): the first fail-open of an
      * episode is announced, and a sustained streak re-announces on the
@@ -3762,6 +3767,20 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
             return $this->noteBudgetLedgerUnavailable(
                 'unexpected mode (want 0600, saw ' . decoct($mode) . ') or foreign owner on ' . $path
+            );
+        }
+
+        // Size cap read off the fstat ALREADY in hand, before any slurp
+        // (S-anilist-014 / phlix-anilist-027, the r1 cure): the slot payload
+        // is one %.6F float — twenty bytes — so anything past the cap was
+        // not written by this ledger and is refused unread. The doubt answer
+        // is the ledger's own: fail open to the per-chain floors, loudly.
+        if ((int) $stat['size'] > self::MAX_CURSOR_BYTES) {
+            fclose($handle);
+
+            return $this->noteBudgetLedgerUnavailable(
+                'slot file past the ' . self::MAX_CURSOR_BYTES . '-byte cap ('
+                . (int) $stat['size'] . ' bytes) on ' . $path
             );
         }
 
