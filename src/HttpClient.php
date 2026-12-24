@@ -46,7 +46,9 @@ use Psr\Log\NullLogger;
  * obeyed delay clamped into [{@see self::MIN_RETRY_AFTER_SEC},
  * {@see self::MAX_BACKOFF_SEC}] seconds, so worst-case in-request backoff is
  * 3 x 60 = 180 s of cooperative (yielded, never blocking) wait. A
- * server-supplied delay above {@see self::MAX_BACKOFF_SEC} is neither obeyed
+ * server-supplied delay above {@see self::MAX_BACKOFF_SEC} — in either
+ * RFC 7231 form, delta-seconds or an HTTP-date resolved against now before
+ * the comparison — is neither obeyed
  * nor silently fast-laddered — the attempt is abandoned with the typed 429
  * error (phlix-anilist-031): AniList's own limit windows are short, so a
  * longer ask is a misconfiguration or a hostile header, and re-dialing two
@@ -1265,13 +1267,21 @@ class HttpClient implements HttpClientInterface
     /**
      * Resolve the backoff interval for a 429, honouring Retry-After when present.
      *
-     * A numeric Retry-After inside the
+     * RFC 7231 allows two header forms and both are resolved here: a
+     * delta-seconds value is taken verbatim, and an HTTP-date is turned into
+     * its distance from now BEFORE the ceiling comparison — a date-shaped ask
+     * an hour out must not slip past the ceiling check into the 2 s fast
+     * ladder the way a numeric one used to (phlix-anilist-031).
+     *
+     * A resolved value inside the
      * {@see self::MIN_RETRY_AFTER_SEC}..{@see self::MAX_BACKOFF_SEC} window is
      * obeyed as the server asked, raised to the floor when smaller than it.
-     * A negative or non-finite value is malformed and takes the exponential
-     * ladder (the no-header path). Zero is obeyed as the floor, never as
-     * an instant re-ask: a 429 demanding zero backoff would turn every retry
-     * into a hammer of the already rate-limited endpoint (phlix-anilist-008).
+     * A negative value — a malformed delta or a date already past — is
+     * unusable and takes the exponential ladder (the no-header path), as does
+     * a header that is neither numeric nor parseable as a date. Zero is
+     * obeyed as the floor, never as an instant re-ask: a 429 demanding zero
+     * backoff would turn every retry into a hammer of the already
+     * rate-limited endpoint (phlix-anilist-008).
      *
      * Above the ceiling nothing is resolved at all: this answers null and
      * {@see request()} abandons the attempt with the typed 429 (phlix-anilist-031,
@@ -1282,7 +1292,8 @@ class HttpClient implements HttpClientInterface
      * fast-retry wearing a backoff's clothes — the caller's throttled ladder
      * owns the re-dispatch instead.
      *
-     * @param string|null $retryAfter Raw Retry-After header value (delta-seconds)
+     * @param string|null $retryAfter Raw Retry-After header value (delta-seconds
+     *        or HTTP-date, per RFC 7231)
      * @param int $attempt Zero-indexed retry attempt
      *
      * @return float|null Seconds to wait, or null when the header demands
@@ -1291,9 +1302,25 @@ class HttpClient implements HttpClientInterface
      */
     private function retryAfterSeconds(?string $retryAfter, int $attempt): ?float
     {
-        if ($retryAfter !== null && is_numeric($retryAfter) === true) {
-            $seconds = (float) $retryAfter;
+        $seconds = null;
 
+        if ($retryAfter !== null) {
+            if (is_numeric($retryAfter) === true) {
+                $seconds = (float) $retryAfter;
+            } else {
+                // HTTP-date form: resolve it to its distance from now BEFORE
+                // the ceiling comparison, so a date-shaped hour-out header
+                // cannot slip past the numeric-only gate into the fast ladder
+                // (phlix-anilist-031, r1 minor). A value that is neither
+                // numeric nor parseable stays null and takes the ladder below.
+                $when = strtotime($retryAfter);
+                if ($when !== false) {
+                    $seconds = (float) ($when - time());
+                }
+            }
+        }
+
+        if ($seconds !== null) {
             if ($seconds > self::MAX_BACKOFF_SEC) {
                 // Stated ceiling breached — abandon, never ladder (see
                 // MAX_BACKOFF_SEC). A non-finite value cannot breach it and
@@ -1301,12 +1328,12 @@ class HttpClient implements HttpClientInterface
                 return null;
             }
 
-            // A negative value is a malformed header and falls through to the
-            // ladder; anything else inside the window is obeyed, clamped up to
-            // the floor so "wait zero" still means a real wait. The ladder is
-            // also where a value that cannot be compared — NAN, which no
-            // is_numeric() string casts to — would land, and `$seconds >= 0.0`
-            // refuses it on the same arm.
+            // A negative value is a malformed header (or a date already past)
+            // and falls through to the ladder; anything else inside the window
+            // is obeyed, clamped up to the floor so "wait zero" still means a
+            // real wait. The ladder is also where a value that cannot be
+            // compared — NAN, which no is_numeric() string casts to — would
+            // land, and `$seconds >= 0.0` refuses it on the same arm.
             if ($seconds >= 0.0) {
                 return max($seconds, self::MIN_RETRY_AFTER_SEC);
             }

@@ -389,7 +389,10 @@ silent.
 
 On top of the ledger, the transport retries a 429 response up to three
 times — honoring AniList's `Retry-After` when it is a real wait inside the
-1–60 s ceiling. A `Retry-After` **above** that 60 s ceiling is neither obeyed
+1–60 s ceiling. Both RFC 7231 header forms are resolved against that ceiling:
+an HTTP-date is turned into its distance from now before the comparison, so a
+date-shaped ask is treated exactly like a numeric one. A `Retry-After`
+**above** that 60 s ceiling is neither obeyed
 nor quietly shortened: AniList's own limit windows are seconds-to-minutes
 short, so such a header is a broken proxy or a hostile answer, and the
 attempt is abandoned **loudly** with the same typed 429 error — the item's

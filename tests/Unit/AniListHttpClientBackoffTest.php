@@ -13,6 +13,8 @@ namespace Phlix\Tests\Unit\Plugins\Metadata\AniList;
 
 use Phlix\Plugins\Metadata\AniList\AniListApi;
 use Phlix\Plugins\Metadata\AniList\AniListApiException;
+use Phlix\Plugins\Metadata\AniList\AniListPlugin;
+use Phlix\Plugins\Metadata\AniList\AniListSettings;
 use Phlix\Plugins\Metadata\AniList\HttpClient;
 use Phlix\Plugins\Metadata\AniList\HttpClientInterface;
 use PHPUnit\Framework\TestCase;
@@ -374,6 +376,202 @@ final class AniListHttpClientBackoffTest extends TestCase
         $this->assertSame([1.0], $client->sleeps);
         $this->assertSame(1, $client->reclaims);
     }
+
+    /**
+     * r1 major (phlix-anilist-032's operative half): every pin above drives
+     * the dial count through a `reclaimBudgetSlot()` OVERRIDE, so the shipped
+     * closure-invocation branch never ran. This double wires the ledger
+     * through the CONSTRUCTOR and overrides nothing but the transport, the
+     * sleep and the regime probe — so the production seam body is what the
+     * counter measures. Deleting the closure argument in
+     * AniListPlugin::ensureApi() (or the seam body) goes red here.
+     */
+    public function test_the_shipped_seam_invokes_the_wired_ledger_closure_once_per_retry(): void
+    {
+        $maxRetries = (new \ReflectionClass(HttpClient::class))->getConstant('MAX_RETRIES');
+        if (!is_int($maxRetries)) {
+            self::fail('HttpClient::MAX_RETRIES changed type — re-derive this pin');
+        }
+
+        $calls = 0;
+        $client = new ClosureWiredBackoffHttpClient(
+            array_fill(0, $maxRetries + 1, ['status' => 429, 'body' => '', 'retry_after' => '1']),
+            static function () use (&$calls) {
+                $calls++;
+
+                return 0.0;
+            },
+        );
+
+        $this->assertSame(
+            HttpClient::class,
+            (new \ReflectionMethod($client, 'reclaimBudgetSlot'))->getDeclaringClass()->getName(),
+            'the pin is worthless if this double overrides the seam again'
+        );
+
+        try {
+            $client->post('https://graphql.anilist.co', ['query' => 'x']);
+            $this->fail('expected exhaustion');
+        } catch (AniListApiException $e) {
+            $this->assertSame(429, $e->httpStatus());
+        }
+
+        $this->assertSame($maxRetries, $calls, 'the wired closure must run once per retry dial');
+        $this->assertSame($maxRetries + 1, $client->sends, 'each re-claim is followed by exactly one dial');
+    }
+
+    /**
+     * Same shipped seam, pause posture: a wired ledger that answers a wait
+     * hands the typed 429 back through the production branch rather than
+     * burning the pause inside the request.
+     */
+    public function test_the_shipped_seam_hands_back_the_typed_429_when_the_wired_ledger_pauses(): void
+    {
+        $calls = 0;
+        $client = new ClosureWiredBackoffHttpClient(
+            [
+                ['status' => 429, 'body' => '', 'retry_after' => '1'],
+                ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+            ],
+            static function () use (&$calls) {
+                $calls++;
+
+                return 5.0;
+            },
+        );
+
+        try {
+            $client->post('https://graphql.anilist.co', ['query' => 'x']);
+            $this->fail('expected the typed budget-pause hand-off');
+        } catch (AniListApiException $e) {
+            $this->assertSame(429, $e->httpStatus());
+            $this->assertStringContainsString('shared request budget', $e->getMessage());
+        }
+
+        $this->assertSame(1, $calls, 'the seam ran once, through the shipped body');
+        $this->assertSame(1, $client->sends, 'the second dial never went out');
+        $this->assertSame([1.0], $client->sleeps);
+    }
+
+    /**
+     * The shipped seam's malformed-answer arm: a ledger that answers something
+     * non-numeric is treated as "dial now" (0.0), never as a wait and never as
+     * a type error escaping the transport contract.
+     */
+    public function test_the_shipped_seam_treats_a_non_numeric_ledger_answer_as_dial_now(): void
+    {
+        $client = new ClosureWiredBackoffHttpClient(
+            [
+                ['status' => 429, 'body' => '', 'retry_after' => '1'],
+                ['status' => 200, 'body' => '{"data":{"ok":1}}', 'retry_after' => null],
+            ],
+            static fn (): string => 'not-a-number',
+        );
+
+        $result = $client->post('https://graphql.anilist.co', ['query' => 'x']);
+
+        $this->assertSame(['data' => ['ok' => 1]], $result);
+        $this->assertSame(2, $client->sends, 'a garbage ledger answer must not stall the retry');
+    }
+
+    /**
+     * r1 major, the wiring half: the closure the transport is built with is
+     * the plugin's own ledger claim. This reaches through the real
+     * ensureApi() and invokes the wired closure — the only pin that fails if
+     * the second HttpClient argument is dropped.
+     */
+    public function test_ensure_api_wires_the_shared_ledger_claim_into_the_transport(): void
+    {
+        $plugin = new LedgerClaimCountingPlugin(new AniListSettings(
+            accessToken: 'test-token',
+            username: 'wired-user',
+            syncEnabled: true,
+        ));
+
+        (new \ReflectionMethod(AniListPlugin::class, 'ensureApi'))->invoke($plugin);
+
+        $api = (new \ReflectionProperty(AniListPlugin::class, 'api'))->getValue($plugin);
+        $this->assertInstanceOf(AniListApi::class, $api, 'a configured token must build the client');
+
+        $http = (new \ReflectionProperty(AniListApi::class, 'http'))->getValue($api);
+        $this->assertInstanceOf(HttpClient::class, $http);
+
+        $seam = (new \ReflectionProperty(HttpClient::class, 'budgetReclaim'))->getValue($http);
+        $this->assertInstanceOf(
+            \Closure::class,
+            $seam,
+            'phlix-anilist-032: an unwired transport spends every retry uncounted against the shared budget'
+        );
+
+        $this->assertSame(0, $plugin->claims, 'wiring alone must not bill a slot');
+        $this->assertSame(0.0, $seam());
+        $this->assertSame(1, $plugin->claims, 'the wired closure must route to claimBudgetSlot()');
+    }
+
+    /**
+     * r1 minor (phlix-anilist-031's other header form): RFC 7231 allows
+     * Retry-After as an HTTP-date, and the ceiling must gate that form too —
+     * an hour-out date is abandoned, not slipped past the numeric-only check
+     * into the 2 s fast ladder README.md:391-398 promises never to take.
+     */
+    public function test_an_http_date_retry_after_above_the_ceiling_abandons_too(): void
+    {
+        $client = new BackoffProbeHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => gmdate(DATE_RFC7231, time() + 3600)],
+            ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+        ]);
+
+        try {
+            $client->post('https://graphql.anilist.co', ['query' => 'x']);
+            $this->fail('expected the typed over-ceiling abandonment');
+        } catch (AniListApiException $e) {
+            $this->assertSame(429, $e->httpStatus());
+            $this->assertStringContainsString('above the 60 s ceiling', $e->getMessage());
+            $this->assertFalse($e->isNotFound(), 'a rate-limit abandonment is never a memoizable absence');
+        }
+
+        $this->assertSame(1, $client->sends, 'an hour-out date header must abandon, not fast-ladder');
+        $this->assertSame([], $client->sleeps);
+    }
+
+    /**
+     * The date form is still a real ask when it lands inside the window: it is
+     * resolved against now and obeyed, not laddered. The range absorbs a
+     * second boundary between building the header and resolving it.
+     */
+    public function test_an_http_date_retry_after_inside_the_window_is_resolved_and_obeyed(): void
+    {
+        $client = new BackoffProbeHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => gmdate(DATE_RFC7231, time() + 30)],
+            ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+        ]);
+
+        $client->post('https://graphql.anilist.co', ['query' => 'x']);
+
+        $this->assertSame(2, $client->sends);
+        $this->assertCount(1, $client->sleeps);
+        $this->assertGreaterThanOrEqual(28.0, $client->sleeps[0], 'the date form is obeyed, not laddered');
+        $this->assertLessThanOrEqual(30.0, $client->sleeps[0]);
+    }
+
+    /**
+     * A header that is neither delta-seconds nor a parseable date is
+     * malformed and keeps the ladder (the no-header path) — the date arm must
+     * not turn garbage into an abandonment.
+     */
+    public function test_an_unparseable_retry_after_header_still_takes_the_ladder(): void
+    {
+        $client = new BackoffProbeHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => 'not-a-date'],
+            ['status' => 429, 'body' => '', 'retry_after' => gmdate(DATE_RFC7231, time() - 100)],
+            ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+        ]);
+
+        $client->post('https://graphql.anilist.co', ['query' => 'x']);
+
+        // Garbage, then a date already past: both malformed, both ladder.
+        $this->assertSame([2.0, 4.0], $client->sleeps);
+    }
 }
 
 /**
@@ -602,5 +800,70 @@ final class HeaderCapturingHttpClient implements HttpClientInterface
         $this->lastHeaders = $headers;
 
         return $this->response;
+    }
+}
+
+/**
+ * The r1-major double: the ledger is wired through the REAL constructor
+ * argument and `reclaimBudgetSlot()` is NOT overridden, so request() runs the
+ * shipped seam body (the null-check, the closure invocation, the numeric
+ * guard). Only the transport, the sleep and the regime probe are stubbed —
+ * the same shapes BackoffProbeHttpClient uses for the ladder pins.
+ */
+final class ClosureWiredBackoffHttpClient extends HttpClient
+{
+    /** @var list<float> */
+    public array $sleeps = [];
+
+    public int $sends = 0;
+
+    /** @var list<array{status: int, body: string, retry_after: string|null}> */
+    private array $queue;
+
+    /**
+     * @param list<array{status: int, body: string, retry_after: string|null}> $queue
+     * @param \Closure $ledger the scripted shared-budget answer, handed to the
+     *                         transport exactly as AniListPlugin::ensureApi()
+     *                         hands it the live claim
+     */
+    public function __construct(array $queue, private readonly \Closure $ledger)
+    {
+        parent::__construct(new NullLogger(), $this->ledger);
+        $this->queue = $queue;
+    }
+
+    protected function coroutineRuntimeAvailable(): bool
+    {
+        return true;
+    }
+
+    protected function sendOnce(string $method, string $url, array $data, array $headers): array
+    {
+        $this->sends++;
+        $next = array_shift($this->queue);
+
+        return $next ?? ['status' => 500, 'body' => '', 'retry_after' => null];
+    }
+
+    protected function backoffSleep(float $seconds): void
+    {
+        $this->sleeps[] = $seconds;
+    }
+}
+
+/**
+ * Plugin double for the wiring tripwire: counts the shared-budget claims the
+ * transport's closure actually makes. Overriding the claim (rather than the
+ * transport seam) keeps the production closure body under test.
+ */
+final class LedgerClaimCountingPlugin extends AniListPlugin
+{
+    public int $claims = 0;
+
+    protected function claimBudgetSlot(): float
+    {
+        $this->claims++;
+
+        return 0.0;
     }
 }
