@@ -403,16 +403,32 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const WALK_BUDGET_WAIT_MAX_SEC = 30.0;
 
     /**
-     * Non-blocking retries the budget claim spends waiting for a rival's
-     * microsecond critical section before announcing the ledger unavailable
-     * and failing open.
+     * Ceiling on the budget claim's lock spin (phlix-anilist-007): on a
+     * yielding runtime the retries wait by cooperative yield; on a
+     * non-yielding host the claim spends its ONE non-blocking try and
+     * degrades at once, so a rival's held slot can never block the resident
+     * worker for the full ceiling. Between yields, a rival's microsecond
+     * critical section falls and the ledger runs.
      */
     private const BUDGET_LOCK_RETRIES = 50;
 
     /**
-     * Short sleep between budget-lock retries, in seconds.
+     * Cooperative yield between budget-lock retries, in seconds. Never
+     * slept on a non-yielding host — that regime degrades after its single
+     * try (phlix-anilist-007).
      */
     private const BUDGET_LOCK_RETRY_SLEEP_SEC = 0.002;
+
+    /**
+     * Fail-open streak cadence (phlix-anilist-007): the budget-ledger
+     * degrade is announced on the FIRST fail-open of an episode and again
+     * on every multiple of this many CONSECUTIVE fail-opens — sustained
+     * exhaustion (a wedged flock holder, 50+ worker churn) keeps
+     * announcing instead of latching silent for the rest of the enable
+     * cycle, the auth-circuit idiom. A granted claim ends the episode and
+     * resets the streak.
+     */
+    private const BUDGET_LEDGER_REANNOUNCE_EVERY = 20;
 
     /**
      * Progress ladder wrote or legitimately skipped — pop the entry.
@@ -669,11 +685,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private array $enrichAttempts = [];
 
     /**
-     * Latch for the shared-budget degrade report: set the first time a
-     * ledger claim cannot run this enable cycle, cleared by onDisable()
-     * (the once-per-cycle latch idiom of the election and pacing latches).
+     * Consecutive fail-open budget claims this enable cycle
+     * (phlix-anilist-007): drives the degrade re-announcement cadence.
+     * A granted claim ends the episode and resets the count; onDisable()
+     * clears it whole (the fresh-cycle reset idiom of the election and
+     * pacing latches).
      */
-    private bool $budgetLedgerDegradedWarned = false;
+    private int $budgetLedgerFailOpenStreak = 0;
 
     /**
      * mal_id => the BUILT metadata projection for that id (null = definitive
@@ -955,7 +973,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->pacingDegradeLogged = false;
         $this->removalDegradeLogged = false;
         $this->fallbackCapDegradeLogged = false;
-        $this->budgetLedgerDegradedWarned = false;
+        $this->budgetLedgerFailOpenStreak = 0;
         // Latch lifecycle (phlix-anilist-022): the client carrying the
         // token-account confirmation is dropped, so the confirmation goes
         // with it — a later enable cycle re-proves the pairing.
@@ -3588,10 +3606,14 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * starvation only ever PAUSES chains — attempt budgets belong to dialed
      * failures, never to waits. A ledger that cannot run (unwritable temp
      * dir, foreign-owned or oddly-moded slot file, a lock that will not
-     * fall) is announced ONCE per enable cycle and fails open to the
-     * per-chain floor intervals: sync is the feature, and the transport's
-     * 429 ladder is the last line either way — the same fail-open posture
-     * and once-loud honesty law as the election lock.
+     * fall) fails open to the per-chain floor intervals: sync is the
+     * feature, and the transport's 429 ladder is the last line either way —
+     * the same fail-open honesty law as the election lock. The announcement
+     * is not once-latched (phlix-anilist-007): the first fail-open of an
+     * episode is announced, and a sustained streak re-announces on the
+     * {@see self::BUDGET_LEDGER_REANNOUNCE_EVERY} cadence, so a wedged slot
+     * never degrades into a silent permanent fail-open for the rest of the
+     * enable cycle.
      *
      * @return float seconds this caller must wait before dialing; 0.0
      *               means dial now (the slot is reserved for it)
@@ -3649,14 +3671,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             );
         }
 
-        $locked = false;
-        for ($attempt = 1; $attempt <= self::BUDGET_LOCK_RETRIES; $attempt++) {
-            if (flock($handle, LOCK_EX | LOCK_NB)) {
-                $locked = true;
+        // Transport-regime gate (phlix-anilist-007): the claim takes its
+        // single non-blocking try first. A runtime that cannot yield the
+        // worker to the event loop stops right there — the old law spun
+        // plain usleep for up to ~100 ms of wall time per contended claim
+        // (50 × 2 ms), pure starvation tax on a non-yielding host, since a
+        // rival's critical section is microseconds and a blocking retry
+        // loop cannot make it fall faster. A yielding runtime retries up to
+        // the ceiling, waiting cooperatively between tries.
+        $locked = flock($handle, LOCK_EX | LOCK_NB);
+        for ($retry = 1; $locked === false && $retry <= self::BUDGET_LOCK_RETRIES; $retry++) {
+            if ($this->cooperativeSleepAvailable(self::BUDGET_LOCK_RETRY_SLEEP_SEC) !== true) {
                 break;
             }
 
-            $this->microSleep(self::BUDGET_LOCK_RETRY_SLEEP_SEC);
+            $locked = flock($handle, LOCK_EX | LOCK_NB);
         }
 
         if ($locked === false) {
@@ -3684,6 +3713,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
             fflush($handle);
 
+            // A granted claim ends the fail-open episode (phlix-anilist-007):
+            // the re-announcement streak counts CONSECUTIVE fail-opens, so
+            // recovery clears it and the next episode announces again on its
+            // first fail-open.
+            $this->budgetLedgerFailOpenStreak = 0;
+
             return $wait;
         } finally {
             flock($handle, LOCK_UN);
@@ -3692,18 +3727,33 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
-     * Announce the ledger degrade ONCE per enable cycle and hand the caller
-     * the fail-open answer: an instant grant (per-chain floors and the 429
-     * ladder then carry the pacing, exactly as before this ledger existed —
-     * degraded, honest, and louder than silent).
+     * Hand the caller the fail-open answer: an instant grant (per-chain
+     * floors and the 429 ladder then carry the pacing, exactly as before
+     * this ledger existed — degraded, honest, and louder than silent).
+     *
+     * The episode is announced on the FIRST consecutive fail-open and again
+     * every {@see self::BUDGET_LEDGER_REANNOUNCE_EVERY} fail-opens after it
+     * (phlix-anilist-007, the auth-circuit streak idiom): the old once-per-
+     * cycle latch meant sustained contention — a wedged flock holder or
+     * heavy worker churn — paced every remaining claim of the enable cycle
+     * as if the ledger never existed, with no further signal. A granted
+     * claim resets the streak, so cadence means "still broken after N
+     * consecutive attempts", never "N attempts since boot".
      */
     private function noteBudgetLedgerUnavailable(string $reason): float
     {
-        if ($this->budgetLedgerDegradedWarned === false) {
-            $this->budgetLedgerDegradedWarned = true;
+        $this->budgetLedgerFailOpenStreak++;
+
+        if (
+            $this->budgetLedgerFailOpenStreak === 1
+            || $this->budgetLedgerFailOpenStreak % self::BUDGET_LEDGER_REANNOUNCE_EVERY === 0
+        ) {
             $this->logger->warning(
                 'AniList: shared request-budget ledger unavailable; pacing falls back to per-chain floor intervals',
-                ['reason' => $reason]
+                [
+                    'reason' => $reason,
+                    'consecutive_fail_opens' => $this->budgetLedgerFailOpenStreak,
+                ]
             );
         }
 

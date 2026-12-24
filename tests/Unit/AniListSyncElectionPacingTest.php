@@ -14,6 +14,12 @@
  * the same private directory — every walk page passes a claim, a contended
  * account stretches the page pacing, and a walk starved past the cap aborts
  * at the page seam exactly like the configuration checkpoint does.
+ * ANL-S13 (phlix-anilist-007): the budget claim's lock spin is gated on the
+ * transport regime — a yielding runtime retries cooperatively to the
+ * ceiling, a non-yielding host gets ONE non-blocking try and an immediate
+ * degrade (never the old ~100 ms blocking usleep spin) — and a sustained
+ * fail-open streak re-announces on a cadence instead of latching silent
+ * for the rest of the enable cycle.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -703,6 +709,217 @@ final class AniListSyncElectionPacingTest extends TestCase
         }
     }
 
+    // ===== S-anilist-013: budget-slot spin regime + fail-open cadence ======
+    //
+    // [phlix-anilist-007] The claim's lock spin is bounded by the transport
+    // regime — a yielding runtime retries cooperatively to the ceiling, a
+    // non-yielding host gets ONE non-blocking try and an immediate degrade
+    // (never the old fixed ~100 ms blocking usleep) — and a sustained
+    // fail-open streak re-announces on the auth-circuit cadence instead of
+    // latching silent for the rest of the enable cycle.
+
+    /**
+     * Ledger-on regime spy: the transport question is pinned, not probed,
+     * so each spin arm is exercised offline without a real Workerman.
+     */
+    private function regimePlugin(string $lockDir, bool $yielding, object $logger): BudgetRegimeSpyPlugin
+    {
+        $plugin = new BudgetRegimeSpyPlugin($lockDir);
+        $plugin->yielding = $yielding;
+        $set = function (string $n, mixed $v) use ($plugin): void {
+            $r = new \ReflectionProperty(AniListPlugin::class, $n);
+            $r->setValue($plugin, $v);
+        };
+        $set('settings', new AniListSettings(accessToken: 'test-token', username: 'elect-user', syncEnabled: true));
+        $set('enabled', true);
+        $set('api', $this->api(0));
+        $set('logger', $logger);
+        $set('itemRepository', new ItemRepository());
+
+        return $plugin;
+    }
+
+    public function test_non_yielding_host_degrades_after_one_try_without_blocking_spin(): void
+    {
+        $dir = $this->newScratchDir();
+        $logger = $this->recorder();
+        $plugin = $this->regimePlugin($dir, false, $logger);
+        $slot = $this->budgetSlotPathFor($dir, 'elect-user');
+
+        // A rival holds the slot for the whole claim — the wedged flock
+        // holder of phlix-anilist-007. The old law spent 50 × 2 ms of plain
+        // usleep (~100 ms of wall time) per contended claim on such a host;
+        // the cure takes one non-blocking try and degrades at once.
+        $this->plantSlot($slot, '999.000000');
+        $rival = fopen($slot, 'c');
+        $this->assertNotFalse($rival);
+        $this->assertNotFalse(flock($rival, LOCK_EX | LOCK_NB));
+
+        try {
+            $start = microtime(true);
+            $wait = (new \ReflectionMethod($plugin, 'claimBudgetSlot'))->invoke($plugin);
+            $elapsed = microtime(true) - $start;
+        } finally {
+            flock($rival, LOCK_UN);
+            fclose($rival);
+        }
+
+        $this->assertSame(0.0, $wait, 'a held slot fails open to an instant grant');
+        $this->assertSame([], $plugin->yields, 'a non-yielding regime must not pretend to spin cooperatively');
+        $this->assertSame(0, $plugin->blockingSleeps, 'microSleep() inside the spin throws in this double; the counter is belt-and-braces');
+        $this->assertLessThan(
+            0.05,
+            $elapsed,
+            'wall-block bound (phlix-anilist-007): one try plus an immediate degrade — the old spin cost ~0.1 s of pure sleep here'
+        );
+
+        $this->assertCount(1, $this->warningsMatching($logger->records, 'shared request-budget ledger unavailable'), 'the immediate degrade is announced');
+        $held = array_values(array_filter(
+            $logger->records,
+            static function (array $r): bool {
+                $reason = $r[2]['reason'] ?? null;
+
+                return is_string($reason) && str_contains($reason, 'stayed held');
+            }
+        ));
+        $this->assertCount(1, $held, 'the reason names the lock that stayed held');
+        $this->assertSame(1, $held[0][2]['consecutive_fail_opens'], 'the first fail-open of the episode is announced');
+    }
+
+    public function test_yielding_host_spins_cooperatively_until_the_rival_falls(): void
+    {
+        $dir = $this->newScratchDir();
+        $logger = $this->recorder();
+        $plugin = $this->regimePlugin($dir, true, $logger);
+        $slot = $this->budgetSlotPathFor($dir, 'elect-user');
+
+        $this->plantSlot($slot, '999.000000');
+        $rival = fopen($slot, 'c');
+        $this->assertNotFalse($rival);
+        $this->assertNotFalse(flock($rival, LOCK_EX | LOCK_NB));
+
+        // The rival's microsecond critical section ends during the third
+        // cooperative yield: the claim must be waiting right there, with
+        // the worker yielded (never blocked) between tries.
+        $plugin->onYield = static function (int $yield) use ($rival): void {
+            if ($yield === 3) {
+                flock($rival, LOCK_UN);
+            }
+        };
+
+        $wait = (new \ReflectionMethod($plugin, 'claimBudgetSlot'))->invoke($plugin);
+
+        $this->assertSame(0.0, $wait, 'the slot was free at the fake now');
+        $this->assertSame(3, count($plugin->yields), 'the spin waited by cooperative yield, bounded by the regime');
+        $this->assertSame(0, $plugin->blockingSleeps, 'a yielding runtime never pays a blocking sleep for the wait');
+        $this->assertSame(
+            '1000.666667',
+            file_get_contents($slot),
+            'the claim that won the spin reserved the next slot at one shared spacing'
+        );
+        $this->assertCount(
+            0,
+            $this->warningsMatching($logger->records, 'shared request-budget ledger unavailable'),
+            'a cooperative spin that lands is not a degrade'
+        );
+        fclose($rival);
+    }
+
+    /**
+     * The streak counts carried by the given warning rows, each narrowed
+     * through a real assertIsInt (the recorder types context as mixed).
+     *
+     * @param list<array{0: string, 1: string, 2: array<string, mixed>}> $records
+     *
+     * @return list<int>
+     */
+    private function streakCounts(array $records): array
+    {
+        $out = [];
+        foreach ($records as $r) {
+            $streak = $r[2]['consecutive_fail_opens'] ?? null;
+            $this->assertIsInt($streak, 'the fail-open warning carries its streak count');
+            $out[] = $streak;
+        }
+
+        return $out;
+    }
+
+    public function test_sustained_fail_open_streak_re_announces_on_the_cadence(): void
+    {
+        $dir = $this->newScratchDir();
+        $logger = $this->recorder();
+        $plugin = $this->ledgerPlugin($this->api(0), $logger, $dir);
+        $slot = $this->budgetSlotPathFor($dir, 'elect-user');
+
+        $every = (new \ReflectionClass(AniListPlugin::class))->getConstant('BUDGET_LEDGER_REANNOUNCE_EVERY');
+        $this->assertIsInt($every, 'the re-announcement cadence is an int constant');
+        $this->assertGreaterThanOrEqual(2, $every, 'a cadence below 2 would spam one warning per claim');
+
+        // Sustained exhaustion (the moded slot of phlix-anilist-007): the
+        // old once-per-cycle latch announced the very first fail-open and
+        // then went silent for every remaining claim of the enable cycle.
+        // The cadence law re-announces every $every-th consecutive
+        // fail-open — the warning count must exceed 1 under exhaustion.
+        $this->plantSlot($slot, '1000.000000');
+        $this->assertTrue(chmod($slot, 0644));
+
+        $claim = new \ReflectionMethod($plugin, 'claimBudgetSlot');
+        for ($n = 1; $n <= 2 * $every + 5; $n++) {
+            $this->assertSame(0.0, $claim->invoke($plugin), 'every fail-open still grants instantly');
+        }
+
+        $announcements = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r[0] === 'warning'
+                && str_contains($r[1], 'shared request-budget ledger unavailable')
+        ));
+        $this->assertGreaterThan(1, count($announcements), 'sustained exhaustion is not silent (phlix-anilist-007)');
+        $this->assertSame(
+            [1, $every, 2 * $every],
+            $this->streakCounts($announcements),
+            'first fail-open, then every consecutive multiple of the cadence'
+        );
+    }
+
+    public function test_a_granted_claim_ends_the_fail_open_episode(): void
+    {
+        $dir = $this->newScratchDir();
+        $logger = $this->recorder();
+        $plugin = $this->ledgerPlugin($this->api(0), $logger, $dir);
+        $slot = $this->budgetSlotPathFor($dir, 'elect-user');
+        $claim = new \ReflectionMethod($plugin, 'claimBudgetSlot');
+
+        // Episode 1: broken ledger — the first fail-open announces.
+        $this->plantSlot($slot, '1000.000000');
+        $this->assertTrue(chmod($slot, 0644));
+        $this->assertSame(0.0, $claim->invoke($plugin));
+
+        // Recovery: the mode is repaired and the claim GRANTS — the streak
+        // driving the cadence must reset with it, or a later episode
+        // inherits the old count and stays quiet past its own first
+        // fail-open (phlix-anilist-007).
+        $this->assertTrue(chmod($slot, 0600));
+        $this->assertSame(0.0, $claim->invoke($plugin), 'the repaired ledger grants at the fake now');
+        $this->assertSame('1000.666667', file_get_contents($slot), 'the grant reserved the next slot');
+
+        // Episode 2: broken again — a NEW first fail-open, announced again.
+        $this->assertTrue(chmod($slot, 0644));
+        $this->assertSame(0.0, $claim->invoke($plugin));
+
+        $announcements = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r[0] === 'warning'
+                && str_contains($r[1], 'shared request-budget ledger unavailable')
+        ));
+        $this->assertCount(2, $announcements, 'each episode announces on its own first fail-open');
+        $this->assertSame(
+            [1, 1],
+            $this->streakCounts($announcements),
+            'the grant reset the streak — the second episode counts from 1, not 2'
+        );
+    }
+
     // ===== S-anilist-17: updatedAt delta sync ================================
     //
     // [phlix-anilist-019] The elected walk must stop re-fetching the universe
@@ -1193,6 +1410,63 @@ final class ElectionLedgerSpyPlugin extends AniListPlugin
     protected function budgetNow(): float
     {
         return $this->fakeNow;
+    }
+}
+
+/**
+ * Budget-claim regime spy (phlix-anilist-007): the transport question is
+ * pinned instead of probed, and any blocking microSleep() inside the spin
+ * is a hard test error — the wall-block bound is proved by the throw plus
+ * the elapsed-time assertion.
+ */
+final class BudgetRegimeSpyPlugin extends AniListPlugin
+{
+    public bool $yielding = false;
+
+    /** @var list<float> cooperative waits the claim actually spent */
+    public array $yields = [];
+
+    public int $blockingSleeps = 0;
+
+    /** Fired inside each cooperative yield with its 1-based ordinal. */
+    public ?\Closure $onYield = null;
+
+    public float $fakeNow = 1000.0;
+
+    public function __construct(private string $electedDir)
+    {
+        parent::__construct();
+    }
+
+    protected function syncLockDir(): string
+    {
+        return $this->electedDir;
+    }
+
+    protected function budgetNow(): float
+    {
+        return $this->fakeNow;
+    }
+
+    protected function cooperativeSleepAvailable(float $seconds): bool
+    {
+        if ($this->yielding === false) {
+            return false;
+        }
+
+        $this->yields[] = $seconds;
+        if ($this->onYield !== null) {
+            ($this->onYield)(count($this->yields));
+        }
+
+        return true;
+    }
+
+    protected function microSleep(float $seconds): void
+    {
+        $this->blockingSleeps++;
+
+        throw new \LogicException('the budget spin must never block-sleep (phlix-anilist-007)');
     }
 }
 
