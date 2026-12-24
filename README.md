@@ -188,6 +188,49 @@ descriptions, which are the text the admin dialog renders:
 > `SodiumTokenCipher`, keyed by its `token_encryption_key` setting — is an
 > open owner decision for this plugin.
 
+### States
+
+The settings table says what the plugin *should* do; three runtime verdicts
+say what it *is* doing. All three reach the admin SPA in the settings
+projection (`has_token` beside `connection_failed` and `wiring_degraded`),
+so "configured" and "connected" are separate facts on screen.
+
+- **Sync gate — open/closed.** The gate is open only when every prerequisite
+  holds at once: `enabled` on, `access_token` and `username` both set,
+  `sync_enabled` on. Open arms the periodic sync timer; closed disarms it,
+  and both volatile backlogs are dropped rather than held. The gate is
+  re-read at every tick and at every page of a walk, so a mid-walk close
+  (master switched off, token cleared) ends the walk at its next checkpoint.
+- **Auth circuit — `connection_failed`.** Every answered HTTP 401/403 is
+  counted, and **three consecutive refused answers trip the circuit** — the
+  transport never retries a 401/403, so the streak means three separate
+  requests the token was refused on, and one transient edge/proxy auth blip
+  cannot latch it. A non-auth failure (5xx, transport fault) resets the
+  streak, since it proves nothing about the token, but nothing un-latches a
+  tripped circuit automatically. While tripped, outbound sync is suppressed:
+  the periodic tick no-ops, both drain chains (enrichment backlog, progress
+  write-back) end without re-arming and drop their queues, and the SPA reads
+  `connection_failed: true` beside `has_token: true` — before the circuit,
+  the UI reported the token's presence and never its verdict. The trip is
+  announced **once** at warning level carrying the streak count; there is
+  deliberately no per-tick re-announce. **Recovery is operator action
+  only:** a settings save (configure() resets the circuit and the next dial
+  re-proves the connection — a save that did not fix the token simply
+  re-trips after three more answered refusals) or a disable/enable cycle
+  (fresh-cycle reset, re-proves from scratch). The suppression can never
+  strand silently without an operator action being taken.
+- **Wiring degraded — `wiring_degraded`.** The other way a fully configured
+  plugin does nothing. Set when enable-time wiring could not deliver a
+  usable `ItemRepository`: the container entry **threw**, or it answered
+  with a **foreign or absent instance**. Boot is never aborted — one
+  plugin's container gap must not take down all ~14 forked workers — but
+  watchlist writes and id resolves go inert (null-skip) until a clean
+  re-enable. The miss is warned **once per worker boot** (never per skipped
+  write) and projected as `wiring_degraded: true`. A successfully wired
+  enable clears it, as does disable's fresh-cycle reset; a settings save
+  deliberately does NOT — saving cannot re-wire the container, and clearing
+  there would lie about the wiring.
+
 ### Where `mal_id` comes from
 
 Auto-match and the watchlist write-back resolve local items through the same
@@ -326,6 +369,35 @@ bill an attempt — starvation only pauses chains. No sync is marked
 successful on a given-up request. If 429s persist, raise
 `sync_interval_minutes` and check what else is dialing AniList with the
 same token.
+
+**Configured but nothing syncs — check the auth circuit.**
+If the admin screen shows `has_token: true` yet no watchlist sync, no
+enrichment and no progress write-back runs, the plugin is probably healthy
+by its settings and suppressed by a runtime verdict (see **States** above).
+Two greps tell you which:
+
+- `AniList: connection failed — token refused on` — the auth circuit tripped:
+  the bearer was refused on 3 consecutive answered requests (HTTP 401/403)
+  and outbound sync is suppressed until you act. The full line names the
+  streak count and ends `…outbound sync is suppressed until the access
+  token or plugin settings are updated`. Nothing re-dials the dead token
+  while latched, so there is exactly ONE such line per trip — its absence
+  plus a dead sync is not evidence the circuit is fine. Cure: paste a fresh
+  token and save, or just re-save the settings (a settings save is the
+  operator action the latch waits for), or disable + re-enable the plugin.
+  If the token is still refused after that, the circuit re-trips after
+  three more answered refusals and the same line appears again, counted.
+- `AniList: enable-time wiring` — wiring degraded: the last enable could
+  not obtain a usable `ItemRepository` from the container (the line says
+  `degraded — container returned no usable ItemRepository` for a
+  foreign/absent instance, or `failed` when the container entry threw).
+  Settings are fine; the host's wiring is not. Cure: fix the host-side
+  container gap and disable + re-enable the plugin; the flag clears on the
+  next cleanly wired enable.
+
+Both states also ship to the SPA as `connection_failed` /
+`wiring_degraded` beside `has_token`, so the screen distinguishes "token
+refused" and "repository never wired" from "connected".
 
 **The queues are volatile, best-effort backlogs (read this before
 auditing a missed sync).** Both backlogs live in process memory only:
