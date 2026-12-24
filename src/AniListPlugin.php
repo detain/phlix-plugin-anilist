@@ -2284,6 +2284,36 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * Read a host row's current metadata as a write-back merge baseline.
+     *
+     * Contract note (phlix-anilist-009 / S-anilist-010): the host hydrates the
+     * `metadata_json` blob into the `metadata` key (ItemRepository::hydrateItem
+     * — findById(), findByMetadataField() and the set-lookup seam all answer
+     * hydrated rows), and EVERY metadata write this plugin makes replaces the
+     * WHOLE `metadata_json` column with its merged array. The baseline is only
+     * safe when it is the row's true current state, so a row whose `metadata`
+     * is absent or not a decoded array — shaped `{metadata_json: string}`
+     * (the blob exists but was never decoded) or carrying a JSON-scalar blob
+     * that hydrated to a non-array — hides canonical keys this writer must
+     * preserve and answers null: the caller refuses the write-back rather
+     * than treating the unknown state as empty, because a merge against an
+     * assumed-empty baseline would clobber exactly what the blob was holding.
+     * A decoded EMPTY array is not this case — it is a genuinely empty blob,
+     * and merges against it normally.
+     *
+     * @param array<string, mixed> $row Hydrated host row
+     *
+     * @return array<string, mixed>|null The decoded metadata, or null when the
+     *                                   row carries no decoded metadata array
+     */
+    private static function readableRowMetadata(array $row): ?array
+    {
+        $metadata = $row['metadata'] ?? null;
+
+        return is_array($metadata) === true ? $metadata : null;
+    }
+
+    /**
      * Update a media item's metadata in the repository.
      *
      * @param string $mediaItemId Media item UUID
@@ -2296,7 +2326,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * @param array<string, mixed>|null $carriedMetadata A row this writer already
      *        resolved upstream (the drain walk, the watchlist resolve): its metadata
      *        IS the current state, so the re-fetch is skipped
-     *        (phlix-anilist-018) — one less DB round trip per write.
+     *        (phlix-anilist-018) — one less DB round trip per write. Carriers pass
+     *        the decoded array from {@see self::readableRowMetadata()}; a row that
+     *        has none refuses at the carry site and never rides in as empty.
      * @param list<string> $clearKeys Keys to REMOVE from the stored blob after
      *        the merge (S-anilist-37 removal convergence). Named keys are the
      *        ONLY way this writer deletes anything: an absent or empty incoming
@@ -2304,8 +2336,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *        accident.
      *
      * @return bool True only when the merged blob was actually written to the
-     *         host (no-op merges, missing rows and faults all answer false —
-     *         the removal sweep counts convergences on this, never assumes).
+     *         host (no-op merges, missing rows, rows without a decoded
+     *         metadata array and faults all answer false — the removal sweep
+     *         counts convergences on this, never assumes).
      */
     private function updateMediaItemMetadata(
         string $mediaItemId,
@@ -2320,8 +2353,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
 
         try {
             if ($carriedMetadata !== null) {
-                // The carrier resolved the row on this same tick; its metadata
-                // is the current state (findById would answer identically).
+                // The carrier resolved the row on this same tick and proved it
+                // readable (S-anilist-010); its metadata is the current state
+                // (findById would answer identically).
                 $existingMetadata = $carriedMetadata;
             } else {
                 $row = $this->itemRepository->findById($mediaItemId);
@@ -2329,8 +2363,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                     return false;
                 }
 
-                // findById() hydrates the JSON blob into the `metadata` key.
-                $existingMetadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
+                // findById() hydrates the JSON blob into the `metadata` key;
+                // a row that answers without one holds state this writer
+                // cannot see — refuse the merge, never assume empty.
+                $existingMetadata = self::readableRowMetadata($row);
+                if ($existingMetadata === null) {
+                    $this->logger->debug(
+                        'AniList: host row carries no decoded metadata array; write-back refused',
+                        ['media_item_id' => $mediaItemId]
+                    );
+
+                    return false;
+                }
             }
 
             // Merge under the caller's authority mode (gap-fill for enrichment,
@@ -4230,7 +4274,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        $carriedMetadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
+        // S-anilist-010 / phlix-anilist-009: a row that answers without a
+        // decoded `metadata` array (e.g. shaped `{metadata_json: string}`)
+        // holds state this writer cannot see; carrying it as empty would let
+        // the whole-column rewrite clobber its canonical keys. Refuse.
+        $carriedMetadata = self::readableRowMetadata($row);
+        if ($carriedMetadata === null) {
+            $this->logger->debug(
+                'AniList: resolved watchlist row carries no decoded metadata array; write-back refused',
+                ['media_item_id' => $mediaItemId, 'mal_id' => $malId]
+            );
+
+            return;
+        }
 
         // Watchlist fields are authoritative for the AniList namespace, so they
         // OVERWRITE previously stored anilist_* values — the gap-fill mode used
@@ -4373,7 +4429,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // LIMIT 1 semantics.
             $rowsByMalId = [];
             foreach ($set as $foundRow) {
-                $foundMetadata = is_array($foundRow['metadata'] ?? null) ? $foundRow['metadata'] : [];
+                // S-anilist-010: a row without a decoded `metadata` array
+                // cannot even prove its identity, so it never enters the
+                // page map — and a row that DID enter one is guaranteed
+                // readable for the write-back carry downstream.
+                $foundMetadata = self::readableRowMetadata($foundRow);
+                if ($foundMetadata === null) {
+                    continue;
+                }
+
                 $foundMalId = $foundMetadata['mal_id'] ?? null;
                 if (is_int($foundMalId) === false) {
                     continue;
@@ -4509,7 +4573,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
                     continue;
                 }
 
-                $carried = is_array($candidate['metadata'] ?? null) ? $candidate['metadata'] : [];
+                // S-anilist-010: an undecoded row's blob is invisible here,
+                // so the retraction merge (which rewrites the WHOLE
+                // metadata_json column from this carry) must refuse rather
+                // than assume empty and clobber the canonical keys it holds.
+                $carried = self::readableRowMetadata($candidate);
+                if ($carried === null) {
+                    $this->logger->debug(
+                        'AniList: removed-entry convergence skipped an unstamped row; no decoded metadata array',
+                        ['media_item_id' => $mediaItemId]
+                    );
+
+                    continue;
+                }
 
                 $malId = is_int($carried['mal_id'] ?? null) ? $carried['mal_id'] : null;
                 $anilistId = is_int($carried['anilist_id'] ?? null) ? $carried['anilist_id'] : null;

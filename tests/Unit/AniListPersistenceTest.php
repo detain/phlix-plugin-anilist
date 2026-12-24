@@ -239,6 +239,102 @@ final class AniListPersistenceTest extends TestCase
         $this->assertSame([], $this->getProp($plugin, 'enrichQueue'));
     }
 
+    /**
+     * S-anilist-010 / phlix-anilist-009: the metadata write replaces the WHOLE
+     * `metadata_json` column with its merged array, so a host row that answers
+     * without a decoded `metadata` key (shaped `{metadata_json: string}` — the
+     * blob is there but was never hydrated) must REFUSE the merge. Treating the
+     * unknown state as empty would rewrite the column from the incoming values
+     * alone and clobber the canonical keys the string blob still holds.
+     */
+    public function test_row_shaped_metadata_json_string_refuses_merge_and_never_clobbers_canonical_keys(): void
+    {
+        $repo = new ItemRepository();
+        $repo->rows['m1'] = [
+            'id' => 'm1',
+            'name' => 'Cowboy Bebop',
+            'type' => 'episode',
+            'path' => '/x.mkv',
+            // Undecoded blob shape: no `metadata` key at all.
+            'metadata_json' => '{"canonical_key":"anime:cowboy-bebop","tmdb_id":7}',
+        ];
+
+        $plugin = $this->makePlugin($repo, null, new NullLogger());
+
+        $wrote = $this->invoke($plugin, 'updateMediaItemMetadata', 'm1', ['anilist_id' => 99], false, null, []);
+
+        $this->assertFalse($wrote, 'a row without a decoded metadata array must refuse the merge');
+        $this->assertCount(0, $repo->updateCalls, 'the refusal must never reach the host update()');
+        $this->assertSame(
+            '{"canonical_key":"anime:cowboy-bebop","tmdb_id":7}',
+            $repo->rows['m1']['metadata_json'],
+            'the untouched row must still carry its canonical keys'
+        );
+    }
+
+    /**
+     * Same refusal on the watchlist carry leg (phlix-anilist-009): a page map
+     * row shaped `{id, metadata_json: string}` must not ride into the
+     * authoritative overwrite as an assumed-empty baseline.
+     */
+    public function test_watchlist_write_back_refuses_page_row_without_decoded_metadata(): void
+    {
+        $repo = new ItemRepository();
+        $plugin = $this->makePlugin($repo, null, new NullLogger());
+
+        /** @var array<int, array<string, mixed>|null> $pageRows */
+        $pageRows = [
+            12345 => [
+                'id' => 'm1',
+                'name' => 'X',
+                'type' => 'episode',
+                'path' => '/x.mkv',
+                'metadata_json' => '{"canonical_key":"anime:x","title_romaji":"Keep Me"}',
+            ],
+        ];
+
+        $this->invoke(
+            $plugin,
+            'updateWatchlistStatus',
+            12345,
+            99,
+            'CURRENT',
+            ['score' => 8, 'progress' => 2],
+            $pageRows
+        );
+
+        $this->assertCount(
+            0,
+            $repo->updateCalls,
+            'the watchlist overwrite must refuse an undecoded carry, not clobber its canonical keys'
+        );
+    }
+
+    /**
+     * A decoded-EMPTY metadata array is NOT the refusal case: it is a
+     * genuinely empty blob (the host hydrated `{}`), and the merge against it
+     * proceeds normally — the guard distinguishes "unknown" from "empty".
+     */
+    public function test_decoded_empty_metadata_array_still_merges_normally(): void
+    {
+        $repo = new ItemRepository();
+        $repo->rows['m1'] = [
+            'id' => 'm1',
+            'name' => 'X',
+            'type' => 'episode',
+            'path' => '/x.mkv',
+            'metadata' => [],
+        ];
+
+        $plugin = $this->makePlugin($repo, null, new NullLogger());
+
+        $wrote = $this->invoke($plugin, 'updateMediaItemMetadata', 'm1', ['anilist_id' => 99], false, null, []);
+
+        $this->assertTrue($wrote, 'a genuinely empty decoded blob merges normally');
+        $this->assertCount(1, $repo->updateCalls);
+        $this->assertSame(99, $repo->updateCalls[0]['data']['metadata_json']['anilist_id']);
+    }
+
     public function test_drain_performs_the_enrichment_write(): void
     {
         $repo = new ItemRepository();
