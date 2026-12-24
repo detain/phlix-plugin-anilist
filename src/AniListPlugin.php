@@ -215,6 +215,19 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const WATERMARK_SKEW_MARGIN_SEC = 300;
 
     /**
+     * Hard size ceiling for the walk-watermark file, in bytes
+     * (S-anilist-014 / phlix-anilist-028).
+     *
+     * A trusted cursor is a fixed-shape JSON pair — a 64-hex identity plus
+     * one integer — so a real payload is ~100 bytes. Anything past this
+     * cap was not written by storeSyncCursor(): it is a plant or rot, and
+     * readSyncCursor() refuses it from the fstat size, WITHOUT reading the
+     * file body. The doubt answer is the same as every other cursor doubt
+     * — no watermark, full walk — but the refusal costs no slurp.
+     */
+    private const MAX_CURSOR_BYTES = 4096;
+
+    /**
      * Ceiling for ONE blocking page-pacing sleep, in seconds
      * (phlix-anilist-040).
      *
@@ -3369,6 +3382,48 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     }
 
     /**
+     * State of the private election directory under the ONE law its three
+     * writers share (S-anilist-014 / phlix-anilist-033).
+     *
+     * Creates the directory when missing (0700) and refuses a pre-existing
+     * one that carries group/world permission bits or belongs to a foreign
+     * UID: whoever planted that base can watch, replace or suppress
+     * anything written inside it, so nothing may be added to it. The
+     * CALLER owns the wording — the election lock reports a refusal as a
+     * lock-path problem, the cursor store as unwritable, the budget ledger
+     * as a fail-open — but the VERDICT is this single check, so no writer
+     * can ever be more trusting of the shared directory than the election
+     * lock itself (the mode/owner verification used to live only in
+     * acquireSyncLock(), and the cursor and slot writers wrote beside it
+     * unchecked).
+     *
+     * @return null|array{0: string, 1: string} null when the directory is
+     *               usable; otherwise [reason code ('unwritable'|'mode'|'owner'),
+     *               detail the caller can name in its own message]
+     */
+    private function electionDirProblem(string $dir): ?array
+    {
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return ['unwritable', 'cannot create the election directory'];
+        }
+
+        $dirPerm = @fileperms($dir);
+        if ($dirPerm !== false && ((int) $dirPerm & 0077) !== 0) {
+            return ['mode', decoct((int) $dirPerm & 0777)];
+        }
+
+        $uid = getmyuid();
+        if ($uid !== false) {
+            $dirOwner = @fileowner($dir);
+            if ($dirOwner !== false && $dirOwner !== $uid) {
+                return ['owner', (string) $dirOwner];
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Full path of this install's election lockfile: inside the private
      * election directory, named by a hash of the AniList username so
      * multiple configured installs on one host keep separate elections.
@@ -3475,10 +3530,11 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * trusted.
      *
      * Every doubt reads as "no watermark": missing file, unopenable file,
-     * wrong mode or foreign owner, unreadable JSON, a stale identity
-     * fingerprint, a non-positive stamp. The safe answer to each is the
-     * full walk — the pre-delta behavior — and a clean pass heals the
-     * file, so no doubt needs a log line to justify its own repair.
+     * wrong mode or foreign owner, a size past the cap, unreadable JSON, a
+     * stale identity fingerprint, a non-positive stamp. The safe answer to
+     * each is the full walk — the pre-delta behavior — and a clean pass
+     * heals the file, so no doubt needs a log line to justify its own
+     * repair.
      */
     private function readSyncCursor(): ?int
     {
@@ -3500,6 +3556,15 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             $owned = $myUid === false || !is_array($stat) || (int) $stat['uid'] === $myUid;
 
             if ($mode !== 0600 || !$owned) {
+                return null;
+            }
+
+            // Size cap read off the fstat ALREADY in hand, before any slurp
+            // (S-anilist-014 / phlix-anilist-028): a trusted cursor is a
+            // fixed-shape JSON pair, so anything past the cap is a plant or
+            // rot and is refused without reading its body — the doubt answer
+            // (full walk) costs nothing beyond the stat.
+            if ((int) ($stat['size'] ?? 0) > self::MAX_CURSOR_BYTES) {
                 return null;
             }
 
@@ -3529,10 +3594,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     /**
      * Store the walk watermark after a fully covered pass.
      *
-     * Written at 0600 in the private election directory: umask-created for
-     * new files and mode re-asserted on every write, so a cursor file an
-     * outsider chmod-ed heals on the next clean pass instead of silently
-     * disarming the delta forever (r1 cure). An unwritable store costs the
+     * Written at 0600 in the private election directory — whose mode and
+     * owner are verified by the same law the election lock applies to its
+     * own path (S-anilist-014) — for new files and mode re-asserted on
+     * every write, so a cursor file an outsider chmod-ed heals on the next
+     * clean pass instead of silently disarming the delta forever (r1 cure).
+     * An unwritable store costs the
      * next walk one full re-pass and nothing more, so every failure warns
      * in place and returns false — it never throws into the tick.
      */
@@ -3545,9 +3612,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         $dir = dirname($path);
-        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+        $problem = $this->electionDirProblem($dir);
+        if ($problem !== null) {
+            // The cursor lives in the election directory beside the lock and
+            // the ledger slot, so it answers to their refusal law (r3
+            // hardening, S-anilist-014 / phlix-anilist-033): nothing is
+            // written into a base a local rival could watch or replace.
             $this->logger->warning('AniList: cursor store unwritable; the next walk repeats in full', [
-                'reason' => 'cannot create the election directory',
+                'reason' => match ($problem[0]) {
+                    'mode' => 'election directory carries group/world bits (' . $problem[1] . '): ' . $dir,
+                    'owner' => 'election directory is owned by another UID (' . $problem[1] . '): ' . $dir,
+                    default => $problem[1],
+                },
             ]);
 
             return false;
@@ -3651,8 +3727,16 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private function reserveBudgetSlot(string $path): float
     {
         $dir = dirname($path);
-        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
-            return $this->noteBudgetLedgerUnavailable('cannot create the election directory');
+        $problem = $this->electionDirProblem($dir);
+        if ($problem !== null) {
+            // The slot file shares the election directory with the lock, so
+            // it shares the lock's refusal law (S-anilist-014 /
+            // phlix-anilist-033): a ledger written into a directory a local
+            // rival can watch or replace is no shared budget at all, and the
+            // claim fail-opens to the per-chain floors instead.
+            return $this->noteBudgetLedgerUnavailable($problem[0] === 'unwritable'
+                ? $problem[1]
+                : 'election directory refused (' . $problem[0] . '): ' . $dir);
         }
 
         // 0077 umask around the create so the open cannot birth a
@@ -3793,7 +3877,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *    {@see syncLockDir()}, created here on demand; a pre-existing
      *    directory carrying group/world permission bits or NOT owned by our
      *    UID is a planted suppression base and is refused (fail-open/
-     *    fail-closed then decides the tick);
+     *    fail-closed then decides the tick); the verdict is the shared
+     *    {@see electionDirProblem()} the budget slot and the cursor file
+     *    answer to as well (S-anilist-014), so no writer trusts the base
+     *    more than the election does;
      *  - newly created files are opened under a 0077 umask so they land
      *    0600 — world-writable /tmp neighbours can neither read the name's
      *    existence nor flock it afterwards;
@@ -3818,33 +3905,25 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     protected function acquireSyncLock()
     {
         $dir = $this->syncLockDir();
-        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
-            return false;
-        }
+        $problem = $this->electionDirProblem($dir);
 
-        $uid = getmyuid();
-        $dirPerm = @fileperms($dir);
-        if ($dirPerm !== false && ((int) $dirPerm & 0077) !== 0) {
-            $this->logger->warning(
-                'AniList: election lock directory refused — unexpected mode (want 0700, saw '
-                . decoct((int) $dirPerm & 0777) . ' group/world bits set) on ' . $dir
-            );
-
-            return false;
-        }
-
-        if ($uid !== false) {
-            $dirOwner = @fileowner($dir);
-            if ($dirOwner !== false && $dirOwner !== $uid) {
+        if ($problem !== null) {
+            if ($problem[0] === 'mode') {
+                $this->logger->warning(
+                    'AniList: election lock directory refused — unexpected mode (want 0700, saw '
+                    . $problem[1] . ' group/world bits set) on ' . $dir
+                );
+            } elseif ($problem[0] === 'owner') {
                 $this->logger->warning(
                     'AniList: election lock directory is owned by another user — refusing it '
                     . '(pre-creation suppression?) instead of syncing on a contested path: ' . $dir
                 );
-
-                return false;
             }
+
+            return false;
         }
 
+        $uid = getmyuid();
         $path = $this->syncLockPath();
 
         // 0077 umask around the create so mode 'c' cannot birth a 0666 file;
@@ -3898,6 +3977,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * The net effect is zero residue in the election directory between
      * ticks. A false or null (never-acquired) handle is a no-op.
      *
+     * The name unlinked is the one THIS handle was opened on, read back off
+     * the handle (S-anilist-014 / phlix-anilist-033): re-deriving it from
+     * the current settings would unlink wherever the account moved to
+     * mid-tick and leave the lock actually held sitting in the election
+     * directory forever — residue a later election cannot even see, since
+     * the name no longer matches any live settings.
+     *
      * @param resource|false|null $handle handle from {@see acquireSyncLock()}; false/null are no-ops
      */
     protected function releaseSyncLock($handle): void
@@ -3906,7 +3992,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return;
         }
 
-        @unlink($this->syncLockPath());
+        $meta = stream_get_meta_data($handle);
+        $acquiredPath = is_string($meta['uri'] ?? null) && $meta['uri'] !== ''
+            ? $meta['uri']
+            : $this->syncLockPath();
+
+        @unlink($acquiredPath);
         flock($handle, LOCK_UN);
         fclose($handle);
     }
@@ -4064,6 +4155,13 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->walkSeenMalIds = [];
         $this->walkSeenAnilistIds = [];
 
+        // One walk, one account (S-anilist-014): the fingerprint taken here
+        // is what every page of every status is re-checked against, so a
+        // configure() that swaps in a different token or username while this
+        // walk is yielded stops the walk at its next page seam instead of
+        // dialing the old list under the new account's ledger.
+        $walkIdentity = $this->cursorIdentity();
+
         $walkCovered = true;
         foreach ($statuses as $index => $status) {
             if ($index > 0) {
@@ -4073,8 +4171,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             }
 
             $statusCovered = true;
-            if (!$this->syncStatusList($username, $status, $cursor, $statusCovered)) {
-                return; // gate closed mid-walk; partial abort already logged
+            if (!$this->syncStatusList($username, $status, $cursor, $statusCovered, $walkIdentity)) {
+                return; // gate closed or account swapped; the abort logged itself
             }
 
             if ($statusCovered === false) {
@@ -4124,7 +4222,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * or one behind a now-closed master gate) keeps dialing for minutes. A
      * closed gate aborts the walk loudly — entries already written stay
      * written, and the false result stops the remaining statuses and the
-     * completed line.
+     * completed line. The same seam re-reads the account fingerprint
+     * (S-anilist-014 / phlix-anilist-028): a gate can only say "still
+     * configured", never "still the SAME account", and a swap that keeps
+     * the gate open must not spend the new account's request budget to
+     * advance the old account's watermark — so a fingerprint drift aborts
+     * on the identical contract.
      *
      * @param string $username AniList username
      * @param string $status Status to sync
@@ -4140,6 +4243,14 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      *                                (phlix-anilist-019). Optional by-ref:
      *                                the pacing pins keep invoking this
      *                                with two args.
+     * @param string|null $walkIdentity Identity fingerprint the WHOLE walk
+     *                                was elected under, from
+     *                                {@see cursorIdentity()}; null (the
+     *                                two-arg pacing-pin shape) anchors on
+     *                                this status's own entry fingerprint.
+     *                                Either way every page re-reads the
+     *                                current one and a mismatch aborts
+     *                                (S-anilist-014).
      *
      * @return bool False only when the walk aborted (the page checkpoint or a
      *              shared-budget pause);
@@ -4152,7 +4263,8 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         string $username,
         string $status,
         ?int $updatedAtGe = null,
-        ?bool &$fullyCovered = null
+        ?bool &$fullyCovered = null,
+        ?string $walkIdentity = null
     ): bool {
         $api = $this->api;
         $fullyCovered = true;
@@ -4160,10 +4272,34 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             return true;
         }
 
+        $identityAnchor = $walkIdentity ?? $this->cursorIdentity();
+
         for ($page = 1; $page <= self::MAX_SYNC_PAGES; $page++) {
             if (!$this->syncGateOpen()) {
                 $this->logger->warning(
                     'AniList: watchlist sync aborted at the page checkpoint; configuration changed mid-walk',
+                    [
+                        'username' => self::usernameForLog($username),
+                        'status' => $status,
+                        'page' => $page,
+                    ]
+                );
+
+                return false;
+            }
+
+            // Cursor-identity law at the page seam (S-anilist-014 /
+            // phlix-anilist-028): the gate above refuses a CLEARED or
+            // disabled account, but a SWAP to another fully-configured
+            // account walks straight past it — the pages still dial the
+            // username captured at walk start while the budget slot and the
+            // watermark bind to whatever the settings hold NOW. That spends
+            // one account's request budget to advance another account's
+            // watermark, so a changed fingerprint aborts at the same seam,
+            // loudly, on the same contract as the gate checkpoint.
+            if ($this->cursorIdentity() !== $identityAnchor) {
+                $this->logger->warning(
+                    'AniList: watchlist sync aborted at the page checkpoint; account identity changed mid-walk',
                     [
                         'username' => self::usernameForLog($username),
                         'status' => $status,

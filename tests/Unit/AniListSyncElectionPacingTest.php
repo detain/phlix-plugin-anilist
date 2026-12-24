@@ -1247,6 +1247,226 @@ final class AniListSyncElectionPacingTest extends TestCase
         $this->assertFalse($this->storeCursor($plugin, 123));
         $this->assertNull($this->readCursorOf($plugin));
     }
+
+    // ===== S-anilist-014: election dir/file hardening ========================
+    //
+    // [phlix-anilist-027, phlix-anilist-028, phlix-anilist-033] The election
+    // directory holds three writers — the lock, the budget slot and the walk
+    // cursor — and until now only the lock verified the base it wrote into.
+    // These pins hold the shared dir law, the size-capped cursor read, the
+    // locked-path capture on release, and the per-page identity recheck.
+
+    private function cursorIdentityOf(AniListPlugin $plugin): string
+    {
+        $value = (new \ReflectionMethod($plugin, 'cursorIdentity'))->invoke($plugin);
+
+        if (!is_string($value) || $value === '') {
+            $this->fail('cursorIdentity() must answer with a fingerprint for a configured account');
+        }
+
+        return $value;
+    }
+
+    /**
+     * A planted group/world-writable election DIRECTORY is a suppression
+     * base for EVERYTHING inside it, so the cursor writer must refuse it
+     * exactly as the election does — and say so in its own voice, since the
+     * lock's needles belong to the lock's branch.
+     */
+    public function test_pre_seeded_bad_mode_election_dir_is_refused_by_the_cursor_writer(): void
+    {
+        $dir = $this->newScratchDir();
+        $this->assertTrue(mkdir($dir, 0700, true));
+        $this->assertTrue(chmod($dir, 0777), 'chmod post-mkdir defeats the umask so the plant is real');
+
+        $logger = $this->recorder();
+        $plugin = $this->plugin($this->api(0), $logger, $dir);
+
+        $this->assertFalse(
+            $this->storeCursor($plugin, 123),
+            'nothing is written into a directory a local rival can watch or replace'
+        );
+        $this->assertFileDoesNotExist(
+            (string) $this->cursorPathOf($plugin),
+            'the refusal happens before the file is created, not after'
+        );
+
+        $refusals = $this->warningsMatching($logger->records, 'cursor store unwritable');
+        $this->assertCount(1, $refusals, 'the cursor writer reports its own refusal, once');
+        $this->assertCount(
+            0,
+            $this->warningsMatching($logger->records, 'lock directory refused'),
+            'the cursor branch must not speak as the election branch'
+        );
+
+        $reasons = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => str_contains($r[1], 'cursor store unwritable')
+        ));
+        $this->assertStringContainsString('group/world bits', (string) $reasons[0][2]['reason'], 'the reason names the bits that convicted');
+        $this->assertStringContainsString($dir, (string) $reasons[0][2]['reason'], 'and the refused directory itself');
+    }
+
+    /**
+     * Same planted base, same law, third writer: the shared budget ledger
+     * fail-opens (sync is the feature) rather than keeping a per-account
+     * budget in a directory somebody else owns.
+     */
+    public function test_pre_seeded_bad_mode_election_dir_is_refused_by_the_budget_writer(): void
+    {
+        $dir = $this->newScratchDir();
+        $this->assertTrue(mkdir($dir, 0700, true));
+        $this->assertTrue(chmod($dir, 0777));
+
+        $logger = $this->recorder();
+        $plugin = $this->ledgerPlugin($this->api(0), $logger, $dir);
+
+        $wait = (new \ReflectionMethod($plugin, 'claimBudgetSlot'))->invoke($plugin);
+
+        $this->assertSame(0.0, $wait, 'a refused ledger fails open to an instant grant');
+        $this->assertFileDoesNotExist(
+            $this->budgetSlotPathFor($dir, 'elect-user'),
+            'the slot is never created inside the planted base'
+        );
+        $this->assertCount(1, $this->warningsMatching($logger->records, 'shared request-budget ledger unavailable'));
+        $this->assertCount(0, $this->warningsMatching($logger->records, 'lock directory refused'), 'each writer keeps its own voice');
+    }
+
+    public function test_oversized_cursor_file_is_rejected_without_a_read_of_its_body(): void
+    {
+        $dir = $this->newScratchDir();
+        $plugin = $this->plugin($this->api(0), null, $dir);
+        $path = (string) $this->cursorPathOf($plugin);
+        $identity = $this->cursorIdentityOf($plugin);
+
+        $cap = (new \ReflectionClass(AniListPlugin::class))->getConstant('MAX_CURSOR_BYTES');
+        $this->assertIsInt($cap, 'the cursor size ceiling is an int constant');
+
+        // A REAL payload must sit far inside the cap: an oversized file is
+        // refused unread, so a cap the honest shape could trip would disarm
+        // the delta forever — and a cap of, say, 100 MB would convict no
+        // plant worth the name.
+        $this->assertTrue($this->storeCursor($plugin, 4242));
+        $realBytes = (int) filesize($path);
+        $this->assertLessThanOrEqual(
+            intdiv($cap, 4),
+            $realBytes,
+            'a genuine cursor leaves the cap room to mean something (' . $realBytes . ' bytes stored)'
+        );
+
+        // Same trusted SHAPE, padded past the cap: the identity and the stamp
+        // are the bytes the trust gates accept, so only the SIZE can convict
+        // here — and it must convict from the fstat, before any slurp.
+        @mkdir($dir, 0700, true);
+        $oversized = json_encode([
+            'identity' => $identity,
+            'updated_at_ge' => 4242,
+            'filler' => str_repeat('a', $cap),
+        ]);
+        $this->assertIsString($oversized);
+        file_put_contents($path, $oversized);
+        chmod($path, 0600);
+
+        $this->assertNull(
+            $this->readCursorOf($plugin),
+            'a cursor past the cap is a plant or rot, not a watermark'
+        );
+
+        // The identical payload under the cap IS read — proving the size gate
+        // convicted, not the parse, not the identity, not the mode.
+        $small = json_encode([
+            'identity' => $identity,
+            'updated_at_ge' => 4242,
+            'filler' => str_repeat('a', 16),
+        ]);
+        $this->assertIsString($small);
+        file_put_contents($path, $small);
+        chmod($path, 0600);
+
+        $this->assertSame(4242, $this->readCursorOf($plugin), 'the cap alone did it');
+    }
+
+    /**
+     * Release sweeps the name the handle ACTUALLY locked. Re-deriving it
+     * from the current settings means a mid-tick account move unlinks a path
+     * that was never held and leaves the live lock's name behind forever —
+     * residue no later election can even see.
+     */
+    public function test_release_unlinks_the_path_captured_at_acquire(): void
+    {
+        $dir = $this->newScratchDir();
+        @mkdir($dir, 0700, true);
+        $plugin = $this->plugin($this->api(0), null, $dir);
+        $acquiredPath = $this->lockPath($plugin);
+
+        $handle = (new \ReflectionMethod($plugin, 'acquireSyncLock'))->invoke($plugin);
+        $this->assertIsResource($handle, 'the election must actually be won for release to have a name');
+
+        (new \ReflectionProperty(AniListPlugin::class, 'settings'))->setValue(
+            $plugin,
+            new AniListSettings(accessToken: 'test-token', username: 'moved-user', syncEnabled: true)
+        );
+        $movedPath = $this->lockPath($plugin);
+        $this->assertNotSame($acquiredPath, $movedPath, 'the account moved to a different lock name');
+
+        (new \ReflectionMethod($plugin, 'releaseSyncLock'))->invoke($plugin, $handle);
+
+        $this->assertFileDoesNotExist($acquiredPath, 'the held name is swept at release');
+        $this->assertFileDoesNotExist($movedPath, 'release never unlinks a path it did not lock');
+    }
+
+    /**
+     * The gate can only say "still configured", never "still the SAME
+     * account". A swap to another fully-configured account passes the gate
+     * and would keep dialing the OLD username while the budget slot and the
+     * cursor bind to the new one — so the fingerprint is re-read at every
+     * page, on the same abort contract as the gate checkpoint.
+     */
+    public function test_mid_walk_account_swap_aborts_at_the_page_checkpoint(): void
+    {
+        $dir = $this->newScratchDir();
+        $logger = $this->recorder();
+
+        /** @var \Closure|null $swap */
+        $swap = null;
+        $api = $this->api(10, function (int $page) use (&$swap): void {
+            if ($page === 1 && $swap !== null) {
+                ($swap)();
+            }
+        });
+        $plugin = $this->plugin($api, $logger, $dir);
+        $this->storeCursor($plugin, 4242);
+
+        $swap = function () use ($plugin): void {
+            $this->setToken($plugin, 'rotated-token');
+        };
+
+        $this->runTick($plugin);
+
+        $this->assertSame(1, $api->listCalls, 'no page of any status may dial under a swapped identity');
+        $this->assertSame([], $plugin->sleeps, 'the abort is a return at the seam, not a sleep');
+
+        $aborts = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r[0] === 'warning' && str_contains($r[1], 'identity changed mid-walk')
+        ));
+        $this->assertCount(1, $aborts, 'exactly one abort report, and the later statuses never started');
+        $this->assertStringContainsString('aborted at the page checkpoint', $aborts[0][1], 'the swap aborts on the checkpoint contract');
+        $this->assertSame('CURRENT', $aborts[0][2]['status']);
+        $this->assertSame(2, $aborts[0][2]['page'], 'page 1 dialed while the identity still matched');
+
+        foreach ($logger->records as [$level, $message]) {
+            if ($level === 'info') {
+                $this->assertStringNotContainsString('completed', $message, 'a partial pass must not claim completion');
+            }
+        }
+
+        $this->assertStringContainsString(
+            '"updated_at_ge":4242',
+            (string) file_get_contents((string) $this->cursorPathOf($plugin)),
+            'the walk that never finished may not rewrite the stored watermark'
+        );
+    }
 }
 
 /**
