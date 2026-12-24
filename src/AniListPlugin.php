@@ -175,6 +175,22 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const MAX_SYNC_PAGES = 100;
 
     /**
+     * Ceiling on per-id local lookups per walk page (phlix-anilist-006).
+     *
+     * On a host without the findManyByMetadataField set-lookup seam the
+     * batch resolver falls back to the single-value API, and every dial
+     * there is an unindexed JSON_EXTRACT full-table scan. Uncapped, a full
+     * page costs SYNC_PAGE_SIZE scans per page per status — up to ~25k
+     * scans per worst-case tick, recurring every interval forever on
+     * accounts the walk cap cannot finish. This bounds the page to at most
+     * this many distinct-id scans: ids past the cap answer null for the
+     * page (the same skip a genuine miss produces) and the first overflow
+     * in a worker is announced once, never silent. The cure is the host
+     * seam itself (S-anilist-036), not a bigger number here.
+     */
+    private const FALLBACK_LOOKUP_MAX_IDS = 20;
+
+    /**
      * Floor pause between consecutive page fetches of the watchlist walk, in
      * seconds. The per-page budget claim ({@see claimBudgetSlot()}) may
      * stretch it under cross-chain load but never undercut it, so the walk
@@ -487,6 +503,16 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * later enable cycle re-reports if the seam is still absent.
      */
     private bool $removalDegradeLogged = false;
+
+    /**
+     * Latch for the per-id fallback cap report (phlix-anilist-006): set the
+     * first time a walk page carries more distinct ids than the cap in this
+     * enable cycle, so the operator learns entries are being skipped to
+     * bound local scan cost exactly once per worker instead of once per
+     * page. Cleared by {@see onDisable()} so a later enable cycle
+     * re-announces while the host still lacks the set-lookup seam.
+     */
+    private bool $fallbackCapDegradeLogged = false;
 
     /**
      * mal_ids witnessed on the CURRENT watchlist walk (S-anilist-37).
@@ -925,6 +951,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         $this->metadataHookDegradeLogged = false;
         $this->pacingDegradeLogged = false;
         $this->removalDegradeLogged = false;
+        $this->fallbackCapDegradeLogged = false;
         $this->budgetLedgerDegradedWarned = false;
         // Latch lifecycle (phlix-anilist-022): the client carrying the
         // token-account confirmation is dropped, so the confirmation goes
@@ -4423,17 +4450,21 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * x 50 entries). This resolver takes the page's DISTINCT ids and answers
      * them through one set dial when the host exposes the requested seam
      * ({@see hostSetLookupByMalIds()}), falling back to one dial per
-     * DISTINCT id through the existing API on every current host: a 50-entry
-     * page costs at most 50 dials instead of 50, and repeated ids within the
-     * page now cost zero. (The full reduction to one scan per page needs the
-     * host-side generated-column + index schema leg and the set-lookup seam
+     * DISTINCT id through the existing API on every current host — capped at
+     * {@see self::FALLBACK_LOOKUP_MAX_IDS} dials per page
+     * (phlix-anilist-006): a 50-entry page costs at most that many
+     * unindexed scans, ids past the cap answer null behind a once-per-worker
+     * warning, and repeated ids within the page cost zero. (The full
+     * reduction to one scan per page needs the host-side generated-column +
+     * index schema leg and the set-lookup seam
      * itself, both REQUESTED of phlix-server and out of scope here; the
      * per-scan cost reduction is only provable against a live host.)
      *
      * Every requested id carries an entry in the answer: a row when a local
      * item matched with a usable id, null otherwise — a genuine miss, an
-     * unwired repository, a host predating the hook, or a row whose host id
-     * was unusable. Skip reasons log exactly where the single-id path logs
+     * unwired repository, a host predating the hook, a row whose host id
+     * was unusable, or an id past the per-page fallback cap. Skip reasons
+     * log exactly where the single-id path logs
      * them (once-per-worker degrade warning, per-id miss debug); the
      * unwired-repo leg stays silent per the same law.
      *
@@ -4534,9 +4565,35 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         // Safe local batch through the existing API: per-DISTINCT-id dials,
-        // every skip/log semantic riding the single-id resolver unchanged.
+        // every skip/log semantic riding the single-id resolver unchanged —
+        // but BOUNDED (phlix-anilist-006): each dial here is an unindexed
+        // JSON_EXTRACT full-table scan, so one page may cost at most
+        // FALLBACK_LOOKUP_MAX_IDS of them. Ids past the cap answer null for
+        // the page — the same skip a genuine miss produces downstream — and
+        // the first overflow in this worker is announced once at warning
+        // level, never silent. The cure is the host seam itself
+        // (S-anilist-036), not a bigger number here.
         $resolved = [];
+        $dials = 0;
         foreach ($malIds as $malId) {
+            if ($dials >= self::FALLBACK_LOOKUP_MAX_IDS) {
+                if ($this->fallbackCapDegradeLogged === false) {
+                    $this->fallbackCapDegradeLogged = true;
+                    $this->logger->warning(
+                        'AniList: per-id metadata fallback hit its per-page cap; entries past '
+                        . self::FALLBACK_LOOKUP_MAX_IDS . ' distinct ids on a page are skipped '
+                        . 'to bound unindexed local scans - the host set-lookup seam '
+                        . '(findManyByMetadataField) lifts this limit',
+                        ['mal_id' => $malId]
+                    );
+                }
+
+                $resolved[$malId] = null;
+
+                continue;
+            }
+
+            $dials++;
             $resolved[$malId] = $this->resolveMediaItemRowByMalId($malId);
         }
 

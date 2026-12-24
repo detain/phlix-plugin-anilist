@@ -378,6 +378,35 @@ successful on a given-up request. If 429s persist, raise
 `sync_interval_minutes` and check what else is dialing AniList with the
 same token.
 
+**What a big account costs locally, and what is still owed.** The budget
+above is about outbound AniList requests; the walk also dials the host's
+local library. Its reverse lookup (media-list entry → local item by
+`mal_id`) rides a host seam that today's phlix-server does not have: the
+batch set-lookup `findManyByMetadataField()` is **requested of the server**
+and tracked as `S-anilist-036`. Until it lands, the plugin answers each walk
+page through the single-value API — and that query is an unindexed
+`JSON_EXTRACT` full-table scan. To keep one page from costing 50 of them, the
+fallback is capped at **20 distinct ids per page**: entries past the cap are
+skipped for that page (the same skip a genuine miss produces) and the first
+overflow is logged once per worker as
+`AniList: per-id metadata fallback hit its per-page cap`. So a 50-entry page
+costs at most 20 local scans instead of 50, and repeated ids inside a page
+cost zero.
+
+That cap is a throttle, not a cure. The other half of the finding is the walk
+cap: `MAX_SYNC_PAGES` × `SYNC_PAGE_SIZE` = 100 × 50 = **5,000 entries per
+status**, and the delta watermark advances only when a status finishes on a
+short page. An account with more than 5,000 entries in any one status is
+therefore forever "partial": its watermark never moves, so **every sync
+interval repeats the full capped walk** — up to 500 AniList requests plus up
+to 10,000 local scans (5 statuses × 100 pages × the 20-id fallback cap) per
+tick, recurring, with removed-entry convergence never firing. Raising the
+plugin's caps does not fix this; the fix is the server-side seam and the
+indexed `mal_id` column behind it (`S-anilist-036`), after which a page is
+one indexed query and the fallback cap stops applying. If you are on such an
+account, the visible symptoms are a sync log that never reports a completed
+walk for that status and the fallback-cap warning above.
+
 **Configured but nothing syncs — check the auth circuit.**
 If the admin screen shows `has_token: true` yet no watchlist sync, no
 enrichment and no progress write-back runs, the plugin is probably healthy

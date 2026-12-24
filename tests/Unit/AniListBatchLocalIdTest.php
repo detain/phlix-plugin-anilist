@@ -295,6 +295,106 @@ final class AniListBatchLocalIdTest extends TestCase
         );
     }
 
+    public function testFallbackBatchIsCappedAtTwentyScansPerPage(): void
+    {
+        // S-anilist-037 / phlix-anilist-006: every per-id fallback dial is
+        // an unindexed host scan, so a 50-id page must NOT cost 50 of them.
+        $logger = new BatchWalkRecordingLogger();
+        $repo = new ItemRepository();
+        $repo->rows['m1'] = self::row('m1', 1);
+
+        $plugin = new NoSeamHostBatchWalkSim();
+        $this->makePlugin($plugin, $repo, $logger, []);
+
+        /** @var array<int, array<string, mixed>|null> $map */
+        $map = $this->invoke($plugin, 'resolveMediaItemRowsByMalIds', range(1, 50));
+
+        $this->assertCount(50, $map, 'every requested id still carries an entry');
+        $this->assertCount(
+            20, // AniListPlugin::FALLBACK_LOOKUP_MAX_IDS
+            $repo->byMetadataCalls,
+            'a 50-id page burns at most the per-page fallback cap of unindexed scans',
+        );
+        $this->assertSame(
+            range(1, 20),
+            array_column($repo->byMetadataCalls, 'value'),
+            'the cap dials first-seen ids and stops there',
+        );
+        $this->assertSame('m1', $map[1]['id'] ?? null, 'dialed ids resolve exactly as before');
+        foreach (range(21, 50) as $overflowId) {
+            $this->assertNull(
+                $map[$overflowId],
+                'ids past the cap answer null — the same skip a genuine miss produces'
+            );
+        }
+        $this->assertSame(
+            1,
+            $this->countRecords($logger->records, 'warning', 'per-id metadata fallback hit its per-page cap'),
+            'the overflow is announced once, never silent',
+        );
+        $this->assertSame(
+            19,
+            $this->countRecords($logger->records, 'debug', 'no local item carries this MAL id'),
+            'the per-id miss debug rides only the dialed ids (id 1 hit a row)'
+        );
+    }
+
+    public function testFallbackCapWarningLatchesOncePerWorkerAcrossPages(): void
+    {
+        $logger = new BatchWalkRecordingLogger();
+        $repo = new ItemRepository();
+
+        $plugin = new NoSeamHostBatchWalkSim();
+        $this->makePlugin($plugin, $repo, $logger, []);
+
+        $this->invoke($plugin, 'resolveMediaItemRowsByMalIds', range(1, 50));
+        $this->invoke($plugin, 'resolveMediaItemRowsByMalIds', range(51, 100));
+
+        $this->assertCount(
+            40, // two pages x AniListPlugin::FALLBACK_LOOKUP_MAX_IDS
+            $repo->byMetadataCalls,
+            'the cap is per page: each page may still dial its own bounded batch',
+        );
+        $this->assertSame(
+            1,
+            $this->countRecords($logger->records, 'warning', 'per-id metadata fallback hit its per-page cap'),
+            'the skip is announced once per enable cycle, not once per page',
+        );
+    }
+
+    public function testWalkPageOfFiftyIdsDialsAtMostTheFallbackCap(): void
+    {
+        $logger = new BatchWalkRecordingLogger();
+        $repo = new ItemRepository();
+        for ($i = 1; $i <= 20; $i++) {
+            $repo->rows['m' . $i] = self::row('m' . $i, $i);
+        }
+
+        // A FULL page (SYNC_PAGE_SIZE = 50) of distinct ids: the walk must
+        // stay inside the scan cap for the page.
+        $page1 = [];
+        for ($i = 1; $i <= 50; $i++) {
+            $page1[] = self::entry(1000 + $i, $i);
+        }
+
+        $plugin = new NoSeamHostBatchWalkSim();
+        $this->makePlugin($plugin, $repo, $logger, $page1);
+
+        $this->invoke($plugin, 'syncStatusList', 'testuser', 'CURRENT');
+
+        $this->assertCount(
+            20, // AniListPlugin::FALLBACK_LOOKUP_MAX_IDS
+            $repo->byMetadataCalls,
+            'a full 50-entry walk page never exceeds the per-page scan cap',
+        );
+        $this->assertCount(20, $repo->updateCalls, 'the dialed hits still write through');
+        $this->assertSame(
+            1,
+            $this->countRecords($logger->records, 'warning', 'per-id metadata fallback hit its per-page cap'),
+            'the walk-level overflow is reported, not silent',
+        );
+    }
+
     public function testSetLookupFaultFallsBackToPerIdDials(): void
     {
         $logger = new BatchWalkRecordingLogger();
