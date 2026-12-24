@@ -17,6 +17,16 @@
  * way the "pin left at ^0.54.0 by design" bullet drifted from the ^0.60.0
  * re-pin (6a29ebf) unnoticed.
  *
+ * Extended by S-anilist-034 (anilist-063 + anilist-066): the README
+ * settings table is pinned to plugin.json row by row — every row's
+ * type/required/secret/tier/default must echo the manifest — and the
+ * anilist-063 dialog-relation wording (the manifest carries the one-line
+ * purpose sentences the admin dialog renders; the README carries the full
+ * operator lore) is stated, honoured by both surfaces, and cannot revert
+ * to the old "these descriptions mirror" claim without reddening the
+ * suite. The drift the table's own prose promised to prevent was
+ * otherwise unpinned.
+ *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
  */
@@ -227,5 +237,171 @@ final class AniListManifestTruthTest extends TestCase
                 basename($file) . ' deviates from the composer autoload-dev PSR-4 map; under optimize-autoloader it would be unreachable'
             );
         }
+    }
+
+    // ---------------------------------------------------------------
+    // S-anilist-034 (anilist-063 + anilist-066) — README settings
+    // table vs plugin.json full drift guard
+    // ---------------------------------------------------------------
+
+    /**
+     * @return array<string, array<string, mixed>>
+     */
+    private function pluginJsonSettings(): array
+    {
+        $manifest = json_decode((string) file_get_contents(dirname(__DIR__, 2) . '/plugin.json'), true);
+        $this->assertIsArray($manifest);
+
+        $settings = $manifest['settings'] ?? null;
+        $this->assertIsArray($settings, 'plugin.json must carry a settings section');
+
+        return $settings;
+    }
+
+    /**
+     * Parse every README settings-table row: key => [type, required, secret, tier, default]
+     * with the backtick wrappers already stripped off tier/default.
+     *
+     * @return array<string, array<int, string>>
+     */
+    private function readmeSettingsTableRows(): array
+    {
+        $readme = (string) file_get_contents(dirname(__DIR__, 2) . '/README.md');
+
+        $rows = [];
+        foreach (explode("\n", $readme) as $line) {
+            if (preg_match('/^\| `([a-z_]+)` \|/', $line, $m) !== 1) {
+                continue;
+            }
+
+            $cells = array_map('trim', explode('|', $line));
+            // ['', 0] `key` [1] type [2] required [3] secret [4] `tier` [5] `default` [6] ''
+            $rows[$m[1]] = [$cells[2], $cells[3], $cells[4], trim($cells[5], '`'), trim($cells[6], '`')];
+        }
+
+        $this->assertNotEmpty($rows, 'the README settings table was not parsed at all — row format changed?');
+
+        return $rows;
+    }
+
+    private function renderManifestDefault(mixed $default): string
+    {
+        if ($default === null) {
+            return 'null';
+        }
+
+        if (is_bool($default)) {
+            return $default ? 'true' : 'false';
+        }
+
+        if (is_int($default) || is_float($default)) {
+            return (string) $default;
+        }
+
+        if (is_string($default)) {
+            return '"' . $default . '"';
+        }
+
+        $this->fail('plugin.json carries a default this guard cannot render: ' . get_debug_type($default));
+    }
+
+    public function testEveryReadmeSettingsTableRowMatchesTheManifest(): void
+    {
+        $settings = $this->pluginJsonSettings();
+        $rows = $this->readmeSettingsTableRows();
+
+        $this->assertSame(
+            array_keys($settings),
+            array_keys($rows),
+            'the README settings table and plugin.json.settings no longer cover the same keys in the'
+            . ' same order — a setting was added, renamed or reordered on one surface only (anilist-066)'
+        );
+
+        foreach ($settings as $key => $entry) {
+            $this->assertIsArray($entry, "manifest setting {$key} must be an object");
+
+            [$type, $required, $secret, $tier, $default] = $rows[$key];
+
+            $this->assertSame(
+                (string) ($entry['type'] ?? ''),
+                $type,
+                "README table row `{$key}` type column drifted from plugin.json.settings.{$key}.type"
+            );
+            $this->assertSame(
+                ($entry['required'] ?? false) ? 'Yes' : 'No',
+                $required,
+                "README table row `{$key}` Required column drifted from plugin.json.settings.{$key}.required"
+            );
+            $this->assertSame(
+                ($entry['secret'] ?? false) ? 'Yes' : 'No',
+                $secret,
+                "README table row `{$key}` Secret column drifted from plugin.json.settings.{$key}.secret"
+            );
+            $this->assertSame(
+                (string) ($entry['tier'] ?? ''),
+                $tier,
+                "README table row `{$key}` Tier column drifted from plugin.json.settings.{$key}.tier"
+            );
+            $this->assertSame(
+                $this->renderManifestDefault($entry['default'] ?? null),
+                $default,
+                "README table row `{$key}` Default column drifted from plugin.json.settings.{$key}.default"
+            );
+        }
+    }
+
+    public function testReadmeStatesTheDialogRelationAndTheGuardHonoursIt(): void
+    {
+        $readme = (string) file_get_contents(dirname(__DIR__, 2) . '/README.md');
+        $normalised = (string) preg_replace('/\s+/', ' ', $readme);
+
+        // anilist-063: the table's prose may only claim a relation that holds.
+        // The true relation (fixed by S-026) is "dialog renders only the
+        // one-line purpose sentences; full operator lore lives here" — pin
+        // that statement so it cannot silently revert to the old "these
+        // descriptions mirror the plugin.json descriptions" lie.
+        $this->assertStringContainsString(
+            'the admin dialog renders only the one-line purpose sentences from `plugin.json`;'
+            . ' the full operator lore lives here',
+            $normalised,
+            'the README no longer states the dialog-relation sentence in the pinned form (anilist-063)'
+            . ' — if the relation genuinely changed, update this guard and the sentence in the same commit'
+        );
+        $this->assertStringNotContainsString(
+            'these descriptions mirror',
+            $normalised,
+            'the anilist-063 mirror claim is back — it is untrue: the bullets carry expanded operator'
+            . ' lore, not byte-copies of the manifest descriptions'
+        );
+
+        // The stated relation demands the manifest side really is one-line
+        // purpose sentences — the exact text the admin dialog renders.
+        foreach ($this->pluginJsonSettings() as $key => $entry) {
+            $description = (string) ($entry['description'] ?? '');
+            $this->assertNotSame('', $description, "manifest setting {$key} lost its description");
+            $this->assertStringNotContainsString(
+                "\n",
+                $description,
+                "manifest setting {$key} description is no longer a one-line sentence — the README's"
+                . ' dialog-relation statement would become untrue (anilist-063)'
+            );
+        }
+    }
+
+    public function testEveryManifestSettingHasItsReadmeLoreBullet(): void
+    {
+        $settings = $this->pluginJsonSettings();
+        $readme = (string) file_get_contents(dirname(__DIR__, 2) . '/README.md');
+
+        $count = preg_match_all('/^- \*\*`([a-z_]+)`\*\* — /m', $readme, $hits);
+        $this->assertIsInt($count);
+
+        $this->assertSame(
+            array_keys($settings),
+            $hits[1],
+            'the README per-setting lore bullets and plugin.json.settings no longer cover the same keys'
+            . ' in the same order — the "full operator lore lives here" side of the anilist-063 relation'
+            . ' is only true while every manifest setting has its bullet'
+        );
     }
 }
