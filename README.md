@@ -197,10 +197,14 @@ so "configured" and "connected" are separate facts on screen.
 
 - **Sync gate — open/closed.** The gate is open only when every prerequisite
   holds at once: `enabled` on, `access_token` and `username` both set,
-  `sync_enabled` on. Open arms the periodic sync timer; closed disarms it,
-  and both volatile backlogs are dropped rather than held. The gate is
-  re-read at every tick and at every page of a walk, so a mid-walk close
-  (master switched off, token cleared) ends the walk at its next checkpoint.
+  `sync_enabled` on. Open arms the periodic sync timer; closed disarms it
+  and drops the volatile backlog each chain answers to: the progress
+  write-back queue drops on the full gate, while the enrichment queue
+  answers to its own gate — master settings plus `auto_match` — and never
+  reads `sync_enabled`, so with that sub-toggle alone off, enrichment keeps
+  enqueuing and draining. The gate is re-read at every tick and at every
+  page of a walk, so a mid-walk close (master switched off, token cleared)
+  ends the walk at its next checkpoint.
 - **Auth circuit — `connection_failed`.** Every answered HTTP 401/403 is
   counted, and **three consecutive refused answers trip the circuit** — the
   transport never retries a 401/403, so the streak means three separate
@@ -214,11 +218,15 @@ so "configured" and "connected" are separate facts on screen.
   the UI reported the token's presence and never its verdict. The trip is
   announced **once** at warning level carrying the streak count; there is
   deliberately no per-tick re-announce. **Recovery is operator action
-  only:** a settings save (configure() resets the circuit and the next dial
-  re-proves the connection — a save that did not fix the token simply
-  re-trips after three more answered refusals) or a disable/enable cycle
-  (fresh-cycle reset, re-proves from scratch). The suppression can never
-  strand silently without an operator action being taken.
+  only:** a settings save that actually reaches configure() — configure()
+  resets the circuit and the next dial re-proves the connection, and a save
+  that did not fix the token simply re-trips after three more answered
+  refusals — or a disable/enable cycle (fresh-cycle reset, re-proves from
+  scratch). Today's host persists a save to the database without
+  re-invoking configure(), so there the reset lands on the disable+enable
+  or restart that rewires the plugin; on hosts that hot-apply saves, the
+  save alone is enough. The suppression can never strand silently without
+  an operator action being taken.
 - **Wiring degraded — `wiring_degraded`.** The other way a fully configured
   plugin does nothing. Set when enable-time wiring could not deliver a
   usable `ItemRepository`: the container entry **threw**, or it answered
@@ -382,11 +390,15 @@ Two greps tell you which:
   streak count and ends `…outbound sync is suppressed until the access
   token or plugin settings are updated`. Nothing re-dials the dead token
   while latched, so there is exactly ONE such line per trip — its absence
-  plus a dead sync is not evidence the circuit is fine. Cure: paste a fresh
-  token and save, or just re-save the settings (a settings save is the
-  operator action the latch waits for), or disable + re-enable the plugin.
-  If the token is still refused after that, the circuit re-trips after
-  three more answered refusals and the same line appears again, counted.
+  plus a dead sync is not evidence the circuit is fine. Cure: paste a
+  fresh token and save, then **disable + re-enable the plugin** (or
+  restart the server): the latch clears only when configure() actually
+  runs, and today's host re-invokes configure() at wire/enable time, not
+  on a save — on hosts that hot-apply saves, the save itself is enough.
+  A bare re-save without a re-enable leaves the latch tripped on today's
+  host. If the token is still refused after that, the circuit re-trips
+  after three more answered refusals and the same line appears again,
+  counted.
 - `AniList: enable-time wiring` — wiring degraded: the last enable could
   not obtain a usable `ItemRepository` from the container (the line says
   `degraded — container returned no usable ItemRepository` for a
