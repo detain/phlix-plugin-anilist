@@ -40,15 +40,24 @@ use Psr\Log\NullLogger;
  * + metadata-injection vector; there is deliberately no opt-out.
  *
  * AniList rate-limits at roughly 90 requests/minute and answers a breach with
- * HTTP 429. {@see request()} honours a `Retry-After` header (falling back to
- * exponential backoff) and retries transparently, using a cooperative sleep so
- * the backoff does not block the loop either. A server-supplied delay above
- * {@see self::MAX_BACKOFF_SEC} is not obeyed — AniList's own limit windows are
- * short, so anything longer is a misconfiguration or a hostile header, and
- * waiting it out would stall the resident sync worker (M-ANILIST-09). A delay
+ * HTTP 429. {@see request()} retries 429 transparently ONLY where the retry's
+ * waits actually yield — inside a live coroutine runtime — and the yielding
+ * bound is pure arithmetic: at most {@see self::MAX_RETRIES} retries, every
+ * obeyed delay clamped into [{@see self::MIN_RETRY_AFTER_SEC},
+ * {@see self::MAX_BACKOFF_SEC}] seconds, so worst-case in-request backoff is
+ * 3 x 60 = 180 s of cooperative (yielded, never blocking) wait. A
+ * server-supplied delay above {@see self::MAX_BACKOFF_SEC} is not obeyed —
+ * AniList's own limit windows are short, so anything longer is a
+ * misconfiguration or a hostile header, and waiting it out would park the
+ * resident cooperative worker for its full duration (M-ANILIST-09). A delay
  * below {@see self::MIN_RETRY_AFTER_SEC} is raised to that floor instead of
- * obeyed: a 429 that asks for a zero-delay retry must never produce one
- * (phlix-anilist-008).
+ * obeyed: a 429 that asks for a zero-delay retry must never produce one.
+ * Outside a coroutine runtime the same waits are blocking usleeps on the
+ * thread that owns the worker, so there request() takes no in-transport 429
+ * retry at all: the first 429 raises the typed exception with ZERO backoff
+ * occupancy and the caller's own ladder re-dispatches the item on its next
+ * tick (the plugin's bounded drain requeue, phlix-anilist-011) — the
+ * occupancy half of the phlix-anilist-008 law.
  *
  * @package Phlix\Plugins\Metadata\AniList
  */
@@ -86,7 +95,15 @@ class HttpClient implements HttpClientInterface
      */
     private const TICK_MAX_SEC = 0.05;
 
-    /** Maximum automatic retries on an HTTP 429 response. */
+    /**
+     * Maximum automatic retries on an HTTP 429 response.
+     *
+     * Applies only in a yielding runtime: outside one, request() takes no
+     * in-transport 429 retry at all (phlix-anilist-008 occupancy law). The
+     * worst-case in-request backoff is MAX_RETRIES x MAX_BACKOFF_SEC = 180 s
+     * of cooperative wait — the bound the class docblock states and
+     * AniListHttpClientBackoffTest pins arithmetically.
+     */
     private const MAX_RETRIES = 3;
 
     /** Base backoff (seconds) when the server sends no usable Retry-After. */
@@ -217,7 +234,18 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
-     * Execute an HTTP request with transparent 429 backoff/retry.
+     * Execute an HTTP request with 429 backoff/retry bounded by the regime.
+     *
+     * Inside a yielding (live-coroutine) runtime the retries are transparent:
+     * at most {@see self::MAX_RETRIES} of them, each wait resolved by
+     * {@see self::retryAfterSeconds()} and clamped into
+     * {@see self::MIN_RETRY_AFTER_SEC}..{@see self::MAX_BACKOFF_SEC}, so the
+     * worst-case in-request occupancy is MAX_RETRIES x MAX_BACKOFF_SEC = 180 s
+     * of cooperative (never worker-blocking) wait (phlix-anilist-008).
+     * Outside that runtime every backoff would be a blocking usleep on the
+     * thread that owns the worker, so NO in-transport retry is taken: the
+     * first 429 raises the typed exception with zero backoff occupancy and the
+     * caller's own ladder re-dispatches the item.
      *
      * @param string $method HTTP method
      * @param string $url Request URL
@@ -235,6 +263,12 @@ class HttpClient implements HttpClientInterface
         // reuse this same array, so the backoff loop dispatches identified too.
         $headers['User-Agent'] ??= self::USER_AGENT;
 
+        // The regime is fixed for the whole call — nothing inside this loop
+        // can enter a coroutine — so it is probed once (phlix-anilist-008
+        // occupancy law): only where backoffSleep() provably yields may the
+        // loop spend wall time on in-transport retries.
+        $yields = $this->coroutineRuntimeAvailable();
+
         $attempt = 0;
 
         while (true) {
@@ -242,6 +276,20 @@ class HttpClient implements HttpClientInterface
             $status = $raw['status'];
 
             if ($status === 429) {
+                if ($yields === false) {
+                    // Non-yielding regime: a blocking 1+ s usleep per retry on
+                    // the thread serving the request is exactly the occupancy
+                    // this law retires. Hand the typed 429 to the caller —
+                    // its drain ladder (phlix-anilist-011) re-dispatches on
+                    // its own throttled tick, where the wait is scheduled
+                    // rather than burned.
+                    throw new AniListApiException(
+                        'AniList API rate limited (HTTP 429); no yielding runtime,'
+                        . ' caller ladder re-dispatches',
+                        429,
+                    );
+                }
+
                 if ($attempt >= self::MAX_RETRIES) {
                     throw new AniListApiException(
                         'AniList API rate limit exceeded after ' . self::MAX_RETRIES . ' retries',

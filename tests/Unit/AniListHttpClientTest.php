@@ -242,6 +242,14 @@ final class AniListHttpClientTest extends TestCase
             /** @var list<array<string, string>> */
             public array $capturedHeaders = [];
 
+            protected function coroutineRuntimeAvailable(): bool
+            {
+                // phlix-anilist-008: retries only happen in-transport where
+                // the wait yields; pin that regime so the UA rides all four
+                // dispatches.
+                return true;
+            }
+
             protected function sendOnce(string $method, string $url, array $data, array $headers): array
             {
                 $this->capturedHeaders[] = $headers;

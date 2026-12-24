@@ -19,9 +19,12 @@ use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 
 /**
- * The transport now retries HTTP 429 with a cooperative backoff that honours
- * Retry-After. These tests drive the retry loop through a test double so no
- * real network or real sleep is involved.
+ * The transport retries HTTP 429 with a cooperative backoff that honours
+ * Retry-After — but only where the wait yields (phlix-anilist-008 occupancy
+ * law): the ladder doubles pin the yielding regime, and a dedicated test pins
+ * the non-yielding regime taking zero in-transport retries. These tests drive
+ * the retry loop through a test double so no real network or real sleep is
+ * involved.
  */
 final class AniListHttpClientBackoffTest extends TestCase
 {
@@ -162,11 +165,144 @@ final class AniListHttpClientBackoffTest extends TestCase
         $this->assertSame([2.0, 4.0], $client->blockedWith);
         $this->assertSame(3, $client->sends);
     }
+
+    /**
+     * phlix-anilist-008 (occupancy half): outside a yielding runtime the
+     * retry loop would burn blocking usleeps on the thread serving the
+     * request, so request() takes NO in-transport 429 retry there — the
+     * first 429 raises the typed exception after exactly one send with zero
+     * sleeps, and the caller's ladder re-dispatches the item.
+     */
+    public function test_non_yielding_regime_takes_zero_in_transport_429_retries(): void
+    {
+        $client = new NonYieldingBackoffHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => '1'],
+            ['status' => 429, 'body' => '', 'retry_after' => '1'],
+            ['status' => 429, 'body' => '', 'retry_after' => '1'],
+            ['status' => 429, 'body' => '', 'retry_after' => '1'],
+        ]);
+
+        try {
+            $client->post('https://graphql.anilist.co', ['query' => 'x']);
+            $this->fail('expected the typed 429 hand-off');
+        } catch (AniListApiException $e) {
+            $this->assertSame(429, $e->httpStatus());
+        }
+
+        // One dial, no backoff burned in-request: occupancy is zero.
+        $this->assertSame(1, $client->sends, 'non-yielding regime must not retry in-transport');
+        $this->assertSame([], $client->sleeps, 'non-yielding regime must not sleep in-request');
+    }
+
+    /**
+     * The docblock wall-clock claim is pure arithmetic and this pins it:
+     * worst-case cooperative backoff is MAX_RETRIES retries of at most
+     * MAX_BACKOFF_SEC each. The ladder ceiling (2 x 2^2 = 8 s at the last
+     * attempt) and the obey-path clamp (30 s header raised to nothing,
+     * capped at 60) both land under 3 x 60 = 180 s.
+     */
+    public function test_worst_case_yielding_backoff_occupancy_is_bounded_by_the_stated_arithmetic(): void
+    {
+        $ref = new \ReflectionClass(HttpClient::class);
+        $maxRetries = $ref->getConstant('MAX_RETRIES');
+        $maxBackoff = $ref->getConstant('MAX_BACKOFF_SEC');
+        $ladderDefault = $ref->getConstant('DEFAULT_BACKOFF_SEC');
+        if (!is_int($maxRetries) || !is_float($maxBackoff) || !is_float($ladderDefault)) {
+            self::fail('HttpClient backoff constants changed type — re-derive this pin');
+        }
+        $docblockBound = $maxRetries * $maxBackoff;
+
+        // Header demands 30 s at every attempt: obeyed verbatim (inside the
+        // window), so total occupancy is retries x header.
+        $client = new BackoffProbeHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => '30'],
+            ['status' => 429, 'body' => '', 'retry_after' => '30'],
+            ['status' => 429, 'body' => '', 'retry_after' => '30'],
+            ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+        ]);
+
+        $client->post('https://graphql.anilist.co', ['query' => 'x']);
+
+        $total = array_sum($client->sleeps);
+        $this->assertCount($maxRetries, $client->sleeps);
+        $this->assertLessThanOrEqual(
+            $docblockBound,
+            $total,
+            'aggregate in-request backoff must never exceed MAX_RETRIES x MAX_BACKOFF_SEC'
+        );
+        $this->assertSame(180.0, $docblockBound, 'the docblock states 3 x 60 = 180 s; keep them in step');
+
+        // A header above the ceiling must NOT be obeyed: it takes the ladder,
+        // whose worst rung is DEFAULT_BACKOFF_SEC x 2^(MAX_RETRIES-1).
+        $hammered = new BackoffProbeHttpClient([
+            ['status' => 429, 'body' => '', 'retry_after' => (string) ($maxBackoff + 3600)],
+            ['status' => 429, 'body' => '', 'retry_after' => (string) ($maxBackoff + 3600)],
+            ['status' => 429, 'body' => '', 'retry_after' => (string) ($maxBackoff + 3600)],
+            ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
+        ]);
+
+        $hammered->post('https://graphql.anilist.co', ['query' => 'x']);
+
+        $worstLadderRung = $ladderDefault * (2 ** ($maxRetries - 1));
+        $this->assertLessThanOrEqual(
+            $maxRetries * $worstLadderRung,
+            array_sum($hammered->sleeps),
+            'over-ceiling headers must fall to the ladder, never to their own value'
+        );
+    }
+}
+
+/**
+ * request() takes zero in-transport 429 retries where the runtime cannot
+ * yield: this double pins coroutineRuntimeAvailable() false (the shipped
+ * offline answer anyway) and records any sleep the loop still attempted, so
+ * the refusal is measured, not assumed.
+ */
+final class NonYieldingBackoffHttpClient extends HttpClient
+{
+    /** @var list<float> */
+    public array $sleeps = [];
+
+    public int $sends = 0;
+
+    /** @var list<array{status: int, body: string, retry_after: string|null}> */
+    private array $queue;
+
+    /**
+     * @param list<array{status: int, body: string, retry_after: string|null}> $queue
+     */
+    public function __construct(array $queue)
+    {
+        parent::__construct(new NullLogger());
+        $this->queue = $queue;
+    }
+
+    protected function coroutineRuntimeAvailable(): bool
+    {
+        return false;
+    }
+
+    protected function sendOnce(string $method, string $url, array $data, array $headers): array
+    {
+        $this->sends++;
+        $next = array_shift($this->queue);
+
+        return $next ?? ['status' => 500, 'body' => '', 'retry_after' => null];
+    }
+
+    protected function backoffSleep(float $seconds): void
+    {
+        $this->sleeps[] = $seconds;
+    }
 }
 
 /**
  * Like BackoffProbeHttpClient, but the real backoffSleep() runs: only the
- * bounded blocking primitive is stubbed to record instead of wait.
+ * bounded blocking primitive is stubbed to record instead of wait. The
+ * coroutine gate is pinned open so request() takes the retry path; the
+ * Timer::sleep proof still fails (no Workerman on the test host), so the
+ * routing under test is the real one — yield-gate open, proof false,
+ * bounded blocking primitive.
  */
 final class RealBackoffProbeHttpClient extends HttpClient
 {
@@ -187,6 +323,11 @@ final class RealBackoffProbeHttpClient extends HttpClient
         $this->queue = $queue;
     }
 
+    protected function coroutineRuntimeAvailable(): bool
+    {
+        return true;
+    }
+
     protected function sendOnce(string $method, string $url, array $data, array $headers): array
     {
         $this->sends++;
@@ -204,6 +345,9 @@ final class RealBackoffProbeHttpClient extends HttpClient
 /**
  * HttpClient test double: replaces the real Workerman transport with a queue of
  * canned raw responses and records the backoff intervals instead of sleeping.
+ * Pins the yielding regime open so the in-transport 429 retry loop is the
+ * shipped one (request() skips retries entirely where the runtime does not
+ * yield — see the non-yielding occupancy test).
  */
 final class BackoffProbeHttpClient extends HttpClient
 {
@@ -222,6 +366,11 @@ final class BackoffProbeHttpClient extends HttpClient
     {
         parent::__construct(new NullLogger());
         $this->queue = $queue;
+    }
+
+    protected function coroutineRuntimeAvailable(): bool
+    {
+        return true;
     }
 
     protected function sendOnce(string $method, string $url, array $data, array $headers): array
