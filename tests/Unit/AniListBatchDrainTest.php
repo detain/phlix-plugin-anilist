@@ -16,7 +16,12 @@
  *    exactly once, and a watchlist write reuses the row resolve already
  *    performed instead of re-fetching by id;
  * 6. within a cycle the memo retains the BUILT metadata projection, never a
- *    raw MEDIA_FIELDS row (S-anilist-18 / phlix-anilist-046).
+ *    raw MEDIA_FIELDS row (S-anilist-18 / phlix-anilist-046);
+ * 7. the memo is bounded: past its cap the LEAST-RECENTLY-USED id is evicted,
+ *    reads refresh an entry's rank, and shared-id coalescing onto one memo
+ *    entry holds unchanged under the cap (S-anilist-16 / phlix-anilist-035);
+ * 8. the drain tick takes the queue HEAD page in FIFO order (phlix-anilist-038
+ *    made that slice O(page) — the laws it pins are the same head semantics).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -64,6 +69,18 @@ final class AniListBatchDrainTest extends TestCase
     private function invokePrivate(object $obj, string $method, array $args = []): mixed
     {
         return (new \ReflectionMethod($obj, $method))->invoke($obj, ...$args);
+    }
+
+    /**
+     * The memo's private cap, read from the class so the tests track the
+     * constant instead of hard-coding 2000.
+     */
+    private function memoCap(): int
+    {
+        $cap = (new \ReflectionClass(AniListPlugin::class))->getConstant('LOOKUP_MEMO_CAP');
+        $this->assertTrue(is_int($cap) && $cap > 0, 'LOOKUP_MEMO_CAP is a positive int');
+
+        return $cap;
     }
 
     /**
@@ -304,6 +321,120 @@ final class AniListBatchDrainTest extends TestCase
         $this->assertSame('COMPLETED', $written['anilist_status'] ?? null);
         $this->assertSame(12345, $written['mal_id'] ?? null, 'foreign and identity keys survive');
         $this->assertSame(555, $written['tmdb_id'] ?? null);
+    }
+
+    public function test_the_drain_slice_takes_the_queue_head_page_in_fifo_order(): void
+    {
+        $ids = [];
+        $map = [];
+        for ($i = 1; $i <= AniListApi::MAX_BATCH_IDS + 10; $i++) {
+            $ids[] = 'm' . $i;
+            $map['m' . $i] = $i;
+        }
+        $repo = $this->countingRepo($map);
+        $api = new BatchDrainAnsweringApi();
+        $plugin = $this->makePlugin($repo, $api, new RecordingAniListLogger());
+        $this->queue($plugin, $ids);
+
+        $this->invokePrivate($plugin, 'onDrainTick');
+
+        $this->assertSame(
+            [range(1, AniListApi::MAX_BATCH_IDS)],
+            $api->batchCalls,
+            'one tick dials exactly the head page, in queue order'
+        );
+        $this->assertSame(
+            array_slice($ids, AniListApi::MAX_BATCH_IDS),
+            array_keys($this->getProp($plugin, 'enrichQueue')),
+            'the tail of the backlog keeps its FIFO order for the next tick '
+            . '(phlix-anilist-038: the head slice is taken without array_keys '
+            . 'walking the whole backlog)'
+        );
+    }
+
+    public function test_the_lookup_memo_evicts_beyond_its_cap_in_lru_order(): void
+    {
+        $cap = $this->memoCap();
+        $page = AniListApi::MAX_BATCH_IDS;
+        $total = $cap + 2 * $page;
+        $ids = [];
+        $map = [];
+        for ($i = 1; $i <= $total; $i++) {
+            $ids[] = 'm' . $i;
+            $map['m' . $i] = $i;
+        }
+        $repo = $this->countingRepo($map);
+        $api = new BatchDrainAnsweringApi();
+        $plugin = $this->makePlugin($repo, $api, new RecordingAniListLogger());
+        $this->queue($plugin, $ids);
+
+        // Enough ticks to memoize cap + page answers while the cycle is still
+        // running (the queue still has a page left, so the dry-queue reset has
+        // not fired and what is under test is retention WITHIN the cycle).
+        $ticks = intdiv($cap, $page) + 1;
+        for ($t = 0; $t < $ticks; $t++) {
+            $this->invokePrivate($plugin, 'onDrainTick');
+        }
+
+        $this->assertNotSame([], $this->getProp($plugin, 'enrichQueue'), 'the cycle is still running');
+        $memo = $this->getProp($plugin, 'lookupMemo');
+        $this->assertCount($cap, $memo, 'the memo is held to its cap across a long cycle');
+        $this->assertSame(
+            range($page + 1, $cap + $page),
+            array_keys($memo),
+            'eviction drops the least-recently-used head ids in insertion order (phlix-anilist-035)'
+        );
+    }
+
+    public function test_a_memo_read_refreshes_the_entry_lru_rank(): void
+    {
+        $cap = $this->memoCap();
+        $seed = [];
+        for ($i = 1; $i <= $cap; $i++) {
+            $seed[$i] = ['anilist_id' => 100 + $i, 'mal_id' => $i, 'title_romaji' => 'T' . $i];
+        }
+        $repo = $this->countingRepo(['mX' => $cap + 1]);
+        $api = new BatchDrainAnsweringApi();
+        $plugin = $this->makePlugin($repo, $api, new RecordingAniListLogger());
+        $this->setProp($plugin, 'lookupMemo', $seed);
+
+        // Reading the LRU head through the normal lookup path must not dial and
+        // must move the entry to the tail.
+        $hit = $this->invokePrivate($plugin, 'lookupAniListMetadata', [1]);
+        $this->assertSame($seed[1], $hit, 'a memo hit answers unchanged');
+        $this->assertSame(0, $api->singleLookups, 'a memo hit never re-dials');
+
+        // Called directly (not via onDrainTick): the dry-queue law clears the
+        // memo once the cycle ends, and what is under test is retention while
+        // the cycle still runs. One new answer pushes the memo past the cap.
+        $this->invokePrivate($plugin, 'drainEnrichmentBatch', [['mX']]);
+
+        $memo = $this->getProp($plugin, 'lookupMemo');
+        $this->assertCount($cap, $memo, 'the new entry was paid for by one eviction');
+        $this->assertArrayHasKey(1, $memo, 'the just-read entry survives: reads keep LRU rank');
+        $this->assertArrayNotHasKey(2, $memo, 'the least-recently-used head pays for the new entry');
+        $this->assertSame($cap + 1, array_key_last($memo), 'the new answer sits at the LRU tail');
+    }
+
+    public function test_items_sharing_a_mal_id_coalesce_onto_one_memo_entry(): void
+    {
+        $repo = $this->countingRepo(['m1' => 7, 'm2' => 7]);
+        $api = new BatchDrainAnsweringApi();
+        $plugin = $this->makePlugin($repo, $api, new RecordingAniListLogger());
+
+        // Direct call: the cap must not disturb the established coalescing —
+        // one shared id rides the page once and lands one memo entry.
+        $this->invokePrivate($plugin, 'drainEnrichmentBatch', [['m1', 'm2']]);
+
+        $this->assertSame([[7]], $api->batchCalls, 'the shared id rides the page exactly once');
+        $this->assertSame(
+            ['m1', 'm2'],
+            array_column($repo->updateCalls, 'id'),
+            'both items enriched from the one answer'
+        );
+        $memo = $this->getProp($plugin, 'lookupMemo');
+        $this->assertCount(1, $memo, 'shared ids coalesce onto one memo entry');
+        $this->assertSame(107, $memo[7]['anilist_id'] ?? null);
     }
 }
 

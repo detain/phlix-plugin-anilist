@@ -118,6 +118,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private const MAX_ENRICH_QUEUE = 5000;
 
     /**
+     * Hard cap on the per-cycle mal_id lookup memo (phlix-anilist-035).
+     *
+     * A drain cycle spans thousands of distinct series before the queue runs
+     * dry, and every definitive answer — including the cheap not-found nulls
+     * — is retained for the cycle. The cap bounds that retention: past it the
+     * LEAST-RECENTLY-USED id (the array head) is evicted on each new write,
+     * so the memo keeps the working set of the current drain window instead
+     * of every id the cycle ever resolved.
+     */
+    private const LOOKUP_MEMO_CAP = 2000;
+
+    /**
      * Floor throttle between progress-drain ticks, in seconds. One queued
      * series per tick costs at most three dials (token-account check while
      * unverified, progress probe, save mutation); the shared per-account
@@ -654,6 +666,12 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
      * cycle even though every consumer reads only the capped, scrubbed fields
      * the projection already carries.
      *
+     * Retention is bounded too (phlix-anilist-035): at most
+     * {@see self::LOOKUP_MEMO_CAP} ids, evicted least-recently-used first via
+     * {@see self::rememberLookupMemo()}, so a cycle spanning tens of thousands
+     * of distinct series keeps the working set of the current drain window
+     * instead of every id it ever resolved.
+     *
      * @var array<int, array<string, mixed>|null>
      */
     private array $lookupMemo = [];
@@ -1116,8 +1134,10 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // one-id-per-dial walk crawled a 5000 backlog for ~83 minutes at the
         // budget floor. The slice starts at the queue head, so every
         // starvation and retry law below keeps holding the same head it
-        // held before batching.
-        $batchIds = array_slice(array_keys($this->enrichQueue), 0, AniListApi::MAX_BATCH_IDS);
+        // held before batching. The slice is O(page) (phlix-anilist-038):
+        // array_slice copies the head page FIRST, so array_keys never
+        // materialises the whole backlog's key list on every tick.
+        $batchIds = array_keys(array_slice($this->enrichQueue, 0, AniListApi::MAX_BATCH_IDS, true));
 
         if ($batchIds === []) {
             $this->resetLookupMemo();
@@ -1201,7 +1221,9 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             }
 
             if (array_key_exists($prepared['mal_id'], $this->lookupMemo) === true) {
-                // A definitive answer from this cycle's memo resolves locally.
+                // A definitive answer from this cycle's memo resolves locally;
+                // the read refreshes the entry's LRU rank (phlix-anilist-035).
+                $this->rememberLookupMemo($prepared['mal_id'], $this->lookupMemo[$prepared['mal_id']]);
                 $this->enrichMediaItem($mediaItemId, $prepared['metadata']);
                 $this->popDrainedItem($mediaItemId);
 
@@ -1256,7 +1278,7 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
             // the raw MEDIA_FIELDS row — phlix-anilist-046), an absent one as
             // the not-found it is.
             $entry = $entries[$malId] ?? null;
-            $this->lookupMemo[$malId] = $entry === null ? null : $this->buildMetadataFromEntry($entry);
+            $this->rememberLookupMemo($malId, $entry === null ? null : $this->buildMetadataFromEntry($entry));
 
             foreach ($pending[$malId] as $grouped) {
                 $this->enrichMediaItem($grouped['item'], $grouped['metadata']);
@@ -1760,14 +1782,18 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // array_key_exists (not ??) so a memoized definitive not-found
         // (null) hit still counts.
         if (array_key_exists($externalId, $this->lookupMemo) === true) {
-            return $this->lookupMemo[$externalId];
+            $projection = $this->lookupMemo[$externalId];
+            // The hit refreshes the entry's LRU rank (phlix-anilist-035).
+            $this->rememberLookupMemo($externalId, $projection);
+
+            return $projection;
         }
 
         try {
             $entry = $this->api->getMediaByMalId($externalId);
             $this->noteApiSuccess();
             $projection = $entry === null ? null : $this->buildMetadataFromEntry($entry);
-            $this->lookupMemo[$externalId] = $projection;
+            $this->rememberLookupMemo($externalId, $projection);
 
             return $projection;
         } catch (AniListApiException $e) {
@@ -1820,6 +1846,37 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
     private function resetLookupMemo(): void
     {
         $this->lookupMemo = [];
+    }
+
+    /**
+     * Insert or refresh one lookup-memo entry, holding the memo under its cap.
+     *
+     * PHP arrays keep insertion order, so re-inserting a key moves it to the
+     * tail (most-recently-used) and the head is always the least-recently-used
+     * id. Past {@see self::LOOKUP_MEMO_CAP} the head is evicted on each new
+     * write (phlix-anilist-035): a long drain cycle keeps the working set of
+     * the current window instead of every id it ever resolved. Eviction only
+     * costs a later re-resolve — it never launders a definitive answer into
+     * anything, and the coalescing laws (one dial per shared id, hits never
+     * re-dial) hold unchanged under the cap.
+     *
+     * @param int $malId MyAnimeList ID
+     * @param array<string, mixed>|null $projection The built projection, or
+     *        null for a definitive not-found
+     *
+     * @return void
+     */
+    private function rememberLookupMemo(int $malId, ?array $projection): void
+    {
+        unset($this->lookupMemo[$malId]);
+        $this->lookupMemo[$malId] = $projection;
+
+        if (count($this->lookupMemo) > self::LOOKUP_MEMO_CAP) {
+            $head = array_key_first($this->lookupMemo);
+            if ($head !== null) {
+                unset($this->lookupMemo[$head]);
+            }
+        }
     }
 
     /**
