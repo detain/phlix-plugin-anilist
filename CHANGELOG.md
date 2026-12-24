@@ -84,6 +84,35 @@ ever resolvable through the dev channel (default-branch HEAD pin, version
   (AniListBatchLocalIdTest, 9 tests: one set dial per page, per-distinct-id
   fallback counting, cross-page non-memoisation, carried rows, fault/old-host
   legs, and source pins for the probe + optional-parameter contract).
+- **Release-history forward-correction (2026-11-02): `v0.4.0` is now a
+  published git tag** (anilist-012). The Semver-era disclosure at the head
+  of this file is kept verbatim as history and corrected forward-only,
+  never rewritten: its "the published git tags stop at `v0.2.0`" premise
+  went stale when the owner tag-wave authorization cut annotated tag
+  `v0.4.0` (tag object `a5fdeb0`, tagger date 2026-11-02, peeling to the
+  release-discipline commit `62dad86` of 2026-10-30 — "plugin.json 0.4.0
+  at tag; S440 guard suite + phpstan gate live"). 0.4.0 is therefore
+  resolvable from the phlix-plugins catalog release channel by tag, not
+  only through the dev channel. 0.3.x remains genuinely untagged — the
+  manifest jumped 0.2.0 → 0.3.0 (`7f8bbf7`, 2026-07-20) → 0.4.0
+  (`1ddf29a`, 2026-07-22) inside two days with no 0.3.x release ritual, so
+  no 0.3.x tag will be backfilled. The release-cut decision for the
+  post-v0.4.0 commit stream (bump `plugin.json` / re-tag) is owner work
+  tracked separately (S-anilist-030), not recorded as fact here.
+- **Dependencies re-pin (2026-12-16): `detain/phlix-shared` `^0.54.0` →
+  `^0.60.0` (`6a29ebf`)** (anilist-013) — the estate re-pin wave this file
+  never recorded. The Dependencies bullet above ("pin left at ^0.54.0 by
+  design", PHPStan 2.3.5 / PHPUnit 12.5.45, lock refresh `d7ef02e` at
+  2.3.7 / 12.5.45) was true when written and stays verbatim as history;
+  this row is the forward-only correction. Current tracked-lock posture:
+  `detain/phlix-shared` `v0.60.0`, `phpstan/phpstan` `2.4.0`,
+  `phpunit/phpunit` `12.5.50`; the manifest-truth lock-era pin in
+  `AniListManifestTruthTest` rotated to `v0.60.0` in the same commit.
+  Superseded `^0.52.0`/`^0.54.0` prose above stays as written; the one
+  machine-readable current statement lives on its own line below and is
+  tripwired against `composer.json` by
+  `testTheChangelogStatedSharedPinMatchesComposer`:
+  CHANGELOG-stated pin: `detain/phlix-shared: ^0.60.0`
 
 ### Fixed
 - ANL-2 — single-syncer flock election per tick + 0.7s page-walk pacing (d4dcc45).

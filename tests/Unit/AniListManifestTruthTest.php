@@ -11,6 +11,12 @@
  * client API), and 19 (every test file's namespace complies with the
  * composer.json autoload-dev PSR-4 map).
  *
+ * Extended by S-anilist-029 (anilist-013): a release-side tripwire pinning
+ * the CHANGELOG's one machine-readable statement of the phlix-shared pin
+ * against composer.json, so the prose can never drift from the manifest the
+ * way the "pin left at ^0.54.0 by design" bullet drifted from the ^0.60.0
+ * re-pin (6a29ebf) unnoticed.
+ *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
  */
@@ -122,6 +128,42 @@ final class AniListManifestTruthTest extends TestCase
                 $this->assertSame('v0.60.0', $package['version'] ?? null, 'the tracked lock must carry the estate-current shared era');
             }
         }
+    }
+
+    // ---------------------------------------------------------------
+    // S-anilist-029 (anilist-013) — CHANGELOG-stated shared pin equals composer.json
+    // ---------------------------------------------------------------
+
+    public function testTheChangelogStatedSharedPinMatchesComposer(): void
+    {
+        $changelog = (string) file_get_contents(dirname(__DIR__, 2) . '/CHANGELOG.md');
+
+        // The one machine-readable current statement of the pin; historical
+        // prose (^0.52.0 / ^0.54.0 bullets) stays verbatim and never matches
+        // this exact form.
+        $count = preg_match_all(
+            '/^ *CHANGELOG-stated pin: `detain\/phlix-shared: (\^[^`]+)`$/m',
+            $changelog,
+            $hits
+        );
+
+        $this->assertSame(
+            1,
+            $count,
+            'CHANGELOG.md must carry exactly one `CHANGELOG-stated pin:` line for detain/phlix-shared — the forward-correction entry that owns it'
+        );
+
+        $stated = $hits[1][0];
+        $require = $this->composerJson()['require'] ?? null;
+        if (!is_array($require)) {
+            $this->fail('the composer manifest must carry a require section');
+        }
+
+        $this->assertSame(
+            $require['detain/phlix-shared'] ?? null,
+            $stated,
+            'the CHANGELOG-stated phlix-shared pin has drifted from composer.json — re-pin waves must rotate the CHANGELOG-stated pin line in the same commit (anilist-013 tripwire)'
+        );
     }
 
     // ---------------------------------------------------------------
