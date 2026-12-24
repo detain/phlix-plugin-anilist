@@ -1011,17 +1011,37 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         // the container and report its own honest wiring outcome.
         $this->wiringDegraded = false;
 
-        // Election-lock lifecycle (phlix-anilist-053): the per-tick release
-        // normally unlinks the lock name itself, but a disable that lands
-        // between an acquire and its release — or a crashed walk whose
-        // finally never completed — can leave the name behind. Best-effort
-        // sweep so a disabled plugin holds nothing in the temp dir, and
-        // clearing the fail-open latch lets a later enable cycle re-announce
-        // an election that still cannot run. Unlinking a name a sibling
-        // still flocks only detaches the name from that sibling's live lock
-        // (POSIX inode semantics); the sibling's own release unlink then
-        // no-ops — idempotent, no sync-correctness loss either way.
+        // Election-directory lifecycle (phlix-anilist-053, sweep widened by
+        // S-anilist-015): the per-tick release normally unlinks the lock
+        // name itself, but a disable that lands between an acquire and its
+        // release — or a crashed walk whose finally never completed — can
+        // leave the name behind. Best-effort sweep so a disabled plugin
+        // holds nothing in the temp dir, and clearing the fail-open latch
+        // lets a later enable cycle re-announce an election that still
+        // cannot run. Unlinking a name a sibling still flocks only detaches
+        // the name from that sibling's live lock (POSIX inode semantics);
+        // the sibling's own release unlink then no-ops — idempotent, no
+        // sync-correctness loss either way. The two 0600 state files that
+        // live beside the lock follow the same law: the shared budget slot
+        // ledger and the walk-watermark cursor. A swept slot costs at most
+        // one immediate grant when a later claim recreates the name, and a
+        // swept cursor answers the doubt the cursor reader already knows —
+        // no watermark, full walk. Both paths are null on an unconfigured
+        // install (nothing was ever written under those names), so the
+        // sweep skips them there; the private directory itself stays put —
+        // the sweep removes residue, not the shared base other workers
+        // still key into.
         @unlink($this->syncLockPath());
+        $sweptSlot = $this->budgetSlotPath();
+        if ($sweptSlot !== null) {
+            @unlink($sweptSlot);
+        }
+
+        $sweptCursor = $this->syncCursorPath();
+        if ($sweptCursor !== null) {
+            @unlink($sweptCursor);
+        }
+
         $this->electionFailOpenWarned = false;
     }
 

@@ -1257,6 +1257,122 @@ final class AniListPluginLifecycleTest extends TestCase
             'the gated tick must not rebuild the bearer-token client behind a disabled plugin'
         );
     }
+
+    // ------------------------------------------------------------------
+    // S-anilist-015 (finding anilist-017): the onDisable() sweep widened
+    // from the election lock alone to the whole residue set — the lock plus
+    // the two 0600 state files that live beside it (the shared budget-slot
+    // ledger and the walk-watermark cursor). A disabled plugin holds nothing
+    // in the temp dir. The lock self-unlink pin itself is unchanged and
+    // lives in AniListSyncElectionPacingTest::test_disable_sweeps_lock_residue.
+    // ------------------------------------------------------------------
+
+    /**
+     * Derive one protected path seam as a non-empty string.
+     *
+     * @return non-empty-string
+     */
+    private function pathSeam(AniListPlugin $plugin, string $method): string
+    {
+        $value = $this->invoke($plugin, $method);
+        if (!is_string($value) || $value === '') {
+            $this->fail(sprintf('%s() must return a non-empty string, got %s', $method, get_debug_type($value)));
+        }
+
+        return $value;
+    }
+
+    /**
+     * Plant one state file the way its writer leaves it: 0600 payload.
+     */
+    private function plant(string $path, string $payload): void
+    {
+        $this->assertNotFalse(file_put_contents($path, $payload));
+        $this->assertTrue(chmod($path, 0600), 'the plant must be real, not umask-diluted');
+    }
+
+    private function configuredSweepPlugin(string $dir): AniListPlugin
+    {
+        return new LifecycleSweepScratchPlugin(
+            new AniListSettings(accessToken: 'test-token', username: 'sweep-user', syncEnabled: true),
+            new NullLogger(),
+            $dir,
+        );
+    }
+
+    public function testOnDisableSweepsSlotAndCursorResidueFromElectionDir(): void
+    {
+        $dir = sys_get_temp_dir() . '/anilist-s015-' . bin2hex(random_bytes(6));
+        $this->assertTrue(@mkdir($dir, 0700, true));
+
+        try {
+            $plugin = $this->configuredSweepPlugin($dir);
+            $lock = $this->pathSeam($plugin, 'syncLockPath');
+            $slot = $this->pathSeam($plugin, 'budgetSlotPath');
+            $cursor = $this->pathSeam($plugin, 'syncCursorPath');
+
+            // Residue exactly as a disable-between-acquire-and-release, a
+            // crashed walk, or a stale ledger leaves it: the lock name plus
+            // both 0600 state files present on disk.
+            $this->plant($lock, '');
+            $this->plant($slot, sprintf('%.6F', microtime(true)));
+            $this->plant($cursor, '{"id":"' . str_repeat('0', 64) . '","at":1700000000}');
+            foreach ([$lock, $slot, $cursor] as $planted) {
+                $this->assertFileExists($planted, 'the plant is in place before the sweep');
+            }
+
+            $plugin->onDisable();
+
+            $this->assertFileDoesNotExist($lock, 'the lock name is swept (phlix-anilist-053 law intact)');
+            $this->assertFileDoesNotExist($slot, 'onDisable() sweeps the budget-slot ledger (S-anilist-015)');
+            $this->assertFileDoesNotExist($cursor, 'onDisable() sweeps the walk-watermark cursor (S-anilist-015)');
+            $this->assertSame(
+                [],
+                glob($dir . '/*') ?: [],
+                'a disabled plugin holds NOTHING in the election directory'
+            );
+            $this->assertDirectoryExists($dir, 'the private base itself is shared state — the sweep removes residue, not the directory');
+        } finally {
+            foreach (glob($dir . '/*') ?: [] as $leftover) {
+                @unlink($leftover);
+            }
+
+            @rmdir($dir);
+        }
+    }
+
+    public function testOnDisableSweepSkipsNullStatePathsOnUnconfiguredInstall(): void
+    {
+        $dir = sys_get_temp_dir() . '/anilist-s015-' . bin2hex(random_bytes(6));
+        $this->assertTrue(@mkdir($dir, 0700, true));
+
+        try {
+            // No token, no username: slot and cursor paths are null (nothing
+            // was ever written under those names) — the sweep must skip them
+            // without creating or erroring on anything.
+            $plugin = new LifecycleSweepScratchPlugin(
+                new AniListSettings(accessToken: null, username: '', syncEnabled: true),
+                new NullLogger(),
+                $dir,
+            );
+            $this->assertNull($this->invoke($plugin, 'budgetSlotPath'), 'unconfigured: no ledger name to sweep');
+            $this->assertNull($this->invoke($plugin, 'syncCursorPath'), 'unconfigured: no cursor name to sweep');
+
+            $plugin->onDisable();
+
+            $this->assertSame(
+                [],
+                glob($dir . '/*') ?: [],
+                'the null-path branch sweeps nothing and creates nothing'
+            );
+        } finally {
+            foreach (glob($dir . '/*') ?: [] as $leftover) {
+                @unlink($leftover);
+            }
+
+            @rmdir($dir);
+        }
+    }
 }
 
 /**
@@ -1317,5 +1433,28 @@ final class LifecycleDisarmSpyPlugin extends AniListPlugin
         }
 
         $this->removals[] = $timerId;
+    }
+}
+
+/**
+ * Election-directory pin for the S-anilist-015 disable sweep: the real
+ * path helpers run (lock, budget slot, cursor all derive from settings),
+ * but the election base is a per-test scratch dir so the pins never touch
+ * the shared temp namespace. Same posture as the ElectionScratchSpyPlugin
+ * in AniListSyncElectionPacingTest.
+ */
+final class LifecycleSweepScratchPlugin extends AniListPlugin
+{
+    public function __construct(
+        AniListSettings $settings,
+        \Psr\Log\LoggerInterface $logger,
+        private string $electedDir,
+    ) {
+        parent::__construct($settings, $logger);
+    }
+
+    protected function syncLockDir(): string
+    {
+        return $this->electedDir;
     }
 }
