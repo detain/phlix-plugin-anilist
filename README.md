@@ -22,8 +22,9 @@ library with anime metadata:
   requirement (this leg only): the lookup ships in `phlix-server` commit
   `bfd4af98`, and no server release tag through v1.2.3 carries it. A host
   release that lacks the hook simply skips the write-back entirely: the plugin
-  logs a single warning per worker when the skip first fires (once per host,
-  not once per entry) and stays in that mode until the host ships `bfd4af98`.
+  logs a single warning per worker per enable cycle when the skip first fires
+  (not once per entry; a disable+enable reports afresh) and stays in that mode
+  until the host ships `bfd4af98`.
   Enrichment and progress sync are unaffected.
 - **Episode progress** — tracks which episodes you've completed for each series.
   A progress write fires on a stop event only when every link in the chain holds:
@@ -54,10 +55,12 @@ same way.
 
 ## Requirements
 
-- **PHP 8.3+** with **ext-curl** — required. The default HTTP transport is
-  blocking cURL, which needs ext-curl (declared in `composer.json`).
+- **PHP 8.3+** with **ext-curl** and **ext-mbstring** — required. The default
+  HTTP transport is blocking cURL, which needs ext-curl, and ext-mbstring
+  backs the multibyte-safe scrubbing and truncation of stored text; both are
+  declared in `composer.json`.
 - **Optional async transport:** the cooperative
-  [`Workerman\Http\Client`](https://github.com/workerman-http/client)
+  [`Workerman\Http\Client`](https://github.com/workerman-php/http-client)
   (host-provided by the phlix server runtime) plus **ext-swoole** enables the
   non-blocking path, but only when it is actually safe: the client takes it
   only inside a live Swoole coroutine whose runtime hooks make the 1 ms tick
@@ -161,8 +164,9 @@ descriptions, which are the text the admin dialog renders:
   write-back only): mapping AniList entries back to library items needs a
   `phlix-server` build carrying the metadata reverse-lookup hook (commit
   `bfd4af98`; no release tag through v1.2.3 includes it). On hosts without
-  it the write-back is skipped with one warning logged per worker (not per
-  entry), while episode progress, enrichment and matching keep working.
+  it the write-back is skipped with one warning logged per worker per enable
+  cycle (not per entry), while episode progress, enrichment and matching keep
+  working.
 - **`sync_interval_minutes`** — how often to sync with AniList. Optional;
   default 60. Applies per worker process: each worker arms its own timer,
   but a per-tick `flock()` election lets only one worker per host actually
@@ -289,8 +293,7 @@ at `$(temp)/phlix-anilist-<uid>/phlix-anilist-sync-<sha256(username)>.lock`
   the old lockfile lingers and is **not** covered by it. Nothing ever
   names it again unless the account is reconfigured back, so the
   operator may remove it by hand; it is harmless once no election uses
-  it, and a `PrivateTmp=true` host discards the whole namespace at
-  stop).
+  it).
   A host running with systemd `PrivateTmp=true` keeps the whole
   directory in the unit's private namespace, which the kernel discards at
   stop; on a shared `/tmp` host an emptied `phlix-anilist-<uid>` directory
@@ -298,7 +301,8 @@ at `$(temp)/phlix-anilist-<uid>/phlix-anilist-sync-<sha256(username)>.lock`
 
 ## Uninstall & cleanup
 
-Uninstalling from the admin UI (or `php bin/phlix plugin:uninstall`) removes
+Uninstalling from the admin UI (or
+`php bin/phlix plugin:uninstall phlix-plugin-anilist`) removes
 the plugin's `plugins` row and its `settings_json` — which contains the
 plaintext `access_token`, so deleting the row deletes the stored credential.
 Two classes of data deliberately **survive** an uninstall:
@@ -310,9 +314,10 @@ Two classes of data deliberately **survive** an uninstall:
   them once the plugin is gone, and the plugin never bulk-deletes library
   data. Removing them is a manual, per-item or `UPDATE`-level library
   cleanup decision for the host operator.
-- **The election lock directory itself** (`/tmp/phlix-anilist-<uid>[…]`) —
-  lockfiles self-unlink at release and `onDisable()`, so a clean uninstall
-  leaves at most an empty directory; `PrivateTmp` hosts discard even that.
+- **The election lock directory itself** — the private per-UID directory
+  named in **Election lock** above: lockfiles self-unlink at release and
+  `onDisable()`, so a clean uninstall leaves at most an empty directory,
+  subject to the same `PrivateTmp`/shared-`/tmp` disposition described there.
   If you configured `PHLIX_ANILIST_LOCK_SALT` in an environment file, that
   file is owner-managed and removed by you, not by the plugin.
 
@@ -455,8 +460,8 @@ auditing a missed sync).** Both backlogs live in process memory only:
 - the pending IDs are themselves the queue (a key-set, not a list): an
   item already awaiting enrichment is never enqueued a second time, so a
   repeated library event cannot stack duplicate dials on one item, and
-  each drain pop is O(1) rather than a re-indexing shift (phlix-anilist-
-  047/048). An item enriched and later re-added starts a fresh slot;
+  each drain pop is O(1) rather than a re-indexing shift. An item enriched
+  and later re-added starts a fresh slot;
   an item that still carries an `anilist_id` when its drain turn comes
   skips the network dial entirely (the already-enriched pre-check);
 - a server restart loses everything still queued — nothing converges
@@ -470,16 +475,17 @@ auditing a missed sync).** Both backlogs live in process memory only:
 
 The requeue-on-failure law above covers failures WITHIN a running
 process's lifetime; across restarts and disables, the semantics stay
-best-effort by design (phlix-anilist-049 documents this trade-off
-explicitly rather than leaving it as an accident).
+best-effort by design (the [CHANGELOG](CHANGELOG.md) documents this
+trade-off explicitly rather than leaving it as an accident).
 
 ## Development
 
 ```bash
 composer install
 vendor/bin/phpunit
-vendor/bin/phpstan analyse src --level=9
+vendor/bin/phpstan analyse src tests --level=9
 vendor/bin/phpcs src --standard=PSR12
+vendor/bin/phpcs tests --standard=phpcs-tests.xml
 php scripts/security-audit-check.php
 ```
 
