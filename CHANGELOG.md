@@ -133,6 +133,14 @@ ever resolvable through the dev channel (default-branch HEAD pin, version
   14789 (8.5) assertions, zero deprecations; PHPStan level 9 holds at its
   23 pre-existing findings (identical set on 8.3 and 8.5); PHPCS src+tests and
   the security-audit gate pass on both.
+- PHP 8.5 gate re-verification (r2-1, diff_skeptic): the green claim above was
+  made with `phpunit.xml` set only failOnRisky/failOnWarning, and `8162edb`
+  added the `failOnDeprecation` gate without a saved post-gate log behind its
+  exit-0 claim. Both legs re-run under the committed gate, output saved to
+  `/tmp/px-85-phlix-plugin-anilist/`: PHP 8.5.14 OK (727 tests, 14789
+  assertions), exit 0 (`tests85-postgate.log`); PHP 8.3.38 OK (727 tests,
+  14790 assertions), exit 0 (`tests83-postgate.log`). Zero deprecation lines
+  on either leg; the counts match the pre-gate runs digit for digit.
 - ANL-2 — single-syncer flock election per tick + 0.7s page-walk pacing (d4dcc45).
 - ANL-12/13/14/21 — public-copy accuracy (anime-only wording, per-worker election clause, favourites-count re-word, sentence-case labels) (c7a0160).
 - ANL-20 — one spelling camp (British "favourite", matching the AniList wire vocabulary) across README and AniListApi docblocks; `toggleFavorite()` public name, the `ToggleFavorite` operation label and the `favourites` wire keys are unchanged.
