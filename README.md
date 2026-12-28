@@ -139,6 +139,12 @@ projection (`anilist` namespace, `average_score`), as before.
   HTTP transport is blocking cURL, which needs ext-curl, and ext-mbstring
   backs the multibyte-safe scrubbing and truncation of stored text; both are
   declared in `composer.json`.
+- **ext-sodium** — optional, declared in `composer.json` under `suggest`. It is
+  what at-rest token encryption is built on: the shared
+  `Phlix\Shared\Security\SodiumTokenCipher` probes for it once per use and
+  degrades to "no cipher" (plaintext at rest, warned once per worker) when it
+  is absent, so a sodium-less host runs this plugin exactly as it did before
+  encryption existed. The server runtime ships it.
 - **Optional async transport:** the cooperative
   [`Workerman\Http\Client`](https://github.com/workerman-php/http-client)
   (host-provided by the phlix server runtime) plus **ext-swoole** enables the
@@ -209,6 +215,7 @@ When a configure() does run, the plugin reconciles its live state with it:
 |---|---|---|---|---|---|
 | `enabled` | boolean | No | No | `standard` | `false` |
 | `access_token` | string | No | Yes | `standard` | `null` |
+| `token_encryption_key` | string | No | Yes | `advanced` | `null` |
 | `username` | string | No | No | `standard` | `""` |
 | `sync_enabled` | boolean | No | No | `advanced` | `true` |
 | `sync_interval_minutes` | integer | No | No | `advanced` | `60` |
@@ -242,8 +249,15 @@ sentences from `plugin.json`; the full operator lore lives here:
 - **`access_token`** — personal AniList API access token, pasted in by hand.
   Create one at [anilist.co/settings/developer](https://anilist.co/settings/developer).
   Phlix does **not** run an AniList OAuth flow. Optional; default unset
-  (no AniList feature runs without it). Stored in plaintext at rest — see
-  the note below.
+  (no AniList feature runs without it). Its at-rest form depends on
+  `token_encryption_key` — see the backup warning below.
+- **`token_encryption_key`** — the 32-byte key that lets this plugin read an
+  encrypted `access_token`. Accepts raw 32 bytes, 64-char hex, or base64 of 32
+  bytes; anything else is rejected with a warning and encryption stays off.
+  Optional; default unset, which means plaintext at rest. Changing it orphans
+  every envelope written under the old key, so rotate together with a fresh
+  token paste. Generate one with `sodium_crypto_secretbox_keygen()` — never by
+  hand; the code checks length and encoding, never entropy.
 - **`username`** — your AniList account name. Sync pulls the lists of
   exactly this account, and every AniList feature needs it together with
   the access token: with either unset, nothing runs (enrichment included).
@@ -271,23 +285,57 @@ sentences from `plugin.json`; the full operator lore lives here:
   MyAnimeList id (`mal_id`). Optional; default on. See **Where `mal_id`
   comes from** below for who populates that key.
 
-> **⚠ Backup warning: `access_token` is stored in plaintext at rest.**
+> **⚠ Backup warning: what `access_token` holds at rest depends on `token_encryption_key`.**
 >
-> - The token you paste above is persisted verbatim, unencrypted, in the
->   host's plugin-settings storage (`plugins.settings_json`) and therefore
->   **in every raw database backup and dump** — this plugin does not encrypt
->   it.
-> - It is never returned to the admin UI: the SPA projection carries no token
+> - **Key configured — encryption ON.** A token stored as a `v1:` envelope is
+>   opened at configure() time by the estate's shared libsodium secretbox
+>   cipher (`Phlix\Shared\Security\SodiumTokenCipher` — the same class the
+>   sibling trakt/lastfm plugins and phlix-server use, so the envelope bytes
+>   are interchangeable across them). A raw database backup then holds
+>   ciphertext, not a working bearer credential.
+> - **No key — the default, and the state of every install that predates this
+>   release.** The cipher is strictly opt-in: a token you paste is persisted
+>   verbatim, unencrypted, in the host's plugin-settings storage
+>   (`plugins.settings_json`) and therefore **in every raw database backup and
+>   dump**. Nothing is encrypted behind your back.
+> - **Setting the key does not rewrite what is already stored.** This plugin
+>   has no settings-write seam — the host persists exactly what the admin
+>   submits — so a plaintext paste stays plaintext. To move a live install to
+>   ciphertext at rest, generate a key, save it as `token_encryption_key`,
+>   produce the envelope, and paste **that** into `access_token`:
+>
+>   ```bash
+>   php -r '
+>   $k = sodium_crypto_secretbox_keygen();
+>   $n = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+>   echo "token_encryption_key: ", base64_encode($k), "\n",
+>        "access_token: v1:", base64_encode($n . sodium_crypto_secretbox($argv[1], $n, $k)), "\n";
+>   ' 'PASTE-YOUR-ANILIST-TOKEN'
+>   ```
+>
+>   Both values go through the admin dialog like any other setting, and
+>   `secret: true` masks them there and in logs. The `v1:` marker is what tells
+>   the settings boundary a stored value is one of ours.
+> - **Fail-soft migration.** A stored value WITHOUT the `v1:` marker is legacy
+>   plaintext and passes through unchanged, so turning the cipher on never
+>   locks an existing install out of its own token.
+> - **An envelope that cannot be opened is refused, never replayed.** Wrong key
+>   (a rotation), a foreign key or a corrupt payload fails CLOSED to
+>   `has_token: false` with one warning per save naming the cause — dialing
+>   ciphertext as `Authorization: Bearer …` would answer 401 forever with no
+>   path back.
+> - The token is never returned to the admin UI: the SPA projection carries no token
 >   value — only a `has_token` boolean (a stored credential exists; see
 >   `connection_failed` for live reachability) beside `enabled`, `username`,
 >   `sync_enabled`, `sync_interval_minutes`, `auto_match`,
 >   `connection_failed` and `wiring_degraded`.
-> - The token never appears in logs, but **anyone with read access to the
->   database or its backups holds a working bearer credential**, so protect
->   those accordingly.
-> - Encrypting it at rest — precedent: the sibling trakt plugin's
->   `SodiumTokenCipher`, keyed by its `token_encryption_key` setting — is an
->   open owner decision for this plugin.
+> - The token never appears in logs, and neither does the key: it is read at
+>   the settings boundary to build the cipher and is never projected to the SPA
+>   or to any export shape. **Anyone with read access to the database or its
+>   backups still holds whichever of the two you stored** — a plaintext token,
+>   or a key that opens every envelope beside it — so protecting those backups
+>   remains the operator's job. Encryption at rest raises the bar, it does not
+>   remove it.
 
 ### States
 
@@ -405,7 +453,9 @@ at `$(temp)/phlix-anilist-<uid>/phlix-anilist-sync-<sha256(username)>.lock`
 Uninstalling from the admin UI (or
 `php bin/phlix plugin:uninstall phlix-plugin-anilist`) removes
 the plugin's `plugins` row and its `settings_json` — which contains the
-plaintext `access_token`, so deleting the row deletes the stored credential.
+`access_token` (plaintext, or a `v1:` envelope when encryption is on) and the
+`token_encryption_key` beside it, so deleting the row deletes the stored
+credential either way.
 Three classes of data deliberately **survive** an uninstall:
 
 - **The plugin-namespaced `anilist_*` keys the watchlist write-back stores
@@ -459,8 +509,9 @@ Three classes of data deliberately **survive** an uninstall:
   settings blob to `plugins.settings_json` *before* the plugin ever validates
   it, so the dirty value — control and escape sequences included, by this
   paragraph's own definition of dirty — IS at rest in the database and in
-  every raw backup, exactly where the plaintext-token notice under
-  **Settings** above warns such values live.
+  every raw backup, exactly where the at-rest token notice under
+  **Settings** above warns such values live. The cipher does not sanitize a
+  dirty value either: an envelope is refused at load, never rewritten.
 - What the refusal means is that at load time the plugin drops the value from
   its in-memory projection: it reports `has_token: false` (or an empty
   username) and runs unconfigured — sync stays off — until a clean value
@@ -688,7 +739,7 @@ Terms and environment knobs used in the operator sections above:
 - **bearer token:** the AniList access token sent in the
   `Authorization: Bearer …` header on every API call; AniList checks it to
   identify the account. Anyone holding it can act as that account, which is
-  why the plaintext-at-rest warning above matters.
+  why the at-rest token notice above matters.
 - **election lock:** the per-tick single-syncer lock described in
   **Election lock**; the shared request-budget ledger file lives beside it.
 - **delta watermark:** the saved "how far this account has been synced"

@@ -930,6 +930,17 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface, Metada
      * (phlix-anilist-024). The host calls configure() exactly once per
      * change, which is the once-per-change bound — no process latch.
      *
+     * Handing the WHOLE settings map to that boundary is also what makes
+     * at-rest token custody work (S-anilist-039, anilist-018): the
+     * `token_encryption_key` setting travels in the same document as the
+     * `access_token` it protects, so {@see AniListSettings::fromArray()}
+     * resolves the cipher and opens a stored `v1:` envelope here without this
+     * method knowing anything about crypto. Nothing is decrypted eagerly and
+     * nothing is ever re-persisted: the plugin has no settings-write seam (the
+     * host's PluginLoader::updateSettings owns that leg), which is why a token
+     * the admin pastes lands as plaintext and stays that way until something
+     * writes the envelope form — see the README's backup warning.
+     *
      * A reconfigure also reconciles the periodic sync timer to the new
      * settings through {@see reconcilePeriodicTimer()}: an interval edit
      * re-arms the live timer, a gate that closes disarms it, and a gate that

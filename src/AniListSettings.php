@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Plugins\Metadata\AniList;
 
+use Phlix\Shared\Security\SodiumTokenCipher;
+use Phlix\Shared\Security\TokenCipherInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -23,6 +25,25 @@ use Psr\Log\LoggerInterface;
  * watchlist activity syncs through the single account stored here.
  * Settings are serialized to JSON and stored in the plugins.settings_json
  * column, loaded via Plugin::configure() on enable.
+ *
+ * TOKEN CUSTODY AT REST (finding anilist-018, closed by S-anilist-039): the
+ * stored `access_token` may be a `v1:` envelope written by the estate cipher
+ * SSOT ({@see SodiumTokenCipher} — the same libsodium secretbox format the
+ * sibling trakt/lastfm custody paths and the phlix-server original use; the
+ * envelope bytes are interchangeable across them by design). The key rides
+ * the SAME settings document as the `token_encryption_key` setting, so
+ * {@see self::fromArray()} resolves the cipher and opens the envelope in one
+ * pass: there is no cross-tier resolve order here, and therefore none of the
+ * re-hydrate-after-onEnable dance the trakt plugin needs because its key
+ * arrives from a separate host-config tier.
+ *
+ * A stored value WITHOUT the marker is legacy plaintext and passes through
+ * unchanged, so an install that predates the cipher keeps working until its
+ * operator stores an encrypted value (fail-soft migration). An envelope that
+ * cannot be opened — no key, a rotated key, a corrupt payload — fails CLOSED to
+ * "no token": this boundary never hands a marked envelope downstream as a
+ * bearer credential, because a ciphertext replayed in `Authorization: Bearer …`
+ * answers 401 forever with no path back (the estate's decrypt law).
  *
  * @package Phlix\Plugins\Metadata\AniList
  */
@@ -48,6 +69,19 @@ final class AniListSettings
      * {@see self::isWellFormedToken()}, never a private copy of the pattern.
      */
     private const TOKEN_PATTERN = '/^[\x21-\x7E]+\z/';
+
+    /**
+     * Marker prefix of an at-rest ciphertext envelope.
+     *
+     * Mirrors the frozen `v1:` wire format of the estate cipher SSOT
+     * ({@see SodiumTokenCipher}), which the phlix-server original and the
+     * sibling trakt/lastfm custody paths share byte-for-byte — a value written
+     * by any of them is a value this boundary can open. The SSOT keeps its
+     * prefix private, so this is the read-side mirror: it decides only
+     * "is this stored value one of OURS" (and therefore custody-bound), never
+     * how to open it. A stored value lacking the marker is legacy plaintext.
+     */
+    private const TOKEN_ENVELOPE_PREFIX = 'v1:';
 
     /**
      * Accepted shape for the admin-supplied AniList username: 1-64
@@ -82,6 +116,25 @@ final class AniListSettings
     private const TOKEN_TYPE_WARNING = 'AniList: stored access_token refused at the settings boundary '
         . '(expected a string); nothing is stored and the plugin reports unconfigured '
         . 'until a clean token is saved';
+
+    /**
+     * Custody refusals (S-anilist-039, anilist-018). Like the parse warnings
+     * above these are content-free by law: neither the envelope nor the key
+     * material is ever echoed — only byte counts and the reason.
+     */
+    private const TOKEN_NO_CIPHER_WARNING = 'AniList: stored access_token is a v1 ciphertext envelope but no '
+        . 'usable token_encryption_key is configured (or the PHP sodium extension is unavailable); '
+        . 'the envelope is NOT replayed as a bearer token - nothing is stored and the plugin reports '
+        . 'unconfigured until a key that opens it is saved';
+
+    private const TOKEN_UNOPENABLE_WARNING = 'AniList: stored access_token carries the v1 envelope marker but '
+        . 'failed to decrypt with the configured token_encryption_key (rotated key, foreign key, or corrupt '
+        . 'payload); the envelope is NOT replayed as a bearer token - re-save the token to restore sync';
+
+    private const KEY_UNUSABLE_WARNING = 'AniList: the configured token_encryption_key could not be used for '
+        . 'at-rest token encryption (a usable key decodes to exactly 32 bytes as raw, 64-char hex or base64, and '
+        . 'the shared cipher must be loadable on a PHP with sodium); encryption stays OFF and any v1 envelope '
+        . 'already in storage is refused at the settings boundary';
 
     private const USERNAME_DIRTY_WARNING = 'AniList: stored username refused at the settings boundary '
         . '(dirty paste - a username must be 1-64 printable ASCII characters and must contain '
@@ -191,6 +244,13 @@ final class AniListSettings
      * every forked worker, and its output is what the sync timer is armed
      * from — so the interval bounds are enforced here, in the boot-safe path.
      *
+     * The `access_token` leg is custody-aware (S-anilist-039): a
+     * {@see self::resolveCipher()}-built cipher from the same document opens a
+     * `v1:` envelope before the shape guards see it, and an envelope that
+     * cannot be opened is refused rather than replayed. `token_encryption_key`
+     * is read ONLY there — it never reaches
+     * {@see self::toArray()} or {@see self::toSpaArray()}.
+     *
      * @param array<string, mixed>  $data   Key-value array from settings_json
      * @param LoggerInterface|null  $logger Optional listener for parse-boundary
      *                                      refusals (phlix-anilist-024). The
@@ -210,8 +270,10 @@ final class AniListSettings
      */
     public static function fromArray(array $data, ?LoggerInterface $logger = null): self
     {
+        $cipher = self::resolveCipher($data, $logger);
+
         return new self(
-            accessToken: self::parseToken($data['access_token'] ?? null, $logger),
+            accessToken: self::parseToken($data['access_token'] ?? null, $logger, $cipher),
             username: self::parseUsername($data['username'] ?? null, $logger),
             syncEnabled: is_bool($data['sync_enabled'] ?? null) === true ? $data['sync_enabled'] : true,
             syncIntervalMinutes: self::parseSyncIntervalMinutes($data['sync_interval_minutes'] ?? null),
@@ -294,13 +356,34 @@ final class AniListSettings
      * logger (phlix-anilist-024); a blank/absent value is "no token" by
      * contract and stays silent. The raw value never reaches the log.
      *
-     * @param mixed                $raw    Raw `access_token` candidate
-     * @param LoggerInterface|null $logger Optional refusal listener
+     * A value carrying {@see self::TOKEN_ENVELOPE_PREFIX} is custody-bound:
+     * it is opened through $cipher BEFORE the shape guards run, so an
+     * encrypted token is judged on the plaintext it decrypts to. Two arms fail
+     * CLOSED to "no token" — a marked value with no usable cipher, and a
+     * marked value the cipher cannot open — and neither ever falls through to
+     * the pattern check. That is the whole point of the marker: a `v1:`
+     * envelope is not a credential, and admitting it verbatim would hand
+     * {@see AniListApi} ciphertext to dial as `Authorization: Bearer …`, which
+     * answers 401 forever with no operator path back (the estate decrypt law,
+     * phlix-server finding -043). A value WITHOUT the marker is legacy
+     * plaintext and takes the unchanged pre-S-039 path, so an install that
+     * predates the cipher keeps syncing.
+     *
+     * @param mixed                       $raw    Raw `access_token` candidate
+     * @param LoggerInterface|null        $logger Optional refusal listener
+     * @param TokenCipherInterface|null   $cipher Cipher resolved from the same
+     *                                            settings document by
+     *                                            {@see self::resolveCipher()};
+     *                                            null when no usable key is
+     *                                            configured
      *
      * @return string|null A token that satisfies {@see self::TOKEN_PATTERN}, or null
      */
-    private static function parseToken(mixed $raw, ?LoggerInterface $logger = null): ?string
-    {
+    private static function parseToken(
+        mixed $raw,
+        ?LoggerInterface $logger = null,
+        ?TokenCipherInterface $cipher = null,
+    ): ?string {
         if (is_string($raw) === false) {
             if ($raw !== null && $logger !== null) {
                 $logger->warning(self::TOKEN_TYPE_WARNING, ['type' => get_debug_type($raw)]);
@@ -315,6 +398,15 @@ final class AniListSettings
             return null;
         }
 
+        if (str_starts_with($trimmed, self::TOKEN_ENVELOPE_PREFIX)) {
+            $opened = self::openEnvelope($trimmed, $cipher, $logger);
+            if ($opened === null) {
+                return null;
+            }
+
+            $trimmed = $opened;
+        }
+
         if (self::isWellFormedToken($trimmed) === false) {
             if ($logger !== null) {
                 $logger->warning(self::TOKEN_DIRTY_WARNING, ['bytes' => strlen($trimmed)]);
@@ -324,6 +416,118 @@ final class AniListSettings
         }
 
         return $trimmed;
+    }
+
+    /**
+     * Open a marked ciphertext envelope at the parse boundary.
+     *
+     * The one place this class talks to a cipher, and it has exactly one
+     * permitted outcome shape: the plaintext token, or null after a loud
+     * content-free warning. Never the envelope, never a silent drop.
+     *
+     * @param string                  $envelope Stored value carrying {@see self::TOKEN_ENVELOPE_PREFIX}
+     * @param TokenCipherInterface|null $cipher  Cipher bound to this settings document, if any
+     * @param LoggerInterface|null    $logger   Optional refusal listener
+     *
+     * @return string|null The decrypted token, or null when it cannot be opened
+     */
+    private static function openEnvelope(
+        string $envelope,
+        ?TokenCipherInterface $cipher,
+        ?LoggerInterface $logger,
+    ): ?string {
+        if ($cipher === null) {
+            // The cipher-null arm is the key-rotation-blind boot shape this
+            // estate already knows (PG-126 in trakt's words): storage holds
+            // envelopes, this process has no key. Fail closed, name the cause,
+            // and say what to fix — restoring the key that wrote the row, not
+            // re-pasting a secret the operator may no longer be able to read.
+            if ($logger !== null) {
+                $logger->warning(self::TOKEN_NO_CIPHER_WARNING, ['bytes' => strlen($envelope)]);
+            }
+
+            return null;
+        }
+
+        $opened = $cipher->decrypt($envelope);
+        if (is_string($opened) === false || $opened === '') {
+            if ($logger !== null) {
+                $logger->warning(self::TOKEN_UNOPENABLE_WARNING, ['bytes' => strlen($envelope)]);
+            }
+
+            return null;
+        }
+
+        return $opened;
+    }
+
+    /**
+     * Resolve the at-rest cipher from the settings document itself.
+     *
+     * The AniList key is a plugin setting (`token_encryption_key`), not a host
+     * config tier, so the cipher is always available to the boundary that
+     * needs it — there is no resolve-after-configure ordering to get wrong.
+     * Arms, all of which yield "no cipher" WITHOUT touching the shared class:
+     *  - key absent, null, non-string or blank: nothing was configured, so
+     *    encryption is simply off. This is the steady state of every install
+     *    predating S-039, and it stays SILENT — a plugin that warns on every
+     *    boot of an unconfigured-by-design setting is noise, and the README
+     *    carries the operator-facing posture instead;
+     *  - key present but the shared class is not loadable: the host autoloader
+     *    shadows detain/phlix-shared (anilist-021 measured byte-compatibility
+     *    down to ~0.18), so an older host-provided copy may predate the v0.60.0
+     *    security namespace entirely. A hard call would fatal ~14 forked
+     *    workers at boot; the guard degrades instead;
+     *  - key present but rejected (wrong length/encoding, or no sodium):
+     *    {@see SodiumTokenCipher::fromConfig()} returns null. Its own
+     *    once-per-worker notice is deliberately NOT routed through the plugin
+     *    logger — that latch is process-wide, and this repo's refusal law is
+     *    once-per-change (see {@see self::fromArray()}), so the shared line
+     *    would go missing on every save after the first. {@see
+     *    self::KEY_UNUSABLE_WARNING} replaces it per change.
+     *
+     * @param array<string, mixed>  $data   Key-value array from settings_json
+     * @param LoggerInterface|null  $logger Optional refusal listener
+     *
+     * @return TokenCipherInterface|null The cipher to open envelopes with, or null
+     */
+    private static function resolveCipher(array $data, ?LoggerInterface $logger): ?TokenCipherInterface
+    {
+        $rawKey = $data['token_encryption_key'] ?? null;
+
+        // Passed to the cipher verbatim — a raw 32-byte key may legitimately
+        // carry whitespace bytes, so only the PRESENCE test trims.
+        if (is_string($rawKey) === false || trim($rawKey) === '') {
+            return null;
+        }
+
+        if (class_exists(SodiumTokenCipher::class) === false) {
+            if ($logger !== null) {
+                $logger->warning(self::KEY_UNUSABLE_WARNING, ['reason' => 'shared-cipher-class-unavailable']);
+            }
+
+            return null;
+        }
+
+        // Boot-safety belt: fromConfig() is documented never to throw, but this
+        // boundary runs inside every forked worker at enable time and the class
+        // it calls is host-shadowed, so a vendor surprise degrades to
+        // plaintext-at-rest (loud) rather than crash-looping the host.
+        try {
+            $cipher = SodiumTokenCipher::fromConfig($rawKey, null, null);
+        } catch (\Throwable) {
+            if ($logger !== null) {
+                $logger->warning(self::KEY_UNUSABLE_WARNING, ['reason' => 'cipher-construction-failed']);
+            }
+
+            return null;
+        }
+
+        if ($cipher === null && $logger !== null) {
+            $logger->warning(self::KEY_UNUSABLE_WARNING, ['bytes' => strlen($rawKey)]);
+        }
+
+        return $cipher;
     }
 
     /**

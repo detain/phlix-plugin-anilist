@@ -24,9 +24,18 @@
             "required": false,
             "tier": "standard",
             "label": "Access token",
-            "description": "Paste a personal AniList API access token here — Phlix does not run an AniList OAuth flow. Optional; default unset (no AniList feature runs until it is provided); stored in plaintext at rest, see the plugin README.",
+            "description": "Paste a personal AniList API access token here — Phlix does not run an AniList OAuth flow. Optional; default unset (no AniList feature runs until it is provided); encrypted at rest when token_encryption_key is set, see the plugin README.",
             "link": "https://anilist.co/settings/developer",
             "link_text": "AniList developer settings"
+        },
+        "token_encryption_key": {
+            "type": "string",
+            "default": null,
+            "secret": true,
+            "required": false,
+            "tier": "advanced",
+            "label": "Token encryption key",
+            "description": "32-byte key (raw, 64-char hex, or base64) that encrypts the access token at rest with the estate sodium secretbox cipher; unset leaves tokens in plaintext. Optional; default unset — see the plugin README before changing it."
         },
         "username": {
             "type": "string",
