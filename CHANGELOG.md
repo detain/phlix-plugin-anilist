@@ -14,7 +14,26 @@ phlix-plugins catalog pins release entries by tag with the version read from
 ever resolvable through the dev channel (default-branch HEAD pin, version
 `"dev"`, verified:false) until the owner cuts matching tags.
 
-## [Unreleased] — 0.4.x development line
+## [Unreleased]
+
+## 0.5.0 — 2026-12-28 (plugin.json 0.5.0 at cut; tag pending owner tag-wave)
+
+Release-cut decision recorded (S-anilist-030, owner `go` ruling 2026-12-28):
+the post-`v0.4.0` stream — 130 commits from the `v0.4.0` peel `62dad86` to
+HEAD at cut time; the plan body counted 81 at authoring, the stream kept
+growing — ships as **0.5.0**, not 0.4.1. The stream adds public surface
+(batch lookups `getMediaByMalIds()`/`getMediaByIds()`, the shared per-account
+request-budget ledger, the auth circuit with the `connection_failed` SPA
+projection, watermark delta sync and removal convergence, PHP 8.5 support
+across the estate); under this repo's semver posture that is a minor bump,
+and a patch number would misdescribe it. Forward-correction to the
+Semver-era disclosure at the head of this file: from this cut `plugin.json`
+declares **0.5.0** (the disclosure's "currently declares version 0.4.0"
+stays verbatim as history). `composer.json` carries no version field and is
+unchanged by this cut. The annotated tag `v0.5.0`, its push to origin and
+the phlix-plugins catalog re-pin remain owner release-ritual work (tag-wave
+authorization, as for `v0.4.0`); this section header says "tag pending"
+until that lands.
 
 ### Changed
 - Dependencies: dev toolchain upgraded to PHPUnit ^12.5 (was ^10.0; 343 tests pass unchanged) and PHPStan 2.3.5; `detain/phlix-shared` pin left at ^0.54.0 by design. GitHub Actions were already on current majors (checkout v6, SHA-pinned setup-php). Lock-only refresh (`d7ef02e`, `composer.lock` the sole file moved): PHPStan 2.3.5 → 2.3.7 and PHPUnit 12.5.44 → 12.5.45, both inside the stated constraints.
