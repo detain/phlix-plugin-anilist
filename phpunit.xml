@@ -5,7 +5,15 @@
          colors="true"
          cacheDirectory=".phpunit.cache"
          failOnRisky="true"
-         failOnWarning="true">
+         failOnWarning="true"
+         failOnDeprecation="true"
+         displayDetailsOnTestsThatTriggerDeprecations="true">
+    <!-- failOnDeprecation is the committed gate for the PHP 8.5 cure set
+         (curl_close, setAccessible, DATE_RFC7231, ReflectionNamedType::getName):
+         without it the runner only prints "OK, but there were issues!" and
+         exits 0, so a deprecation regression would stay green on the 8.5 CI
+         leg. displayDetailsOnTestsThatTriggerDeprecations makes a red run
+         name the offending test and deprecation. -->
     <testsuites>
         <testsuite name="Unit">
             <directory>tests</directory>
