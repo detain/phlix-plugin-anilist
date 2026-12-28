@@ -27,6 +27,15 @@
  * suite. The drift the table's own prose promised to prevent was
  * otherwise unpinned.
  *
+ * Extended by S-anilist-038 (anilist-021): the phlix_min_server_version floor
+ * is raised to 1.2.4 — the first server release that can carry the metadata
+ * reverse-lookup hook bfd4af98 (measured 2026-12-28: no tag through v1.2.3
+ * carries it; it is an ancestor of server master, so the next tag >= 1.2.4
+ * does) — and the floor rationale, its README parity, and the decorative
+ * posture of the ^0.60.0 phlix-shared pin are annotated and pinned below, so
+ * a future floor move must move plugin.json, the README and this guard in one
+ * commit instead of drifting silently the way the old 1.2.0 pin did.
+ *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
  */
@@ -418,6 +427,106 @@ final class AniListManifestTruthTest extends TestCase
             'the README per-setting lore bullets and plugin.json.settings no longer cover the same keys'
             . ' in the same order — the "full operator lore lives here" side of the anilist-063 relation'
             . ' is only true while every manifest setting has its bullet'
+        );
+    }
+
+    // ---------------------------------------------------------------
+    // S-anilist-038 (anilist-021) — the server floor and the decorative
+    // shared pin
+    // ---------------------------------------------------------------
+
+    /**
+     * The machine-readable host floor. This is the FIRST server release that
+     * can carry the metadata reverse-lookup hook (phlix-server commit
+     * `bfd4af98`) that the flagship watchlist write-back maps AniList entries
+     * through — measured on server master 2026-12-28:
+     * `git merge-base --is-ancestor bfd4af98 v1.2.3` fails (no release tag
+     * through v1.2.3 carries the hook) while it is an ancestor of HEAD, so the
+     * hook rides the next tag, 1.2.4. The old `1.2.0` pin passed every tagged
+     * host while the write-back leg was inert-by-design on all of them, so the
+     * gate misdescribed what the plugin actually needs. 1.2.4 matches the
+     * sibling trakt/lastfm/opensubtitles floors, raised for the same
+     * unreleased-capability posture.
+     *
+     * The host enforces the floor at install time (the plugin loader's
+     * `satisfiesServerVersion()` compares this pin against
+     * `Phlix\Common\Version::STRING`, which released servers report as
+     * `1.2.3`), so installs of this manifest are honestly refused on every
+     * tagged host until a >= 1.2.4 server ships. That is the true state of the
+     * dependency, not a bug in the version check — understating the floor to
+     * make install "work" would just move the failure into a silent
+     * write-back skip.
+     *
+     * Tripwire discipline: any floor change moves plugin.json, the README
+     * "## Requirements" server-floor bullet and this guard in the same commit;
+     * the parity test below reddens otherwise.
+     */
+    public function testTheServerFloorIsTheFirstTaggedHostCarryingTheLookupHook(): void
+    {
+        $manifest = json_decode((string) file_get_contents(dirname(__DIR__, 2) . '/plugin.json'), true);
+        $this->assertIsArray($manifest);
+
+        $this->assertSame(
+            '1.2.4',
+            $manifest['phlix_min_server_version'] ?? null,
+            'phlix_min_server_version moved. Per anilist-021 this is the floor that carries the'
+            . ' metadata reverse-lookup hook (server commit bfd4af98 — in no released tag through'
+            . ' v1.2.3, so it rides >= 1.2.4) the watchlist write-back needs. Raise it only to the'
+            . ' first server tag that actually carries bfd4af98, moving plugin.json, the README'
+            . ' Requirements bullet and this guard in the same commit.'
+        );
+    }
+
+    public function testTheReadmeRequirementsBulletMatchesTheManifestFloor(): void
+    {
+        $manifest = json_decode((string) file_get_contents(dirname(__DIR__, 2) . '/plugin.json'), true);
+        $this->assertIsArray($manifest);
+        $floor = (string) ($manifest['phlix_min_server_version'] ?? '');
+        $this->assertNotSame('', $floor, 'plugin.json lost its phlix_min_server_version');
+
+        $readme = (string) file_get_contents(dirname(__DIR__, 2) . '/README.md');
+
+        $this->assertMatchesRegularExpression(
+            '/\*\*Phlix server ' . preg_quote($floor, '/') . ' or newer\*\*/',
+            $readme,
+            'the README "## Requirements" server-floor bullet no longer states the manifest floor'
+            . ' (' . $floor . ') verbatim — the anilist-021 floor has drifted between the two surfaces;'
+            . ' move the bullet and this guard with plugin.json in one commit'
+        );
+    }
+
+    /**
+     * The `detain/phlix-shared: ^0.60.0` require is DECORATIVE, not the true
+     * compatibility envelope. At runtime the host autoloader shadows the
+     * composer-installed phlix-shared with the server's own copy, so the
+     * caret never binds what actually loads; reviewers measured byte-
+     * compatibility of this plugin's shared-type usage down to roughly the
+     * 0.18 line, so the declared ^0.60.0 overstates the floor in one direction
+     * while the host-shadow makes it moot in the other. It is kept at
+     * estate-current (^0.60.0, locked v0.60.0 — see the caret-trap test above)
+     * so a standalone composer resolve still gets a modern copy; the pin is
+     * annotated here so the misdescription is recorded rather than silently
+     * load-bearing. The real machine-readable gate is the server floor above.
+     */
+    public function testTheSharedPinIsDecorativeAndAnnotated(): void
+    {
+        $require = $this->composerJson()['require'] ?? null;
+        $this->assertIsArray($require);
+
+        $this->assertSame(
+            '^0.60.0',
+            $require['detain/phlix-shared'] ?? null,
+            'the decorative shared pin moved off ^0.60.0; it is host-shadowed at runtime (anilist-021)'
+            . ' — a re-pin must rotate the CHANGELOG-stated pin tripwire (anilist-013) and the lock too'
+        );
+
+        // The pin is decorative: the manifest-truth file must SAY so, so a
+        // reader never mistakes the composer constraint for the compat envelope.
+        $self = (string) file_get_contents(__DIR__ . '/AniListManifestTruthTest.php');
+        $this->assertStringContainsString(
+            'DECORATIVE',
+            $self,
+            'the shared-pin posture annotation (anilist-021) was dropped from the manifest-truth test'
         );
     }
 }

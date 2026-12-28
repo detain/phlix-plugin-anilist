@@ -1,7 +1,7 @@
 {
     "name": "phlix-plugin-anilist",
     "version": "0.5.0",
-    "phlix_min_server_version": "1.2.0",
+    "phlix_min_server_version": "1.2.4",
     "type": "metadata-provider",
     "entry": "Phlix\\Plugins\\Metadata\\AniList\\AniListPlugin",
     "events": [

@@ -20,11 +20,14 @@ library with anime metadata:
   through the host repository's metadata lookup (`mal_id`), and the synced
   AniList fields are written authoritatively for their own namespace. Host
   requirement (this leg only): the lookup ships in `phlix-server` commit
-  `bfd4af98`, and no server release tag through v1.2.3 carries it. A host
-  release that lacks the hook simply skips the write-back entirely: the plugin
-  logs a single warning per worker per enable cycle when the skip first fires
-  (not once per entry; a disable+enable reports afresh) and stays in that mode
-  until the host ships `bfd4af98`.
+  `bfd4af98`, and no server release tag through v1.2.3 carries it — so the
+  manifest floor (`phlix_min_server_version`) is **1.2.4**, the first server
+  release that can carry the hook, and the host refuses installs below it
+  (see **Requirements** below). If the hook is nonetheless absent at runtime
+  — a build whose self-reported version outruns its code — the write-back is
+  skipped entirely: the plugin logs a single warning per worker per enable
+  cycle when the skip first fires (not once per entry; a disable+enable
+  reports afresh) and stays in that mode until the hook answers.
   Enrichment and progress sync are unaffected.
 - **Episode progress** — tracks which episodes you've completed for each series.
   A progress write fires on a stop event only when every link in the chain holds:
@@ -119,6 +122,19 @@ projection (`anilist` namespace, `average_score`), as before.
 
 ## Requirements
 
+- **Phlix server 1.2.4 or newer** — the machine-readable floor in `plugin.json`
+  (`phlix_min_server_version`). The newest host capability a leg of this plugin
+  depends on is the metadata reverse-lookup hook `ItemRepository::findByMetadataField`
+  (phlix-server commit `bfd4af98`, the watchlist write-back's item mapping): no
+  server release tag through v1.2.3 carries it, and it is an ancestor of current
+  server master, so the first release that can carry it is the next tag — 1.2.4,
+  the same floor the sibling trakt/lastfm/opensubtitles manifests ride. The host
+  enforces the floor at install time (`PluginLoader::satisfiesServerVersion()`
+  against `Phlix\Common\Version::STRING`; released servers report `1.2.3`), so
+  installs of this manifest are refused on every tagged host until a >= 1.2.4
+  server ships — the honest state of the dependency, not a bug in the version
+  check. The runtime skip described in **Overview** stays as belt-and-braces for
+  a build whose self-reported version outruns its code.
 - **PHP 8.3+** with **ext-curl** and **ext-mbstring** — required. The default
   HTTP transport is blocking cURL, which needs ext-curl, and ext-mbstring
   backs the multibyte-safe scrubbing and truncation of stored text; both are
