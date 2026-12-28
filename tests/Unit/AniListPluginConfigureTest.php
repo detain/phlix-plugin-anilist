@@ -85,7 +85,6 @@ final class AniListPluginConfigureTest extends TestCase
             }
 
             $prop = $class->getProperty($name);
-            $prop->setAccessible(true);
 
             return $prop;
         }

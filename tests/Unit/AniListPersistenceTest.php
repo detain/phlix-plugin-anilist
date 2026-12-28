@@ -124,7 +124,6 @@ final class AniListPersistenceTest extends TestCase
             }
 
             $prop = $class->getProperty($name);
-            $prop->setAccessible(true);
 
             return $prop;
         }
@@ -135,7 +134,6 @@ final class AniListPersistenceTest extends TestCase
     private function invoke(object $obj, string $method, mixed ...$args): mixed
     {
         $m = new \ReflectionMethod($obj, $method);
-        $m->setAccessible(true);
 
         return $m->invoke($obj, ...$args);
     }

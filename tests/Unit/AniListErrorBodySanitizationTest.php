@@ -290,16 +290,12 @@ final class AniListErrorBodySanitizationTest extends TestCase
             }
         };
         $p = new \ReflectionProperty(AniListPlugin::class, 'settings');
-        $p->setAccessible(true);
         $p->setValue($plugin, $settings);
         $p = new \ReflectionProperty(AniListPlugin::class, 'enabled');
-        $p->setAccessible(true);
         $p->setValue($plugin, true);
         $p = new \ReflectionProperty(AniListPlugin::class, 'api');
-        $p->setAccessible(true);
         $p->setValue($plugin, $api);
         $p = new \ReflectionProperty(AniListPlugin::class, 'logger');
-        $p->setAccessible(true);
         $p->setValue($plugin, $logger ?? new NullLogger());
 
         return [$plugin, $http];
@@ -325,7 +321,6 @@ final class AniListErrorBodySanitizationTest extends TestCase
         [$plugin, $http] = $this->pluginWithPages([1 => $this->fullPage(50), 2 => $this->fullPage(2)]);
 
         $m = new \ReflectionMethod($plugin, 'syncStatusList');
-        $m->setAccessible(true);
         $m->invoke($plugin, 'testuser', 'CURRENT');
 
         $this->assertSame([1, 2], $http->pagesRequested, 'a full page must be followed by the next page');
@@ -336,7 +331,6 @@ final class AniListErrorBodySanitizationTest extends TestCase
         [$plugin, $http] = $this->pluginWithPages([1 => $this->fullPage(50), 2 => $this->fullPage(50), 3 => []]);
 
         $m = new \ReflectionMethod($plugin, 'syncStatusList');
-        $m->setAccessible(true);
         $m->invoke($plugin, 'testuser', 'CURRENT');
 
         $this->assertSame([1, 2, 3], $http->pagesRequested);
@@ -362,7 +356,6 @@ final class AniListErrorBodySanitizationTest extends TestCase
         [$plugin, $http] = $this->pluginWithPages($pages, $logger);
 
         $m = new \ReflectionMethod($plugin, 'syncStatusList');
-        $m->setAccessible(true);
         $m->invoke($plugin, 'testuser', 'CURRENT');
 
         $this->assertCount($cap, $http->pagesRequested, 'pagination must stop at the documented cap');
@@ -391,7 +384,6 @@ final class AniListErrorBodySanitizationTest extends TestCase
         [$plugin, $http] = $this->pluginWithPages([1 => []]);
 
         $m = new \ReflectionMethod($plugin, 'syncStatusList');
-        $m->setAccessible(true);
         $m->invoke($plugin, 'testuser', 'CURRENT');
 
         $this->assertCount(1, $http->queries);
@@ -433,17 +425,13 @@ final class AniListErrorBodySanitizationTest extends TestCase
             }
         };
         $p = new \ReflectionProperty(AniListPlugin::class, 'enabled');
-        $p->setAccessible(true);
         $p->setValue($plugin, true);
         $p = new \ReflectionProperty(AniListPlugin::class, 'itemRepository');
-        $p->setAccessible(true);
         $p->setValue($plugin, $repo);
         $p = new \ReflectionProperty(AniListPlugin::class, 'enrichQueue');
-        $p->setAccessible(true);
         $p->setValue($plugin, ['m1' => true, 'm2' => true]);
 
         $m = new \ReflectionMethod($plugin, 'onDrainTick');
-        $m->setAccessible(true);
         $m->invoke($plugin); // must not throw
 
         $this->assertTrue(
@@ -459,7 +447,6 @@ final class AniListErrorBodySanitizationTest extends TestCase
         );
 
         $attempts = new \ReflectionProperty(AniListPlugin::class, 'enrichAttempts');
-        $attempts->setAccessible(true);
         $this->assertSame(
             ['m1' => 1],
             $attempts->getValue($plugin),

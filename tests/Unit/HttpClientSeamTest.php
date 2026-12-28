@@ -122,7 +122,6 @@ final class HttpClientSeamTest extends TestCase
         };
 
         $tickMethod = new \ReflectionMethod(HttpClient::class, 'tick');
-        $tickMethod->setAccessible(true);
         $this->assertNull(
             $tickMethod->invoke($client),
             'the default tick() must run to completion and return void'

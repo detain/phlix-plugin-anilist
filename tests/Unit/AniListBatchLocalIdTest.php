@@ -105,14 +105,12 @@ final class AniListBatchLocalIdTest extends TestCase
     private function setProp(object $obj, string $name, mixed $value): void
     {
         $prop = new \ReflectionProperty(AniListPlugin::class, $name);
-        $prop->setAccessible(true);
         $prop->setValue($obj, $value);
     }
 
     private function invoke(object $obj, string $method, mixed ...$args): mixed
     {
         $m = new \ReflectionMethod(AniListPlugin::class, $method);
-        $m->setAccessible(true);
 
         return $m->invoke($obj, ...$args);
     }

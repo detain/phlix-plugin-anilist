@@ -382,7 +382,6 @@ final class AniListSyncProgressTest extends TestCase
     private function invokePrivate(object $object, string $method, array $args = []): mixed
     {
         $ref = new \ReflectionMethod($object, $method);
-        $ref->setAccessible(true);
 
         return $ref->invoke($object, ...$args);
     }

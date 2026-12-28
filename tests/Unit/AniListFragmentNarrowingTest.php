@@ -55,11 +55,9 @@ final class AniListFragmentNarrowingTest extends TestCase
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
         $prop = $pluginClass->getProperty('logger');
-        $prop->setAccessible(true);
         $prop->setValue($plugin, new NullLogger());
 
         $method = new \ReflectionMethod($plugin, 'buildMetadataFromEntry');
-        $method->setAccessible(true);
 
         /** @var array<string, mixed> */
         return $method->invoke($plugin, $entry);
@@ -121,7 +119,6 @@ final class AniListFragmentNarrowingTest extends TestCase
     public function testFragmentReaderNarrowsDirectly(): void
     {
         $method = new \ReflectionMethod(AniListPlugin::class, 'fragment');
-        $method->setAccessible(true);
 
         $this->assertSame([], $method->invoke(null, 'scalar'));
         $this->assertSame([], $method->invoke(null, null));

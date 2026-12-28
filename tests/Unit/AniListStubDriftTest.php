@@ -153,15 +153,16 @@ final class AniListStubDriftTest extends TestCase
 
         $runtimeMethods = [];
         foreach ($reflection->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+            $declaringClass = $method->getDeclaringClass()->getName();
             $params = array_map(
                 static fn (ReflectionParameter $parameter): string => $parameter->getName()
-                    . ':' . self::runtimeTypeName($parameter->getType()),
+                    . ':' . self::runtimeTypeName($parameter->getType(), $declaringClass),
                 $method->getParameters(),
             );
 
             $runtimeMethods[$method->getName()] = [
                 'params' => $params,
-                'return' => self::runtimeTypeName($method->getReturnType()),
+                'return' => self::runtimeTypeName($method->getReturnType(), $declaringClass),
             ];
         }
 
@@ -169,7 +170,8 @@ final class AniListStubDriftTest extends TestCase
 
         $runtimeProperties = [];
         foreach ($reflection->getProperties(ReflectionProperty::IS_PUBLIC) as $property) {
-            $runtimeProperties[] = $property->getName() . ':' . self::runtimeTypeName($property->getType());
+            $runtimeProperties[] = $property->getName()
+                . ':' . self::runtimeTypeName($property->getType(), $property->getDeclaringClass()->getName());
         }
 
         sort($runtimeProperties);
@@ -288,8 +290,15 @@ final class AniListStubDriftTest extends TestCase
 
     /**
      * Native type name as runtime reflection reports it, nullable-wrapped.
+     *
+     * PHP 8.5 changed ReflectionNamedType::getName() for a declared `self`
+     * type: it now reports the declaring class name where 8.3 and 8.4 report
+     * the literal 'self' (`static` and `parent` are unaffected). The mirror
+     * files are parsed from source and carry the literal declaration, so a
+     * type naming the declaring class is normalized back to 'self' — the
+     * same shape on every supported runtime.
      */
-    private static function runtimeTypeName(?ReflectionType $type): string
+    private static function runtimeTypeName(?ReflectionType $type, string $declaringClass = ''): string
     {
         if ($type === null) {
             return '';
@@ -301,6 +310,10 @@ final class AniListStubDriftTest extends TestCase
         }
 
         $name = ltrim($type->getName(), '\\');
+
+        if ($declaringClass !== '' && strcasecmp($name, ltrim($declaringClass, '\\')) === 0) {
+            return 'self';
+        }
 
         if ($name === 'self' || $name === 'static' || $name === 'parent') {
             return $name;

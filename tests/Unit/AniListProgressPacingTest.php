@@ -97,14 +97,12 @@ final class AniListProgressPacingTest extends TestCase
     private function setProp(object $obj, string $name, mixed $value): void
     {
         $prop = new \ReflectionProperty(AniListPlugin::class, $name);
-        $prop->setAccessible(true);
         $prop->setValue($obj, $value);
     }
 
     private function getProp(object $obj, string $name): mixed
     {
         $prop = new \ReflectionProperty(AniListPlugin::class, $name);
-        $prop->setAccessible(true);
 
         return $prop->getValue($obj);
     }
@@ -144,7 +142,6 @@ final class AniListProgressPacingTest extends TestCase
     private function invokePrivate(object $obj, string $name, mixed ...$args): mixed
     {
         $method = new \ReflectionMethod(AniListPlugin::class, $name);
-        $method->setAccessible(true);
 
         return $method->invoke($obj, ...$args);
     }

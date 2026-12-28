@@ -516,8 +516,11 @@ final class AniListHttpClientBackoffTest extends TestCase
      */
     public function test_an_http_date_retry_after_above_the_ceiling_abandons_too(): void
     {
+        // DATE_RFC7231 is deprecated since PHP 8.5 (the format always means
+        // GMT regardless of the active timezone); the literal build below is
+        // byte-identical to gmdate(DATE_RFC7231, $ts).
         $client = new BackoffProbeHttpClient([
-            ['status' => 429, 'body' => '', 'retry_after' => gmdate(DATE_RFC7231, time() + 3600)],
+            ['status' => 429, 'body' => '', 'retry_after' => gmdate('D, d M Y H:i:s', time() + 3600) . ' GMT'],
             ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
         ]);
 
@@ -542,7 +545,7 @@ final class AniListHttpClientBackoffTest extends TestCase
     public function test_an_http_date_retry_after_inside_the_window_is_resolved_and_obeyed(): void
     {
         $client = new BackoffProbeHttpClient([
-            ['status' => 429, 'body' => '', 'retry_after' => gmdate(DATE_RFC7231, time() + 30)],
+            ['status' => 429, 'body' => '', 'retry_after' => gmdate('D, d M Y H:i:s', time() + 30) . ' GMT'],
             ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
         ]);
 
@@ -563,7 +566,7 @@ final class AniListHttpClientBackoffTest extends TestCase
     {
         $client = new BackoffProbeHttpClient([
             ['status' => 429, 'body' => '', 'retry_after' => 'not-a-date'],
-            ['status' => 429, 'body' => '', 'retry_after' => gmdate(DATE_RFC7231, time() - 100)],
+            ['status' => 429, 'body' => '', 'retry_after' => gmdate('D, d M Y H:i:s', time() - 100) . ' GMT'],
             ['status' => 200, 'body' => '{"data":{}}', 'retry_after' => null],
         ]);
 

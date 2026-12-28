@@ -227,7 +227,6 @@ final class AniListLogScrubTest extends TestCase
     private static function invokeStatic(string $method, mixed ...$args): mixed
     {
         $ref = new \ReflectionMethod(AniListPlugin::class, $method);
-        $ref->setAccessible(true);
 
         return $ref->invoke(null, ...$args);
     }

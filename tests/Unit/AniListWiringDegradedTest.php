@@ -81,7 +81,6 @@ final class AniListWiringDegradedTest extends TestCase
         if ($prop === null) {
             throw new \RuntimeException("Property {$name} not found on " . $obj::class);
         }
-        $prop->setAccessible(true);
         $prop->setValue($obj, $value);
     }
 
@@ -98,7 +97,6 @@ final class AniListWiringDegradedTest extends TestCase
         if ($prop === null) {
             throw new \RuntimeException("Property {$name} not found on " . $obj::class);
         }
-        $prop->setAccessible(true);
 
         return $prop->getValue($obj);
     }

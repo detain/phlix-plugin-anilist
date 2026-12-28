@@ -156,7 +156,6 @@ final class AniListHttpClientAdditionalTest extends TestCase
         // Using reflection to test private method
         $ref = new \ReflectionClass($client);
         $method = $ref->getMethod('retryAfterSeconds');
-        $method->setAccessible(true);
 
         // Test with valid numeric Retry-After
         $result = $method->invoke($client, '10', 0);

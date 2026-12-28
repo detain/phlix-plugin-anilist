@@ -72,7 +72,6 @@ final class AniListPluginOnEnableTest extends TestCase
         if ($prop === null) {
             throw new \RuntimeException("Property {$name} not found on " . $obj::class);
         }
-        $prop->setAccessible(true);
         $prop->setValue($obj, $value);
     }
 
@@ -89,7 +88,6 @@ final class AniListPluginOnEnableTest extends TestCase
         if ($prop === null) {
             throw new \RuntimeException("Property {$name} not found on " . $obj::class);
         }
-        $prop->setAccessible(true);
 
         return $prop->getValue($obj);
     }
@@ -97,7 +95,6 @@ final class AniListPluginOnEnableTest extends TestCase
     private function invoke(object $obj, string $method, mixed ...$args): mixed
     {
         $m = new \ReflectionMethod($obj, $method);
-        $m->setAccessible(true);
 
         return $m->invoke($obj, ...$args);
     }

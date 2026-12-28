@@ -289,22 +289,23 @@ class HttpClient implements HttpClientInterface
     }
 
     /**
-     * Close the resident cURL handle on the way out (phlix-anilist-037).
+     * Release the resident cURL handle on the way out (phlix-anilist-037).
      *
      * Reuse means the handle outlives any single request, so its lifetime now
-     * needs an owner: the client closes it once, at destruction, instead of
+     * needs an owner: the client releases it once, at destruction, instead of
      * leaking a live handle (and with it its cached connection, session IDs
-     * and DNS answers) for the rest of the resident worker's life. Nulling
-     * the property in the same breath keeps a destructor that runs during
-     * shutdown — or one driven twice by a test — from ever handing a closed
-     * handle back to the transport; the next dial simply builds a fresh one.
+     * and DNS answers) for the rest of the resident worker's life. A
+     * CurlHandle is an object since PHP 8.0 and frees itself when the last
+     * reference goes, so dropping the property IS the close — the curl_close
+     * function is
+     * a deprecated no-op (8.5). Nulling the property keeps a destructor that
+     * runs during shutdown — or one driven twice by a test — from ever
+     * handing the same handle back to the transport; the next dial simply
+     * builds a fresh one.
      */
     public function __destruct()
     {
-        if ($this->curlHandle instanceof \CurlHandle) {
-            curl_close($this->curlHandle);
-            $this->curlHandle = null;
-        }
+        $this->curlHandle = null;
 
         $this->curlHandleBusy = false;
     }
@@ -1069,7 +1070,9 @@ class HttpClient implements HttpClientInterface
      * The resident handle goes back to libcurl defaults and stays alive for
      * the next dial — a parked handle must never hold the last caller's
      * bearer token, POST body or dial target — while a throwaway concurrent
-     * handle is closed, because nothing else owns it.
+     * handle is released, because nothing else owns it: a CurlHandle is an
+     * object since PHP 8.0 and frees itself when this method's caller drops
+     * the last reference (the curl_close function is a deprecated no-op since 8.5).
      *
      * @param \CurlHandle $handle  The handle this dial checked out
      * @param bool        $resident Whether it is the client's resident one
@@ -1083,8 +1086,6 @@ class HttpClient implements HttpClientInterface
 
             return;
         }
-
-        curl_close($handle);
     }
 
     /**

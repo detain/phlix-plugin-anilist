@@ -115,6 +115,24 @@ ever resolvable through the dev channel (default-branch HEAD pin, version
   CHANGELOG-stated pin: `detain/phlix-shared: ^0.60.0`
 
 ### Fixed
+- PHP 8.5 compatibility (estate upgrade wave, owner directive 2026-12-27): the
+  manifest already told the truth (`require.php` `>=8.3`, no `config.platform`
+  pin, PHPUnit `^12.5`) and the lock resolves on 8.5 unchanged, so no manifest
+  moved. Runtime cures: `src/HttpClient.php` drops both `curl_close()` calls —
+  the handle has been a reference-counted object since PHP 8.0 and the function
+  is a deprecated no-op since 8.5, so the destructor and the throwaway release
+  leg now free by reference drop (`AniListHttpClientTlsTest` re-pinned from
+  "exactly two close sites" to "zero close calls may return"). Tests: the 55
+  `ReflectionMethod/Property::setAccessible(true)` calls (no-ops since 8.1,
+  deprecated since 8.5) are removed; three `gmdate(DATE_RFC7231, …)` header
+  fixtures become the byte-identical literal format (the constant is deprecated
+  since 8.5); `AniListStubDriftTest` normalizes a resolved declaring-class name
+  back to the literal `self` — 8.5's `ReflectionNamedType::getName()` resolves
+  `self` where 8.3/8.4 reported the literal. CI matrix extended to
+  8.3/8.4/8.5. Full suite green on both local legs: 727 tests, 14790 (8.3) /
+  14789 (8.5) assertions, zero deprecations; PHPStan level 9 holds at its
+  23 pre-existing findings (identical set on 8.3 and 8.5); PHPCS src+tests and
+  the security-audit gate pass on both.
 - ANL-2 — single-syncer flock election per tick + 0.7s page-walk pacing (d4dcc45).
 - ANL-12/13/14/21 — public-copy accuracy (anime-only wording, per-worker election clause, favourites-count re-word, sentence-case labels) (c7a0160).
 - ANL-20 — one spelling camp (British "favourite", matching the AniList wire vocabulary) across README and AniListApi docblocks; `toggleFavorite()` public name, the `ToggleFavorite` operation label and the `favourites` wire keys are unchanged.

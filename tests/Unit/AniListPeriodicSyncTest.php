@@ -132,7 +132,6 @@ final class AniListPeriodicSyncTest extends TestCase
     private function invoke(object $obj, string $method, mixed ...$args): mixed
     {
         $m = new \ReflectionMethod($obj, $method);
-        $m->setAccessible(true);
 
         return $m->invoke($obj, ...$args);
     }
@@ -254,7 +253,6 @@ final class AniListPeriodicSyncTest extends TestCase
         }
 
         $token = new \ReflectionProperty(AniListApi::class, 'accessToken');
-        $token->setAccessible(true);
         $this->assertSame('rotated-token', $token->getValue($rebuilt), 'the wire must sign with the rotated token');
     }
 
@@ -502,7 +500,6 @@ final class AniListPeriodicSyncTest extends TestCase
         );
 
         $snippet = new \ReflectionMethod(HttpClient::class, 'safeErrorBodySnippet');
-        $snippet->setAccessible(true);
 
         /** @var string $kept */
         $kept = $snippet->invoke(null, 'Connection refused');

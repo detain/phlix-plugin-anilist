@@ -44,11 +44,9 @@ final class AniListSyncIntervalTest extends TestCase
         $plugin = $ref->newInstanceWithoutConstructor();
 
         $prop = $pluginClass->getProperty('settings');
-        $prop->setAccessible(true);
         $prop->setValue($plugin, $settings);
 
         $m = $ref->getMethod('syncIntervalSeconds');
-        $m->setAccessible(true);
 
         /** @var int $seconds */
         $seconds = $m->invoke($plugin);

@@ -452,8 +452,10 @@ final class AniListHttpClientTlsTest extends TestCase
      * GET, its bearer header on someone else's request. The defense is
      * curl_reset between uses, and it is pinned three ways here: the handle
      * is reset before the matrix is applied (order, structural), the reset
-     * seam is the only cleanup on the dial path (curl_close exists exactly
-     * once, off the per-dial leg), and — behaviorally, on a real handle — a
+     * seam is the only cleanup on the dial path (no curl_close call exists
+     * anywhere — a CurlHandle is an object since PHP 8.0 and frees itself
+     * when the last reference goes, and curl_close() is a deprecated no-op
+     * since 8.5), and — behaviorally, on a real handle — a
      * parked handle carries no trace of the dial that used it.
      */
     public function testTheResidentHandleIsResetBetweenDialsSoNoPostureSurvivesOne(): void
@@ -500,8 +502,13 @@ final class AniListHttpClientTlsTest extends TestCase
         preg_match_all('/curl_reset\s*\(/', $source, $resetSites);
         self::assertCount(1, $resetSites[0], 'exactly one curl_reset site is allowed (the named seam)');
 
+        // Single-site discipline: one creation, one reset, and no explicit
+        // close at all. curl_close() has had no effect since PHP 8.0 turned
+        // the handle into an object and is deprecated since 8.5; the throwaway
+        // release leg and the destructor free their handles by dropping the
+        // last reference. A re-added call would be dead weight at best.
         preg_match_all('/curl_close\s*\(/', $source, $closeSites);
-        self::assertCount(2, $closeSites[0], 'the only closes are the throwaway release leg and the destructor');
+        self::assertCount(0, $closeSites[0], 'handles free by reference drop — no curl_close call may return');
 
         self::assertSame(
             2,

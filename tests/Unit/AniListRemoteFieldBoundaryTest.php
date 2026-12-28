@@ -33,7 +33,6 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
     private function invokePrivate(object $target, string $method, mixed ...$args): mixed
     {
         $ref = new \ReflectionMethod($target, $method);
-        $ref->setAccessible(true);
 
         return $ref->invoke($target, ...$args);
     }
@@ -60,7 +59,6 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
         $prop = $pluginClass->getProperty('logger');
-        $prop->setAccessible(true);
         $prop->setValue($plugin, new NullLogger());
 
         /** @var array<string, mixed> */
@@ -395,10 +393,8 @@ final class AniListRemoteFieldBoundaryTest extends TestCase
         /** @var AniListPlugin $plugin */
         $plugin = $ref->newInstanceWithoutConstructor();
         $logger = $pluginClass->getProperty('logger');
-        $logger->setAccessible(true);
         $logger->setValue($plugin, new NullLogger());
         $itemRepository = $pluginClass->getProperty('itemRepository');
-        $itemRepository->setAccessible(true);
         $itemRepository->setValue($plugin, $repo);
 
         $this->invokePrivate($plugin, 'updateWatchlistStatus', 12345, 99, 'COMPLETED', $entry);

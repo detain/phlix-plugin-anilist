@@ -75,7 +75,6 @@ final class AniListPluginLifecycleTest extends TestCase
         if ($prop === null) {
             throw new \RuntimeException("Property {$name} not found on " . $obj::class);
         }
-        $prop->setAccessible(true);
         $prop->setValue($obj, $value);
     }
 
@@ -92,7 +91,6 @@ final class AniListPluginLifecycleTest extends TestCase
         if ($prop === null) {
             throw new \RuntimeException("Property {$name} not found on " . $obj::class);
         }
-        $prop->setAccessible(true);
 
         return $prop->getValue($obj);
     }
@@ -115,7 +113,6 @@ final class AniListPluginLifecycleTest extends TestCase
     private function invoke(object $obj, string $method, mixed ...$args): mixed
     {
         $m = new \ReflectionMethod($obj, $method);
-        $m->setAccessible(true);
 
         return $m->invoke($obj, ...$args);
     }
@@ -482,14 +479,12 @@ final class AniListPluginLifecycleTest extends TestCase
         // throttled drain tick runs.
         $this->assertFalse($api->wasCalled, 'event path must not dial AniList (offloaded law)');
         $queueProp = new \ReflectionProperty(AniListPlugin::class, 'progressQueue');
-        $queueProp->setAccessible(true);
         $this->assertSame([123 => 5], $queueProp->getValue($plugin), 'resolved write sits on the backlog');
 
         // Fire the drain tick directly (real addOneShotTimer seam cannot arm
         // without a Workerman runtime; the arm/stale/re-arm chain is pinned
         // with spies in AniListProgressPacingTest).
         $tick = new \ReflectionMethod($plugin, 'onProgressDrainTick');
-        $tick->setAccessible(true);
         $tick->invoke($plugin);
 
         $this->assertTrue($api->wasCalled, 'drain tick should have performed the progress sync');
@@ -1170,7 +1165,6 @@ final class AniListPluginLifecycleTest extends TestCase
             }
 
             $prop = $class->getProperty($name);
-            $prop->setAccessible(true);
 
             return $prop;
         }

@@ -53,7 +53,6 @@ final class AniListPluginHookDegradeTest extends TestCase
         // Declared on AniListPlugin (private): address it via the declaring
         // class so the helper also reaches the old-host subclass instance.
         $prop = new \ReflectionProperty(AniListPlugin::class, $name);
-        $prop->setAccessible(true);
         $prop->setValue($obj, $value);
     }
 
@@ -62,7 +61,6 @@ final class AniListPluginHookDegradeTest extends TestCase
         // Declared private on AniListPlugin; address the declaring class so
         // the call also works on the old-host subclass instance.
         $m = new \ReflectionMethod(AniListPlugin::class, $method);
-        $m->setAccessible(true);
 
         return $m->invoke($obj, ...$args);
     }
