@@ -13,6 +13,7 @@ namespace Phlix\Plugins\Metadata\AniList;
 
 use Phlix\Media\Library\ItemRepository;
 use Phlix\Media\Library\MediaItem;
+use Phlix\Shared\Metadata\MetadataSourceInterface;
 use Phlix\Shared\Plugin\ConfigurableInterface;
 use Phlix\Shared\Plugin\LifecycleInterface;
 use Phlix\Shared\Events\Library\MediaItemAdded;
@@ -95,14 +96,41 @@ use Psr\Log\NullLogger;
  * runtime does not exist in a test process; that is why this class is not
  * `final`.
  *
+ * ## Provider identity (S-anilist-023, owner ruling `go`)
+ *
+ * The manifest declares `type: metadata-provider`, and the class now backs
+ * that declaration with the shared contract: it implements
+ * {@see MetadataSourceInterface} alongside the lifecycle/configurable pair,
+ * so the host `PluginLoader`'s `$instance instanceof MetadataSourceInterface`
+ * gate (phlix-server src/Plugins/PluginLoader.php :559 / :635) registers
+ * `anilist` into the metadata `SourceRegistry` on enable and deregisters it
+ * on disable — the same first-class pattern the anidb and myanimelist
+ * siblings ship, and the ruling this seat records (adoption, not a retype of
+ * the declared identity). The triad is a READ-ONLY surface: it never
+ * persists, and it declines WITHOUT HTTP when the plugin is unconfigured or
+ * the auth circuit is latched. The registered identity does not replace the
+ * event-driven drain: that chain remains the plugin's own enrichment path,
+ * and the consult order the host applies to registered sources is the host's
+ * `metadata.provider_priority` pipeline (see the README's "Provider
+ * identity" section for what registration does and does not buy).
+ *
  * @package Phlix\Plugins\Metadata\AniList
  */
-class AniListPlugin implements LifecycleInterface, ConfigurableInterface
+class AniListPlugin implements LifecycleInterface, ConfigurableInterface, MetadataSourceInterface
 {
     /**
      * Plugin type identifier used in the plugin manifest.
      */
     public const PLUGIN_TYPE = 'metadata-provider';
+
+    /**
+     * Canonical source name — the identity string the host keys this source
+     * on in its {@see MetadataSourceInterface} registry, the value an admin
+     * adds to a `metadata.provider_priority` list, and the name a resolved
+     * record's provenance carries. A persisted ordering key: constant for the
+     * lifetime of the source (phlix-shared contract, {@see self::sourceName()}).
+     */
+    public const SOURCE_NAME = 'anilist';
 
     /**
      * Floor throttle between enrichment lookups, in seconds.
@@ -5384,6 +5412,416 @@ class AniListPlugin implements LifecycleInterface, ConfigurableInterface
         }
 
         return MediaItem::fromRow($row);
+    }
+
+    /**
+     * MetadataSourceInterface: the canonical source name.
+     *
+     * The identity string the host `SourceRegistry` keys this source on
+     * (`PluginLoader::enable()` → `register($instance)` → `[$source->sourceName()]
+     * = $instance`), the value an admin adds to a `metadata.provider_priority`
+     * list to sequence AniList against the other plugin sources, and the name a
+     * consulted record's provenance carries. A persisted ordering key, so it is
+     * constant for the lifetime of the source.
+     *
+     * @return non-empty-string Always `anilist` ({@see self::SOURCE_NAME}).
+     */
+    public function sourceName(): string
+    {
+        return self::SOURCE_NAME;
+    }
+
+    /**
+     * MetadataSourceInterface: the media types this source answers for.
+     *
+     * Anime is deliberately NOT its own media type: `anime` is not a member of
+     * the host's item-type set (it is a scanner/library label only), so a
+     * source indexed under `anime` would never be consulted — the same law the
+     * anidb and myanimelist siblings state. AniList titles are stored as
+     * ordinary `series` (TV/OVA/ONA/special) or `movie` items, so the source
+     * answers for both.
+     *
+     * Answering for a type is not the same as being named in that type's
+     * priority list: registration is what makes the host reach this source for
+     * items of these types, and `metadata.provider_priority` only sequences it
+     * against the other registered plugin sources, always BELOW the built-ins
+     * (the resolvers append plugin records to the end of the merge order, so a
+     * plugin value fills only fields the built-ins left empty). The shipped
+     * `movie`/`series` defaults do not name `anilist`; the README's "Provider
+     * identity" section carries the operator-facing form of that.
+     *
+     * @return list<non-empty-string> Always `['series', 'movie']`.
+     */
+    public function supportedMediaTypes(): array
+    {
+        return ['series', 'movie'];
+    }
+
+    /**
+     * MetadataSourceInterface search: ranked candidates for a free-text title.
+     *
+     * One `Page.media(search:, type: ANIME)` round trip through the retained
+     * public wrapper {@see AniListApi::searchAnime()}, narrowed to the host
+     * triad's row shape: a usable non-empty `id` is mandatory (an id-less row
+     * cannot feed `getDetails()`, so it drops rather than riding a cast of
+     * junk), and the optional enrichments are carried ABSENT-not-null — a key
+     * the upstream row has no value for is omitted, never emitted as `''`
+     * (the host reads a present-empty back as "has value").
+     *
+     * The `year` hint is IGNORED, deliberately: the wrapper's request shape is
+     * a pinned public contract (S-anilist-022) that carries no year argument,
+     * and the shared contract permits an implementation to ignore an optional
+     * hint. Order is upstream's relevance/popularity order, best-match first.
+     *
+     * Declines WITHOUT HTTP when the plugin is unconfigured or the auth
+     * circuit is latched — the same two refusals the enrichment drain makes
+     * before it dials (phlix-anilist-010, phlix-anilist-016), applied to the
+     * host-facing surface so a registered-but-dead source cannot spend the
+     * account's shared request budget.
+     *
+     * @param string               $query   Free-text title (e.g. parsed from a filename).
+     * @param array<string, mixed> $options Optional hints; unknown keys ignored.
+     *
+     * @return list<array{id: non-empty-string, title?: string, overview?: string, poster_path?: string}>
+     */
+    public function search(string $query, array $options = []): array
+    {
+        $title = trim($query);
+        if ($title === '' || $this->sourceGateOpen() === false) {
+            return [];
+        }
+
+        $this->ensureApi();
+        if ($this->api === null) {
+            return [];
+        }
+
+        try {
+            $rows = $this->api->searchAnime($title);
+            $this->noteApiSuccess();
+        } catch (AniListApiException $e) {
+            $this->noteApiFailure($e);
+            $this->logger->warning('AniList: source-registry search failed', [
+                'error' => $e->getMessage(),
+            ]);
+
+            return [];
+        }
+
+        $results = [];
+        foreach ($rows as $row) {
+            $entry = self::searchRowFromEntry($row);
+            if ($entry === null) {
+                continue;
+            }
+
+            $results[] = $entry;
+        }
+
+        return $results;
+    }
+
+    /**
+     * MetadataSourceInterface details for an AniList media id.
+     *
+     * The triad's external id is the AniList `Media.id` as a decimal string,
+     * end to end: {@see self::search()} hands out that id, and a caller that
+     * already holds one can feed it straight back. A non-numeric, zero or
+     * negative id is a miss (`[]`), never a dial, and a genuine not-found
+     * answers `[]` too — the wrapper's documented null arm.
+     *
+     * The map carries ONLY the host's canonical merge vocabulary
+     * (`FieldMappers::fromGeneric()`'s read set), built BY OMISSION: every key
+     * below appears only when it holds a usable value, because absent keys
+     * signal "this source has no value" while a null would be read back as one
+     * (the shared contract's rule, and the law this repo's own projection
+     * already keeps for `metadata_json`). The plugin's richer drain projection
+     * — `anilist_id`, `mal_id`, the three title legs, format/status/season,
+     * chapters/volumes, the airing countdown — is a different surface written
+     * by the drain through `updateMediaItemMetadata()`, and is deliberately
+     * absent here: the host mapper has no read for those keys, so shipping them
+     * through the triad would advertise a shape nothing consumes.
+     *
+     * The AniList `averageScore` is NOT emitted: the canonical rating slot is
+     * `imdb_rating` (a source's headline score on the 0-10 IMDb scale) and the
+     * host's `metadata_ratings.source` ENUM has no `anilist` member, so a
+     * surfaced `ratings` row would be dropped by the matcher's non-enum guard
+     * (phlix-server `LibraryMetadataMatcher::persistPluginRatings()`) rather
+     * than stored. Stating that here rather than shipping an inert key is the
+     * honest scope of what registration buys.
+     *
+     * @param string               $externalId AniList media id as a decimal string.
+     * @param array<string, mixed> $options    Optional hints; unknown keys ignored.
+     *
+     * @return array<string, mixed> Canonical detail map, or `[]` when not found.
+     */
+    public function getDetails(string $externalId, array $options = []): array
+    {
+        $mediaId = self::parseAniListId($externalId);
+        if ($mediaId === null || $this->sourceGateOpen() === false) {
+            return [];
+        }
+
+        $entry = $this->fetchEntryForTriad($mediaId);
+        if ($entry === null) {
+            return [];
+        }
+
+        $details = [];
+
+        // external_ids always rides: it is the one key a caller can count on,
+        // and it carries the MAL cross-reference the drain matches on.
+        $ids = [self::SOURCE_NAME => (string) $mediaId];
+        $malId = $entry['idMal'] ?? null;
+        if (is_int($malId) && $malId > 0) {
+            $ids['mal'] = (string) $malId;
+        }
+        $details['external_ids'] = $ids;
+
+        $title = self::storedTitle(self::fragment($entry['title'] ?? null)['romaji'] ?? null);
+        if ($title !== null && $title !== '') {
+            $details['title'] = $title;
+        }
+
+        $overview = self::scrubRemoteText(self::descriptionText($entry['description'] ?? null));
+        if ($overview !== null && $overview !== '') {
+            $details['overview'] = $overview;
+        }
+
+        $coverImage = self::fragment($entry['coverImage'] ?? null);
+        $poster = self::httpsUrlOrNull(self::optionalString($coverImage['extraLarge'] ?? null))
+            ?? self::httpsUrlOrNull(self::optionalString($coverImage['large'] ?? null));
+        if ($poster !== null) {
+            $details['poster_url'] = $poster;
+        }
+
+        $backdrop = self::httpsUrlOrNull(self::optionalString($entry['bannerImage'] ?? null));
+        if ($backdrop !== null) {
+            $details['backdrop_url'] = $backdrop;
+        }
+
+        $genres = self::stringListOrEmpty($entry['genres'] ?? null);
+        if ($genres !== []) {
+            $details['genres'] = $genres;
+        }
+
+        // seasonYear is AniList's headline release-year field; startDate.year
+        // is the fallback. Either way the stored-date bounds apply (the same
+        // 1900..2100 window S-anilist-011 clamps remote numerics to) so a
+        // poisoned year can never ride into a merge as a real date.
+        $year = self::triadYear($entry['seasonYear'] ?? null)
+            ?? self::triadYear(self::fragment($entry['startDate'] ?? null)['year'] ?? null);
+        if ($year !== null) {
+            $details['year'] = $year;
+        }
+
+        $runtime = $entry['duration'] ?? null;
+        if (is_int($runtime) && $runtime > 0) {
+            $details['runtime'] = $runtime;
+        }
+
+        return $details;
+    }
+
+    /**
+     * MetadataSourceInterface images: canonical groups for an AniList media id.
+     *
+     * AniList ships two image fields, and they are mapped to the host's two
+     * canonical groups by role, not by size: `coverImage` is the poster (its
+     * `extraLarge`/`large` renditions, largest first) and `bannerImage` is the
+     * backdrop. An empty group is OMITTED rather than emitted as `[]`, per the
+     * shared contract. A non-numeric id, a shut gate and a not-found answer all
+     * give `[]`.
+     *
+     * @param string $externalId AniList media id as a decimal string.
+     *
+     * @return array<string, list<array{url: non-empty-string}>>
+     */
+    public function getImages(string $externalId): array
+    {
+        $mediaId = self::parseAniListId($externalId);
+        if ($mediaId === null || $this->sourceGateOpen() === false) {
+            return [];
+        }
+
+        $entry = $this->fetchEntryForTriad($mediaId);
+        if ($entry === null) {
+            return [];
+        }
+
+        $images = [];
+
+        $coverImage = self::fragment($entry['coverImage'] ?? null);
+        $posters = [];
+        foreach (['extraLarge', 'large'] as $rendition) {
+            $url = self::httpsUrlOrNull(self::optionalString($coverImage[$rendition] ?? null));
+            if ($url === null || $url === '') {
+                continue;
+            }
+
+            /** @var array{url: non-empty-string} $image */
+            $image = ['url' => $url];
+            $posters[] = $image;
+        }
+        if ($posters !== []) {
+            $images['poster'] = $posters;
+        }
+
+        $backdrop = self::httpsUrlOrNull(self::optionalString($entry['bannerImage'] ?? null));
+        if ($backdrop !== null && $backdrop !== '') {
+            /** @var array{url: non-empty-string} $backdropImage */
+            $backdropImage = ['url' => $backdrop];
+            $images['backdrop'] = [$backdropImage];
+        }
+
+        return $images;
+    }
+
+    /**
+     * The host-facing triad's dial gate: configured AND circuit-closed.
+     *
+     * Exactly the two refusals the enrichment drain makes before it dials
+     * ({@see self::isConfigured()} and the latched {@see self::$connectionFailed},
+     * phlix-anilist-010 / phlix-anilist-016), reused here so the registered
+     * source cannot spend the shared per-account request budget behind a dead
+     * or absent bearer. The `sync_enabled` sub-toggle deliberately does NOT
+     * gate this: it scopes the watchlist WALK, not metadata reads — enrichment
+     * reads answer to `auto_match` and the master gate, never to the sync
+     * cadence switch.
+     */
+    private function sourceGateOpen(): bool
+    {
+        return $this->isConfigured() && $this->connectionFailed === false;
+    }
+
+    /**
+     * One triad dial for one media id, degraded to null on any failure.
+     *
+     * Shares the drain's failure posture: the API's exception family never
+     * crosses the host-facing surface — a failed lookup answers the contract's
+     * empty shape with one warning line, so a rate-limited or unreachable
+     * AniList cannot break the host's resolution of an item the way a throw
+     * would (the per-source isolation in the host's consult loop logs and
+     * moves on; the plugin's own law is to degrade quietly-but-loudly instead).
+     * The dial rides the same client the drain uses, so it passes through the
+     * shared per-account budget ledger ({@see claimBudgetSlot()}) and the
+     * transport's deadline bound like every other chain.
+     *
+     * @return array<array-key, mixed>|null The raw entry, or null on miss/failure.
+     */
+    private function fetchEntryForTriad(int $mediaId): ?array
+    {
+        $this->ensureApi();
+        if ($this->api === null) {
+            return null;
+        }
+
+        try {
+            $entry = $this->api->getMediaById($mediaId);
+            $this->noteApiSuccess();
+
+            return $entry;
+        } catch (AniListApiException $e) {
+            $this->noteApiFailure($e);
+            $this->logger->warning('AniList: source-registry lookup failed', [
+                'anilist_id' => $mediaId,
+                'error' => $e->getMessage(),
+            ]);
+        }
+
+        return null;
+    }
+
+    /**
+     * Narrow one raw search row to the host triad's row shape, or null.
+     *
+     * A non-positive/non-int `id` has no usable external identity, so the whole
+     * row drops. The enrichments ride ABSENT-not-null (the same law
+     * phlix-myanimelist-047 pins for its triad): re-materialising an upstream
+     * absence as `''` one frame later would read back as a value.
+     *
+     * @param mixed $row Raw MEDIA_FIELDS row from the search wrapper.
+     *
+     * @return array{id: non-empty-string, title?: string, overview?: string, poster_path?: string}|null
+     */
+    private static function searchRowFromEntry(mixed $row): ?array
+    {
+        if (is_array($row) === false) {
+            return null;
+        }
+
+        $id = $row['id'] ?? null;
+        if (is_int($id) === false || $id <= 0) {
+            return null;
+        }
+
+        /** @var array{id: non-empty-string, title?: string, overview?: string, poster_path?: string} $entry */
+        $entry = ['id' => (string) $id];
+
+        $title = self::storedTitle(self::fragment($row['title'] ?? null)['romaji'] ?? null);
+        if ($title !== null && $title !== '') {
+            $entry['title'] = $title;
+        }
+
+        $overview = self::scrubRemoteText(self::descriptionText($row['description'] ?? null));
+        if ($overview !== null && $overview !== '') {
+            $entry['overview'] = $overview;
+        }
+
+        $coverImage = self::fragment($row['coverImage'] ?? null);
+        $poster = self::httpsUrlOrNull(self::optionalString($coverImage['extraLarge'] ?? null))
+            ?? self::httpsUrlOrNull(self::optionalString($coverImage['large'] ?? null));
+        if ($poster !== null) {
+            $entry['poster_path'] = $poster;
+        }
+
+        return $entry;
+    }
+
+    /**
+     * Parse a triad external id: a positive AniList media id as a decimal string.
+     *
+     * Strictly digits (no sign, no whitespace, no leading `+`), then a positive
+     * int that survived the cast, then an exact round-trip back to the SAME
+     * digits — a value beyond PHP_INT_MAX saturates to the platform maximum
+     * rather than failing the cast, and without the round-trip arm a
+     * 22-digit junk id would dial `getMediaById(PHP_INT_MAX)`: a real request
+     * for an id nobody asked for. An id the plugin could not faithfully dial is
+     * a miss, not a request.
+     */
+    private static function parseAniListId(string $externalId): ?int
+    {
+        if (preg_match('/^[1-9][0-9]*$/', $externalId) !== 1) {
+            return null;
+        }
+
+        $id = (int) $externalId;
+        if ($id <= 0 || (string) $id !== $externalId) {
+            return null;
+        }
+
+        return $id;
+    }
+
+    /**
+     * A remote year narrowed to the stored-date bounds, or null.
+     *
+     * The same 1900..2100 window {@see self::parseFuzzyDate()} enforces for
+     * stored dates (S-anilist-011), applied to the triad's canonical `year`
+     * leg: out-of-bounds answers null (the key is then omitted) rather than
+     * clamping a poisoned value into a plausible-looking date.
+     *
+     * @param mixed $value Raw remote year candidate.
+     */
+    private static function triadYear(mixed $value): ?int
+    {
+        if (is_int($value) === false) {
+            return null;
+        }
+
+        return ($value >= self::MIN_STORED_DATE_YEAR && $value <= self::MAX_STORED_DATE_YEAR)
+            ? $value
+            : null;
     }
 
     /**

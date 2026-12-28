@@ -59,6 +59,64 @@ knowing up front:
   master gate — `enabled` on with `access_token` and `username` both set
   (`isConfigured()`) — AND the `sync_enabled` sub-toggle; see **States** below.
 
+## Provider identity
+
+The manifest declares `type: metadata-provider`, and the entry class backs
+that declaration: `AniListPlugin` implements the shared
+`Phlix\Shared\Metadata\MetadataSourceInterface` alongside the
+lifecycle/configurable pair — the same first-class pattern the anidb and
+myanimelist siblings ship (owner ruling `go`, S-anilist-023). The host
+`PluginLoader` registers any entry instance that implements the interface into
+its metadata `SourceRegistry` on enable and deregisters it on disable, so
+`anilist` is a first-class member of the metadata pipeline instead of only a
+library of event hooks.
+
+- **Source name:** `anilist` (the constant `AniListPlugin::SOURCE_NAME`; a
+  persisted ordering key, so it never changes).
+- **Media types answered for:** `series` and `movie`. Anime is not its own
+  item type in the host schema — `anime` is only a scanner/library label — so
+  a source indexed under it would never be consulted; AniList titles live in
+  libraries as ordinary `series`/`movie` items.
+
+**What registration buys.** The host's background plugin enricher
+(`phlix-server` `PluginMetadataEnricher`, eligible types `movie`/`series`)
+consults every source *registered* for an item's type — registration, not the
+priority list, is the gate. The consult drives the read-only triad
+(`search()` → `getDetails()` / `getImages()`) and its records merge **under**
+whatever the item already holds: a plugin value lands only where the field is
+empty (gap-fill), so TMDB/IMDb data from the scan always wins a shared field.
+The `metadata.provider_priority` admin lists sequence `anilist` against the
+*other plugin* sources only; the shipped `movie`/`series` defaults do not name
+`anilist`, and no position in those lists outranks a built-in.
+
+**What it does not change.** The plugin's own event-driven chains are
+unaffected and stay the primary enrichment route: `phlix.library.item.added`
+still feeds the throttled drain queue (which keys its lookups on the item's
+`mal_id` and writes the rich `anilist_*` projection through the host
+repository), and `phlix.playback.stopped` still feeds the progress ladder.
+The triad is a separate, read-only surface: it never persists, and it answers
+the host's canonical merge vocabulary only (`title`, `overview`, `poster_url`,
+`backdrop_url`, `genres`, `year`, `runtime`, `external_ids`) — the rich
+`anilist_*` namespace is written solely by the drain.
+
+**Declines without dialing.** Every triad leg checks the same two refusals the
+drain makes before it spends a request: the full `isConfigured()` master gate
+and the latched auth circuit (see **States**). An unconfigured or
+circuit-open plugin answers `[]` from `search()`, `getDetails()` and
+`getImages()` with zero HTTP. A genuine dial failure also degrades to the
+contract's empty shape with one warning line rather than throwing into the
+host's resolution path, and every dial the triad does make rides the same
+`HttpClient` as the drain's, so it claims a slot from the shared per-account
+request-budget ledger first (see **Election lock**).
+
+**The AniList score is deliberately not offered as a host rating.** The
+canonical rating slot a consulted source can fill is `imdb_rating` (the 0–10
+headline scale), and the host's `metadata_ratings.source` column is a closed
+ENUM (`imdb`, `tmdb`, `rt`, `aggregate`) with no `anilist` member — a
+surfaced `ratings` row would be dropped by the matcher's non-ENUM guard, never
+stored. AniList's `averageScore` therefore ships only through the plugin's own
+projection (`anilist` namespace, `average_score`), as before.
+
 ## Requirements
 
 - **PHP 8.3+** with **ext-curl** and **ext-mbstring** — required. The default
@@ -157,8 +215,10 @@ When a configure() does run, the plugin reconciles its live state with it:
 What each setting does — the admin dialog renders only the one-line purpose
 sentences from `plugin.json`; the full operator lore lives here:
 
-- **`enabled`** — master switch for every AniList feature: watchlist sync
-  and metadata matching. Optional; default off. Takes effect the next time
+- **`enabled`** — master switch for every AniList feature: watchlist sync,
+  the plugin's own metadata enrichment, and the host metadata-provider
+  pipeline this plugin registers into as `anilist` (see **Provider
+  identity**). Optional; default off. Takes effect the next time
   the plugin is configured: the current host persists a save without
   rewiring the running process, so disable+enable the plugin (or restart
   the server) after changing this. Enabling before a token and username

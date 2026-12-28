@@ -15,7 +15,7 @@
             "required": false,
             "tier": "standard",
             "label": "Enable AniList",
-            "description": "Master switch for every AniList feature: watchlist sync and metadata matching. Optional; default off — see the plugin README for when a change takes effect."
+            "description": "Master switch for every AniList feature: watchlist sync, the plugin's own metadata enrichment, and the host metadata-provider pipeline this plugin registers into as `anilist`. Optional; default off — see the plugin README for when a change takes effect."
         },
         "access_token": {
             "type": "string",

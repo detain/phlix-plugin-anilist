@@ -16,6 +16,49 @@ ever resolvable through the dev channel (default-branch HEAD pin, version
 
 ## [Unreleased]
 
+- [S-anilist-023] 2026-12-28 — Provider identity ruling recorded and executed
+  (anilist-010, identity half; owner ruling `go`, n22 2026-12-27): the seat put
+  two arms on the table — implement `Phlix\Shared\Metadata\MetadataSourceInterface`
+  and enter the host's `provider_priority` pipeline (the siblings' pattern), or
+  retype the declared identity and document why adoption is deliberate. The
+  owner ruled `go` on the first arm, so the manifest's `type:
+  metadata-provider` declaration is now backed by the shared contract instead
+  of standing unimplemented: `AniListPlugin` declares
+  `implements LifecycleInterface, ConfigurableInterface, MetadataSourceInterface`,
+  which is what the host `PluginLoader`'s `$instance instanceof
+  MetadataSourceInterface` gate (phlix-server src/Plugins/PluginLoader.php:559,
+  deregistered at :635) keys on, so `anilist` enters the metadata
+  `SourceRegistry` on enable and leaves it on disable. Identity is the new
+  public constant `SOURCE_NAME = 'anilist'` (a persisted ordering key, single-
+  source like the UA-constant law) and `supportedMediaTypes()` answers
+  `['series', 'movie']` — `anime` is a scanner/library label, never an item
+  type, so a source indexed under it would never be consulted (the same law the
+  anidb/myanimelist entries state). The triad is a READ-ONLY surface: it never
+  persists (enrichment writes stay the throttled drain's job), it answers only
+  the host's canonical merge vocabulary built BY OMISSION (`external_ids`
+  always; `title`/`overview`/`poster_url`/`backdrop_url`/`genres`/`year`/
+  `runtime` only when usable — absent keys signal "no value", a null would be
+  read back as one), and all three legs decline WITHOUT HTTP when
+  `isConfigured()` is closed or the auth circuit is latched — the drain's two
+  refusals reused on the host-facing surface, so a registered-but-dead plugin
+  cannot spend the shared per-account request budget. A dial that fails degrades
+  to the contract's empty shape with one warning line rather than throwing into
+  the host's resolution path, and every dial rides the same `HttpClient` so it
+  claims a budget slot first. Scope stated honestly: registration buys registry
+  membership plus the admin source list and the gap-fill consult by
+  `PluginMetadataEnricher` (eligible types `movie`/`series`, merged UNDER the
+  built-ins, gated by the due-check and `SourceRateLimiter`); it does NOT
+  replace the event-driven drain, and the AniList `averageScore` is deliberately
+  NOT surfaced as a host rating because `metadata_ratings.source` is a closed
+  ENUM with no `anilist` member, so a `ratings` row would be dropped by the
+  matcher's non-ENUM guard rather than stored. README gains a **Provider
+  identity** section stating all of the above; the `enabled` setting's one-line
+  purpose sentence in `plugin.json` and its README lore bullet now name the
+  pipeline the master switch also gates. Ships under a new release, never under
+  a published tag: the `v0.5.0` tag is still pending owner tag-wave work
+  (S-anilist-030), so nothing published carries this behavior change. Gates at
+  this tip: full suite OK, phpstan level 9 clean, phpcs PSR-12 clean.
+
 ## 0.5.0 — 2026-12-28 (plugin.json 0.5.0 at cut; tag pending owner tag-wave)
 
 Release-cut decision recorded (S-anilist-030, owner `go` ruling 2026-12-28):
