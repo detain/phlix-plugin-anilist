@@ -232,7 +232,11 @@ final class AniListTokenCustodyTest extends TestCase
             'token_encryption_key' => $this->keyA,
         ], $logger);
 
-        $this->assertSame(self::PLAIN_TOKEN, $settings->accessToken(), 'enabling the cipher must not lock out the row that predates it');
+        $this->assertSame(
+            self::PLAIN_TOKEN,
+            $settings->accessToken(),
+            'enabling the cipher must not lock out the row that predates it'
+        );
         $this->assertSame([], $logger->records);
     }
 
@@ -294,15 +298,35 @@ final class AniListTokenCustodyTest extends TestCase
 
     public function test_the_manifest_admits_the_key_as_a_secret_advanced_setting(): void
     {
-        $manifest = json_decode((string) file_get_contents(dirname(__DIR__, 2) . '/plugin.json'), true);
-        $this->assertIsArray($manifest);
+        $decoded = json_decode((string) file_get_contents(dirname(__DIR__, 2) . '/plugin.json'), true);
+        $this->assertIsArray($decoded);
 
-        $key = $manifest['settings']['token_encryption_key'] ?? null;
-        $this->assertIsArray($key, 'the cipher needs its settings-provided key admitted in the manifest');
-        $this->assertTrue($key['secret'] ?? false, 'the key is credential-grade: it must be masked like the token');
+        // Level-9 narrowing: assertIsArray() above already types $decoded as an
+        // array (a second is_array() on it is itself an always-true error), but
+        // its VALUES stay mixed — so each hop below is proven by its own
+        // is_array() gate before it is indexed.
+        $settings = is_array($decoded['settings'] ?? null) ? $decoded['settings'] : [];
+        $key = is_array($settings['token_encryption_key'] ?? null) ? $settings['token_encryption_key'] : [];
+
+        $this->assertNotSame(
+            [],
+            $key,
+            'the cipher needs its settings-provided key admitted in the manifest'
+        );
+        $this->assertTrue(
+            ($key['secret'] ?? false) === true,
+            'the key is credential-grade: it must be masked like the token'
+        );
         $this->assertSame('string', $key['type'] ?? null);
         $this->assertNull($key['default'] ?? null);
-        $this->assertStringNotContainsString("\n", (string) ($key['description'] ?? ''), 'the dialog side stays one line (anilist-063)');
+
+        $description = is_string($key['description'] ?? null) ? $key['description'] : '';
+        $this->assertNotSame('', $description, 'the new setting needs its one-line dialog sentence');
+        $this->assertStringNotContainsString(
+            "\n",
+            $description,
+            'the dialog side stays one line (anilist-063)'
+        );
     }
 
     // ------------------------------------------------------------------
@@ -338,7 +362,9 @@ final class CustodyRecordingLogger extends AbstractLogger
     public function log($level, $message, array $context = []): void
     {
         $this->records[] = [
-            'level' => is_string($level) ? $level : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
+            'level' => is_string($level)
+                ? $level
+                : throw new \InvalidArgumentException('expected a string LogLevel, got ' . get_debug_type($level)),
             'message' => (string) $message,
             'context' => $context,
         ];
